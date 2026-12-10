@@ -1,0 +1,87 @@
+//! User settings. Stored encrypted, so someone with write access to the file
+//! cannot quietly turn off auto-lock.
+
+/// All durations are in seconds; 0 means off/never.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// How long a decrypted password stays cached after a copy. 0 decrypts on
+    /// every press.
+    pub plaintext_cache_secs: u32,
+    /// Lock after this long without interacting with the app. 0 is never.
+    pub auto_lock_secs: u32,
+    /// Empty the clipboard this long after a copy. 0 is never.
+    pub clipboard_clear_secs: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            plaintext_cache_secs: 5,
+            auto_lock_secs: 300,
+            clipboard_clear_secs: 30,
+        }
+    }
+}
+
+const FORMAT: u8 = 1;
+const ENCODED_LEN: usize = 13;
+
+impl Settings {
+    pub(crate) fn encode(&self) -> [u8; ENCODED_LEN] {
+        let mut out = [0u8; ENCODED_LEN];
+        out[0] = FORMAT;
+        out[1..5].copy_from_slice(&self.plaintext_cache_secs.to_le_bytes());
+        out[5..9].copy_from_slice(&self.auto_lock_secs.to_le_bytes());
+        out[9..13].copy_from_slice(&self.clipboard_clear_secs.to_le_bytes());
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != ENCODED_LEN || bytes[0] != FORMAT {
+            return None;
+        }
+        let field = |at: usize| Some(u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?));
+        Some(Self {
+            plaintext_cache_secs: field(1)?,
+            auto_lock_secs: field(5)?,
+            clipboard_clear_secs: field(9)?,
+        })
+    }
+
+    /// When the vault should lock, given the last interaction (milliseconds on
+    /// any monotonic clock). `None` means it never should.
+    pub fn auto_lock_deadline(&self, last_activity_ms: u64) -> Option<u64> {
+        (self.auto_lock_secs > 0)
+            .then(|| last_activity_ms.saturating_add(u64::from(self.auto_lock_secs) * 1000))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_roundtrips() {
+        let s = Settings {
+            plaintext_cache_secs: 1,
+            auto_lock_secs: 2,
+            clipboard_clear_secs: 3,
+        };
+        assert_eq!(Settings::decode(&s.encode()), Some(s));
+        assert_eq!(Settings::decode(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn never_has_no_lock_deadline() {
+        let every_minute = Settings {
+            auto_lock_secs: 60,
+            ..Settings::default()
+        };
+        assert_eq!(every_minute.auto_lock_deadline(1000), Some(61_000));
+        let never = Settings {
+            auto_lock_secs: 0,
+            ..Settings::default()
+        };
+        assert_eq!(never.auto_lock_deadline(1000), None);
+    }
+}

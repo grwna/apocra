@@ -1,0 +1,8 @@
+[alias]
+# Cross-compile the Windows app from WSL/Linux: `cargo win`
+win = "build --release --target x86_64-pc-windows-gnu"
+win-test = "test --target x86_64-pc-windows-gnu --no-run"
+
+[env]
+# mingw's headers default to Windows XP, which hides APIs the bundled SQLite uses.
+CFLAGS_x86_64_pc_windows_gnu = "-D_WIN32_WINNT=0x0A00"

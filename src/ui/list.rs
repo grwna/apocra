@@ -1,0 +1,401 @@
+//! The scrolling account list, shared by the main window and the tray popup.
+//!
+//! Rows are a small pool of real controls, re-bound as the list scrolls. So a
+//! vault with thousands of accounts still costs only about a screenful of
+//! windows, and every button stays a normal, keyboard-accessible control.
+
+use super::app::{Surface, app, surface_of};
+use super::kit::*;
+use latchkey::AccountId;
+use std::cell::{Cell, RefCell};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const ROW_BASE: i32 = 1000;
+const ROW_SLOTS: i32 = 10;
+const SLOT_NAME: i32 = 0;
+const SLOT_USER: i32 = 1;
+pub const SLOT_COPY: i32 = 2;
+pub const SLOT_EDIT: i32 = 3;
+pub const SLOT_DELETE: i32 = 4;
+const ID_EMPTY: i32 = 999;
+pub const LIST_CLASS: &str = "LatchkeyList";
+
+const ROW_HEIGHT: i32 = 54;
+
+pub struct ListState {
+    pub hwnd: Cell<HWND>,
+    /// Accounts passing the search filter, in display order.
+    pub ids: RefCell<Vec<AccountId>>,
+    pub top: Cell<usize>,
+    pub pool: Cell<usize>,
+    /// The account whose button currently reads "Copied".
+    pub copied: Cell<Option<AccountId>>,
+}
+
+impl ListState {
+    pub fn new() -> Self {
+        Self {
+            hwnd: Cell::new(null_mut()),
+            ids: RefCell::default(),
+            top: Cell::new(0),
+            pool: Cell::new(0),
+            copied: Cell::new(None),
+        }
+    }
+}
+
+fn row_id(row: usize, slot: i32) -> i32 {
+    ROW_BASE + row as i32 * ROW_SLOTS + slot
+}
+
+/// Maps a row control id back to (row index in the pool, slot).
+pub fn split_row_id(id: i32) -> (usize, i32) {
+    let n = id - ROW_BASE;
+    ((n / ROW_SLOTS) as usize, n % ROW_SLOTS)
+}
+
+pub fn create(s: &Surface, parent: HWND) -> HWND {
+    let list = make(
+        parent,
+        LIST_CLASS,
+        "",
+        WS_VSCROLL | WS_TABSTOP,
+        WS_EX_CONTROLPARENT,
+        super::pages::ID_LIST,
+    );
+    s.list.hwnd.set(list);
+    s.list.pool.set(0);
+    s.list.top.set(0);
+    app()
+        .theme
+        .borrow()
+        .style_control(list, "DarkMode_Explorer");
+    let empty = make(list, "STATIC", "", SS_CENTER | SS_NOPREFIX, 0, ID_EMPTY);
+    Style::Muted.apply(empty);
+    set_font(empty, s.fonts.borrow().for_style(Style::Muted));
+    list
+}
+
+/// Recomputes which accounts match the search box and redraws.
+pub fn refilter(s: &Surface, query: &str) {
+    let query = query.trim().to_lowercase();
+    let ids: Vec<AccountId> = app()
+        .vault
+        .borrow()
+        .as_ref()
+        .map(|v| {
+            v.accounts()
+                .iter()
+                .filter(|a| {
+                    query.is_empty()
+                        || a.name.to_lowercase().contains(&query)
+                        || a.username.to_lowercase().contains(&query)
+                })
+                .map(|a| a.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    *s.list.ids.borrow_mut() = ids;
+    bind(s);
+}
+
+fn row_h(s: &Surface) -> i32 {
+    scale(ROW_HEIGHT, s.dpi.get())
+}
+
+fn make_button(s: &Surface, list: HWND, row: usize, slot: i32, text: &str, style: Style) {
+    let b = make(
+        list,
+        "BUTTON",
+        text,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        row_id(row, slot),
+    );
+    style.apply(b);
+    set_font(b, s.fonts.borrow().for_style(style));
+}
+
+/// Grows the row pool to cover the current height. It never shrinks: a few
+/// hidden controls cost nothing, and it keeps resizing free of churn.
+fn ensure_pool(s: &Surface) {
+    let list = s.list.hwnd.get();
+    let (_, h) = client_size(list);
+    let want = (h / row_h(s).max(1) + 1).max(1) as usize;
+    for row in s.list.pool.get()..want {
+        let name = make(
+            list,
+            "STATIC",
+            "",
+            SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            row_id(row, SLOT_NAME),
+        );
+        Style::Strong.apply(name);
+        set_font(name, s.fonts.borrow().for_style(Style::Strong));
+        let user = make(
+            list,
+            "STATIC",
+            "",
+            SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            row_id(row, SLOT_USER),
+        );
+        Style::Small.apply(user);
+        set_font(user, s.fonts.borrow().for_style(Style::Small));
+        make_button(s, list, row, SLOT_COPY, "Copy", Style::Primary);
+        if s.is_main() {
+            make_button(s, list, row, SLOT_EDIT, "Edit", Style::Secondary);
+            make_button(s, list, row, SLOT_DELETE, "Delete", Style::Danger);
+        }
+    }
+    s.list.pool.set(want.max(s.list.pool.get()));
+}
+
+/// Destroys all rows, for when the DPI changes and they must be rebuilt.
+pub fn reset_pool(s: &Surface) {
+    let list = s.list.hwnd.get();
+    for row in 0..s.list.pool.get() {
+        for slot in [SLOT_NAME, SLOT_USER, SLOT_COPY, SLOT_EDIT, SLOT_DELETE] {
+            unsafe { DestroyWindow(dlg(list, row_id(row, slot))) };
+        }
+    }
+    s.list.pool.set(0);
+}
+
+/// Pushes the current data and scroll position into the row controls.
+pub fn bind(s: &Surface) {
+    let list = s.list.hwnd.get();
+    if list.is_null() {
+        return;
+    }
+    ensure_pool(s);
+
+    let dpi = s.dpi.get();
+    let d = |v| scale(v, dpi);
+    let (_, h) = client_size(list);
+    let rh = row_h(s);
+    let fits = (h / rh.max(1)).max(1) as usize;
+    let ids = s.list.ids.borrow().clone();
+    let top = s.list.top.get().min(ids.len().saturating_sub(fits));
+    s.list.top.set(top);
+
+    let info = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_PAGE | SIF_POS | SIF_RANGE,
+        nMin: 0,
+        nMax: ids.len().saturating_sub(1) as i32,
+        nPage: fits as u32,
+        nPos: top as i32,
+        nTrackPos: 0,
+    };
+    unsafe { SetScrollInfo(list, SB_VERT, &info, 1) };
+    // Measured after SetScrollInfo, which may have just added the scroll bar.
+    let (w, _) = client_size(list);
+
+    let empty = dlg(list, ID_EMPTY);
+    show(empty, ids.is_empty());
+    if ids.is_empty() {
+        let any = app()
+            .vault
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| !v.accounts().is_empty());
+        set_text(
+            empty,
+            if any {
+                "No matching accounts."
+            } else {
+                "No accounts yet."
+            },
+        );
+        place(empty, d(12), d(32), w - d(24), d(24));
+    }
+
+    let copied = s.list.copied.get();
+    let pad = d(14);
+    let btn_h = d(32);
+    for row in 0..s.list.pool.get() {
+        let name = dlg(list, row_id(row, SLOT_NAME));
+        let user = dlg(list, row_id(row, SLOT_USER));
+        let buttons = [
+            (dlg(list, row_id(row, SLOT_COPY)), d(72)),
+            (dlg(list, row_id(row, SLOT_EDIT)), d(60)),
+            (dlg(list, row_id(row, SLOT_DELETE)), d(68)),
+        ];
+        let id = ids.get(top + row).copied();
+        let account = id.and_then(|id| {
+            let vault = app().vault.borrow();
+            let a = vault.as_ref()?.account(&id)?;
+            Some((a.name.clone(), a.username.clone()))
+        });
+        let Some((name_text, user_text)) = account else {
+            show(name, false);
+            show(user, false);
+            for (b, _) in buttons {
+                show(b, false);
+            }
+            continue;
+        };
+
+        let y = row as i32 * rh;
+        let mut right = w - pad;
+        for (b, bw) in buttons.iter().rev() {
+            if b.is_null() {
+                continue;
+            }
+            right -= bw;
+            place(*b, right, y + (rh - btn_h) / 2, *bw, btn_h);
+            show(*b, true);
+            right -= d(6);
+        }
+        let label_w = right - pad - d(4);
+        if user_text.is_empty() {
+            place(name, pad, y + (rh - d(20)) / 2, label_w, d(20));
+            show(user, false);
+        } else {
+            place(name, pad, y + d(8), label_w, d(20));
+            place(user, pad, y + d(28), label_w, d(18));
+            set_text(user, &user_text);
+            show(user, true);
+        }
+        set_text(name, &name_text);
+        show(name, true);
+
+        let is_copied = id.is_some() && id == copied;
+        set_text(buttons[0].0, if is_copied { "Copied" } else { "Copy" });
+        invalidate(buttons[0].0);
+    }
+    invalidate(list);
+}
+
+/// The account shown on a pool row.
+pub fn account_at(s: &Surface, row: usize) -> Option<AccountId> {
+    s.list.ids.borrow().get(s.list.top.get() + row).copied()
+}
+
+fn scroll_to(s: &Surface, top: i32) {
+    s.list.top.set(top.max(0) as usize);
+    bind(s);
+}
+
+fn paint_separators(s: &Surface, hwnd: HWND) {
+    let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
+    let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let (w, h) = client_size(hwnd);
+    let rh = row_h(s);
+    let count = s.list.ids.borrow().len().saturating_sub(s.list.top.get());
+    let theme = app().theme.borrow();
+    unsafe {
+        let brush = CreateSolidBrush(theme.border);
+        for row in 1..=count {
+            let y = row as i32 * rh - 1;
+            if y >= h {
+                break;
+            }
+            let line = RECT {
+                left: scale(14, s.dpi.get()),
+                top: y,
+                right: w - scale(14, s.dpi.get()),
+                bottom: y + 1,
+            };
+            FillRect(dc, &line, brush);
+        }
+        DeleteObject(brush);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let top_level = unsafe { GetParent(hwnd) };
+    let surface = surface_of(top_level);
+    match (msg, surface) {
+        (WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN, _) => unsafe {
+            SendMessageW(top_level, msg, w, l)
+        },
+        (WM_ERASEBKGND, _) => {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            unsafe {
+                GetClientRect(hwnd, &mut rc);
+                FillRect(w as HDC, &rc, app().theme.borrow().bg_brush());
+            }
+            1
+        }
+        (WM_PAINT, Some(s)) => {
+            paint_separators(s, hwnd);
+            0
+        }
+        (WM_SIZE, Some(s)) => {
+            bind(s);
+            0
+        }
+        (WM_MOUSEWHEEL, Some(s)) => {
+            let delta = hiword(w) as u16 as i16 as i32;
+            let mut lines = 3u32;
+            unsafe {
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0);
+            }
+            let rows = (delta * lines.clamp(1, 3) as i32) / 120;
+            scroll_to(s, s.list.top.get() as i32 - rows);
+            0
+        }
+        (WM_VSCROLL, Some(s)) => {
+            let top = s.list.top.get() as i32;
+            let (_, h) = client_size(hwnd);
+            let page = (h / row_h(s).max(1)).max(1);
+            let next = match loword(w) as i32 {
+                x if x == SB_LINEUP => top - 1,
+                x if x == SB_LINEDOWN => top + 1,
+                x if x == SB_PAGEUP => top - page,
+                x if x == SB_PAGEDOWN => top + page,
+                x if x == SB_TOP => 0,
+                x if x == SB_BOTTOM => i32::MAX / 2,
+                x if x == SB_THUMBTRACK || x == SB_THUMBPOSITION => {
+                    let mut info = SCROLLINFO {
+                        cbSize: size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_TRACKPOS,
+                        nMin: 0,
+                        nMax: 0,
+                        nPage: 0,
+                        nPos: 0,
+                        nTrackPos: 0,
+                    };
+                    unsafe { GetScrollInfo(hwnd, SB_VERT, &mut info) };
+                    info.nTrackPos
+                }
+                _ => top,
+            };
+            scroll_to(s, next);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+pub fn register() {
+    let class = wide(LIST_CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance(),
+        hIcon: null_mut(),
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: null_mut(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
