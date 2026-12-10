@@ -1,15 +1,20 @@
 //! Application state, window procedures and the message loop.
 
 use super::clipboard;
+use super::debug_console;
 use super::kit::*;
 use super::list::{self, ListState};
+use super::options::Options;
 use super::pages::{self, ID_MASTER, ID_OK, ID_SEARCH};
 use super::tray;
+use latchkey::observe::{self, Event, Window};
 use latchkey::vault::VaultKey;
-use latchkey::{AccountId, Error, Result, SecretBuf, Vault};
+use latchkey::{AccountId, CloseAction, Error, Result, SecretBuf, UiPrefs, Vault};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -23,6 +28,8 @@ use windows_sys::core::BOOL;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_UNLOCKED: u32 = WM_APP + 2;
 const WM_APP_CLICK: u32 = WM_APP + 3;
+const WM_APP_QUIT: u32 = WM_APP + 4;
+const SHUTDOWN_CLIPBOARD_ATTEMPTS: u32 = 8;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -51,6 +58,30 @@ pub enum Page {
     Edit(Option<AccountId>),
     Settings,
     ChangeMaster,
+}
+
+impl Page {
+    fn name(self) -> &'static str {
+        match self {
+            Page::Setup => "setup",
+            Page::Unlock => "unlock",
+            Page::List => "account list",
+            Page::Edit(None) => "new account",
+            Page::Edit(Some(_)) => "edit account",
+            Page::Settings => "settings",
+            Page::ChangeMaster => "change master password",
+        }
+    }
+}
+
+fn timer_name(id: usize) -> &'static str {
+    match id {
+        TIMER_AUTOLOCK => "auto-lock",
+        TIMER_CACHE => "plaintext cache expiry",
+        TIMER_CLIPBOARD => "clipboard clear",
+        TIMER_FEEDBACK => "button feedback reset",
+        _ => "unknown timer",
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +129,13 @@ impl Surface {
         self.kind == Kind::Popup
     }
 
+    pub fn window(&self) -> Window {
+        match self.kind {
+            Kind::Main => Window::Main,
+            Kind::Popup => Window::Popup,
+        }
+    }
+
     fn is_active(&self) -> bool {
         visible(self.hwnd()) && unsafe { GetForegroundWindow() } == self.hwnd()
     }
@@ -117,6 +155,10 @@ impl Surface {
             }
         }
         self.page.set(page);
+        observe::emit(|| Event::PageShown {
+            window: self.window(),
+            page: page.name(),
+        });
         self.build(page);
         self.layout();
         if page == Page::List {
@@ -212,6 +254,10 @@ impl App {
 
     fn timer(&self, id: usize, delay_ms: u64) {
         let delay = delay_ms.clamp(1, u64::from(USER_TIMER_MAXIMUM)) as u32;
+        observe::emit(|| Event::TimerArmed {
+            timer: timer_name(id),
+            after: Duration::from_millis(u64::from(delay)),
+        });
         unsafe { SetTimer(self.main.hwnd(), id, delay, None) };
     }
 
@@ -221,6 +267,9 @@ impl App {
 
     pub fn show_main(&self) {
         let hwnd = self.main.hwnd();
+        observe::emit(|| Event::WindowShown {
+            window: Window::Main,
+        });
         unsafe {
             ShowWindow(
                 hwnd,
@@ -239,6 +288,9 @@ impl App {
         if visible(self.popup.hwnd()) {
             show(self.popup.hwnd(), false);
             self.popup_hidden_at.set(tick());
+            observe::emit(|| Event::WindowHidden {
+                window: Window::Popup,
+            });
         }
     }
 
@@ -294,6 +346,9 @@ impl App {
 
     fn show_popup(&self) {
         let s = &self.popup;
+        observe::emit(|| Event::WindowShown {
+            window: Window::Popup,
+        });
         self.position_popup();
         if s.page.get() == Page::List {
             set_text(s.child(ID_SEARCH), "");
@@ -306,6 +361,9 @@ impl App {
     }
 
     fn on_tray_click(&self) {
+        observe::emit(|| Event::TrayInput {
+            input: "left click",
+        });
         self.touch();
         if self.vault.borrow().is_none() {
             self.show_main();
@@ -319,6 +377,9 @@ impl App {
     }
 
     fn on_tray_menu(&self, at: POINT) {
+        observe::emit(|| Event::TrayInput {
+            input: "right click",
+        });
         self.touch();
         // An id of 0 is a separator.
         let unlocked: &[(u32, &str)] = &[
@@ -426,7 +487,13 @@ impl App {
         };
         match deadline {
             Some(at) if tick() >= at => self.lock(),
-            _ => self.arm_auto_lock(),
+            Some(at) => {
+                observe::emit(|| Event::AutoLockPostponed {
+                    remaining: Duration::from_millis(at.saturating_sub(tick())),
+                });
+                self.arm_auto_lock();
+            }
+            None => self.arm_auto_lock(),
         }
     }
 
@@ -481,8 +548,20 @@ impl App {
         };
         match outcome {
             Ok(Ok(())) => self.clip_pending.set(true),
-            Ok(Err(message)) => return s.set_status(message, true),
-            Err(e) => return s.set_status(&e.to_string(), true),
+            Ok(Err(message)) => {
+                observe::emit(|| Event::Failed {
+                    during: "copying to the clipboard",
+                    error: message,
+                });
+                return s.set_status(message, true);
+            }
+            Err(e) => {
+                observe::emit(|| Event::Failed {
+                    during: "reading the password",
+                    error: e.kind(),
+                });
+                return s.set_status(&e.to_string(), true);
+            }
         }
 
         let (deadline, clear_secs) = {
@@ -528,6 +607,9 @@ impl App {
     }
 
     fn on_timer(&self, id: usize) {
+        observe::emit(|| Event::TimerFired {
+            timer: timer_name(id),
+        });
         match id {
             TIMER_AUTOLOCK => self.on_auto_lock_timer(),
             TIMER_CACHE => {
@@ -583,17 +665,37 @@ impl App {
 
     /// Runs on quit and at Windows session end.
     fn shutdown(&self) {
-        self.clear_clipboard();
+        // The retry timer won't outlive the app, so this is the last chance to
+        // take a password off the clipboard. Each attempt waits about 250 ms.
+        for _ in 0..SHUTDOWN_CLIPBOARD_ATTEMPTS {
+            self.clear_clipboard();
+            if !self.clip_pending.get() {
+                break;
+            }
+        }
         if let Some(vault) = self.vault.borrow_mut().as_mut() {
             vault.lock();
         }
         self.main.wipe_secret_fields();
         self.popup.wipe_secret_fields();
         tray::remove(self.main.hwnd());
+        observe::emit(|| Event::AppStopping);
+        observe::flush();
     }
 
-    fn on_theme_changed(&self) {
-        *self.theme.borrow_mut() = Theme::from_system();
+    fn ui_prefs(&self) -> UiPrefs {
+        self.vault
+            .borrow()
+            .as_ref()
+            .map(Vault::ui_prefs)
+            .unwrap_or_default()
+    }
+
+    /// Re-applies the theme, after the setting or the system's own one changed.
+    pub fn apply_theme(&self) {
+        let theme = Theme::new(self.ui_prefs().theme);
+        observe::emit(|| Event::ThemeApplied { dark: theme.dark });
+        *self.theme.borrow_mut() = theme;
         for s in [&self.main, &self.popup] {
             self.theme.borrow().style_titlebar(s.hwnd());
             unsafe extern "system" fn restyle(child: HWND, _: LPARAM) -> BOOL {
@@ -689,10 +791,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     EN_SETFOCUS | EN_KILLFOCUS => invalidate(hwnd),
                     CBN_SELCHANGE => {
                         app.touch();
-                        pages::on_settings_changed(s);
+                        pages::on_combo_changed(s, id);
                     }
                     _ => {}
                 }
+                0
+            }
+            WM_APP_QUIT => {
+                app.quit();
                 0
             }
             WM_APP_CLICK => {
@@ -777,7 +883,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let dpi = dpi_of(hwnd);
                 info.ptMinTrackSize = POINT {
                     x: scale(560, dpi),
-                    y: scale(520, dpi),
+                    y: scale(600, dpi),
                 };
                 0
             }
@@ -806,7 +912,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         == "ImmersiveColorSet"
                         && s.is_main()
                     {
-                        app.on_theme_changed();
+                        app.apply_theme();
                     }
                 }
                 0
@@ -830,16 +936,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 pages::focus(target);
                 0
             }
-            // Both minimise and close send the main window to the tray.
-            WM_SYSCOMMAND if s.is_main() && (w & 0xFFF0) as u32 == SC_MINIMIZE => {
-                show(hwnd, false);
-                0
-            }
             WM_CLOSE => {
-                if s.is_main() {
-                    show(hwnd, false);
-                } else {
+                if s.is_popup() {
                     app.hide_popup();
+                } else if app.ui_prefs().close_action == CloseAction::Quit {
+                    app.quit();
+                } else {
+                    observe::emit(|| Event::WindowHidden {
+                        window: Window::Main,
+                    });
+                    show(hwnd, false);
                 }
                 0
             }
@@ -908,24 +1014,12 @@ fn create_window(s: &Surface, title: &str, style: u32, ex: u32, w: i32, h: i32) 
     }
 }
 
-fn parse_args() -> (PathBuf, bool) {
-    let mut path = None;
-    let mut start_in_tray = false;
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--vault" {
-            path = args
-                .next()
-                .map(|p| std::path::absolute(&p).unwrap_or_else(|_| PathBuf::from(p)));
-        } else if arg == "--tray" {
-            start_in_tray = true;
-        }
-    }
-    let path = path.unwrap_or_else(|| {
-        let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        base.join("Latchkey").join("vault.db")
-    });
-    (path, start_in_tray)
+/// The main window, for the debug terminal's thread to ask the app to quit.
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+fn request_quit() -> bool {
+    let window = MAIN_WINDOW.load(Ordering::Acquire);
+    window != 0 && unsafe { PostMessageW(window as HWND, WM_APP_QUIT, 0, 0) } != 0
 }
 
 fn fatal(message: &str) -> ! {
@@ -950,7 +1044,9 @@ fn instance_tag(path: &std::path::Path) -> String {
 }
 
 pub fn run() {
-    let (path, start_in_tray) = parse_args();
+    let options = Options::from_args();
+    let path = options.vault;
+    let start_in_tray = options.start_in_tray;
     let tag = instance_tag(&path);
     let msg_activate = unsafe { RegisterWindowMessageW(wide(&format!("{tag}-activate")).as_ptr()) };
 
@@ -969,6 +1065,23 @@ pub fn run() {
         InitCommonControlsEx(&controls);
     }
 
+    if options.debug
+        && let Some(problem) = debug_console::start(options.log_file.as_deref(), request_quit)
+    {
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(&problem).as_ptr(),
+                wide("Latchkey").as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    observe::emit(|| Event::AppStarted {
+        vault: path.clone(),
+        vault_exists: Vault::exists(&path),
+    });
+
     let vault = if Vault::exists(&path) {
         match Vault::open(&path) {
             Ok(vault) => Some(vault),
@@ -981,11 +1094,16 @@ pub fn run() {
         None
     };
     let has_vault = vault.is_some();
+    let theme_choice = vault
+        .as_ref()
+        .map(Vault::ui_prefs)
+        .unwrap_or_default()
+        .theme;
 
     let state: &'static App = Box::leak(Box::new(App {
         path,
         vault: RefCell::new(vault),
-        theme: RefCell::new(Theme::from_system()),
+        theme: RefCell::new(Theme::new(theme_choice)),
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
         last_activity: Cell::new(tick()),
@@ -1006,7 +1124,7 @@ pub fn run() {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         WS_EX_CONTROLPARENT,
         720,
-        560,
+        640,
     );
     create_window(
         &state.popup,
@@ -1031,6 +1149,7 @@ pub fn run() {
         .goto(if has_vault { Page::Unlock } else { Page::Setup });
     state.popup.goto(Page::Unlock);
     tray::add(state.main.hwnd(), WM_APP_TRAY, true);
+    MAIN_WINDOW.store(state.main.hwnd() as isize, Ordering::Release);
 
     // Setup can't happen in the tray, so a new vault always opens the window.
     if !start_in_tray || !has_vault {

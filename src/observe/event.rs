@@ -1,0 +1,290 @@
+//! Everything that can be observed.
+//!
+//! This vocabulary is the safety boundary of the debug log, so it is built to
+//! have nowhere to put a secret. A field can only be:
+//!
+//! * a number, duration or enum;
+//! * a `&'static str`, which is a label fixed at compile time, so it cannot hold
+//!   a password typed or decrypted at runtime;
+//! * an [`AccountRef`], derived from an account's random id and not its name;
+//! * a [`Blob`], a summary of bytes as stored in the database, which only this
+//!   crate can create and only from data already on disk in the clear.
+//!
+//! Account names and usernames are absent too: they are encrypted at rest, and a
+//! terminal's scrollback is not.
+//!
+//! Adding a `String` or `Vec<u8>` field here would undo this. Don't.
+
+use crate::crypto::KdfParams;
+use crate::settings::{Settings, UiPrefs};
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// A part of the system that data moves between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Actor {
+    User,
+    App,
+    Screen,
+    Vault,
+    Crypto,
+    Cache,
+    Database,
+    Clipboard,
+    Timer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    Main,
+    Popup,
+}
+
+/// The first bytes of an account's random id: enough to follow one account
+/// through the log, while saying nothing about which account it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccountRef([u8; 4]);
+
+impl AccountRef {
+    pub fn new(id: &[u8; 16]) -> Self {
+        Self([id[0], id[1], id[2], id[3]])
+    }
+}
+
+impl fmt::Display for AccountRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for AccountRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// The size and outer bytes of a value stored in the database, so the log can
+/// show ciphertext actually moving around. For ciphertext the outer bytes are
+/// part of the random nonce and the authentication tag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Blob {
+    len: usize,
+    head: [u8; 4],
+    tail: [u8; 4],
+}
+
+impl Blob {
+    /// Only for bytes that are stored in the vault file as they are. Crate-private
+    /// so that code outside the core has no way to summarise a secret.
+    pub(crate) fn of_stored(bytes: &[u8]) -> Self {
+        let mut head = [0; 4];
+        let mut tail = [0; 4];
+        if bytes.len() >= 8 {
+            head.copy_from_slice(&bytes[..4]);
+            tail.copy_from_slice(&bytes[bytes.len() - 4..]);
+        }
+        Self {
+            len: bytes.len(),
+            head,
+            tail,
+        }
+    }
+}
+
+impl fmt::Display for Blob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} B", self.len)?;
+        if self.len >= 8 {
+            f.write_str(" [")?;
+            for byte in self.head {
+                write!(f, "{byte:02x}")?;
+            }
+            f.write_str("..")?;
+            for byte in self.tail {
+                write!(f, "{byte:02x}")?;
+            }
+            f.write_str("]")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Blob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    // The app and its windows.
+    AppStarted {
+        vault: PathBuf,
+        vault_exists: bool,
+    },
+    AppStopping,
+    WindowShown {
+        window: Window,
+    },
+    WindowHidden {
+        window: Window,
+    },
+    PageShown {
+        window: Window,
+        page: &'static str,
+    },
+    ThemeApplied {
+        dark: bool,
+    },
+    Failed {
+        during: &'static str,
+        error: &'static str,
+    },
+
+    // What the user did.
+    ButtonPressed {
+        window: Window,
+        button: &'static str,
+        account: Option<AccountRef>,
+    },
+    TrayInput {
+        input: &'static str,
+    },
+
+    // Timers.
+    TimerArmed {
+        timer: &'static str,
+        after: Duration,
+    },
+    TimerFired {
+        timer: &'static str,
+    },
+    AutoLockPostponed {
+        remaining: Duration,
+    },
+
+    // Vault lifecycle.
+    VaultCreated,
+    VaultOpened {
+        prefs: UiPrefs,
+    },
+    Unlocked {
+        accounts: usize,
+        damaged: usize,
+    },
+    UnlockRejected,
+    Locked {
+        accounts_wiped: usize,
+        cached_plaintext_wiped: bool,
+    },
+    SettingsChanged {
+        settings: Settings,
+    },
+    PrefsChanged {
+        prefs: UiPrefs,
+    },
+    MasterPasswordChanged,
+
+    // Cryptography.
+    KeyDerivationStarted {
+        kdf: KdfParams,
+    },
+    KeyDerived {
+        took: Duration,
+    },
+    Encrypted {
+        field: &'static str,
+        account: Option<AccountRef>,
+        ciphertext: Blob,
+        took: Duration,
+    },
+    Decrypted {
+        field: &'static str,
+        account: Option<AccountRef>,
+        ciphertext: Blob,
+        took: Duration,
+    },
+    AuthenticationFailed {
+        field: &'static str,
+        account: Option<AccountRef>,
+        ciphertext: Blob,
+    },
+
+    // The database.
+    DbRead {
+        target: &'static str,
+        account: Option<AccountRef>,
+        value: Option<Blob>,
+    },
+    DbWrite {
+        operation: &'static str,
+        target: &'static str,
+        account: Option<AccountRef>,
+        bytes: usize,
+    },
+
+    // The plaintext cache.
+    CacheHit {
+        account: AccountRef,
+        restarted_for: Duration,
+    },
+    CacheMiss {
+        account: AccountRef,
+    },
+    CacheStored {
+        account: AccountRef,
+        valid_for: Duration,
+    },
+    CacheWiped {
+        reason: &'static str,
+    },
+
+    // The clipboard.
+    ClipboardWritten {
+        bytes: usize,
+    },
+    ClipboardCleared,
+    ClipboardLeftAlone,
+    ClipboardBusy,
+}
+
+impl Event {
+    /// Where the data or control in this event is coming from and going to.
+    pub fn route(&self) -> (Actor, Actor) {
+        use Actor::*;
+        match self {
+            Event::AppStarted { .. } | Event::AppStopping | Event::Failed { .. } => (App, App),
+            Event::WindowShown { .. }
+            | Event::WindowHidden { .. }
+            | Event::PageShown { .. }
+            | Event::ThemeApplied { .. } => (App, Screen),
+            Event::ButtonPressed { .. } | Event::TrayInput { .. } => (User, App),
+            Event::TimerArmed { .. } => (App, Timer),
+            Event::TimerFired { .. } => (Timer, App),
+            Event::AutoLockPostponed { .. } => (App, Timer),
+            Event::VaultCreated
+            | Event::VaultOpened { .. }
+            | Event::Unlocked { .. }
+            | Event::UnlockRejected
+            | Event::Locked { .. }
+            | Event::MasterPasswordChanged => (Vault, App),
+            Event::SettingsChanged { .. } | Event::PrefsChanged { .. } => (App, Vault),
+            Event::KeyDerivationStarted { .. } => (Vault, Crypto),
+            Event::KeyDerived { .. }
+            | Event::Encrypted { .. }
+            | Event::Decrypted { .. }
+            | Event::AuthenticationFailed { .. } => (Crypto, Vault),
+            Event::DbRead { .. } => (Database, Vault),
+            Event::DbWrite { .. } => (Vault, Database),
+            Event::CacheHit { .. } | Event::CacheMiss { .. } => (Cache, Vault),
+            Event::CacheStored { .. } => (Vault, Cache),
+            Event::CacheWiped { .. } => (Cache, Cache),
+            Event::ClipboardWritten { .. } | Event::ClipboardCleared => (App, Clipboard),
+            Event::ClipboardLeftAlone | Event::ClipboardBusy => (Clipboard, App),
+        }
+    }
+}

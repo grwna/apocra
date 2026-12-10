@@ -2,7 +2,7 @@
 
 A lightweight local password manager for Windows. It runs as a normal window or
 from the system tray, where clicking the icon opens a small popup listing your
-accounts with a Copy button on each.
+accounts with a "Get PW" button on each, which copies that password.
 
 Passwords are write-only: once saved they can never be viewed in the app, only
 copied to the clipboard.
@@ -24,9 +24,12 @@ run it; running it from a `\\wsl$` path is not recommended.
 |---|---|
 | `--tray` | Start hidden in the tray |
 | `--vault <path>` | Use a different vault file (default `%APPDATA%\Latchkey\vault.db`) |
+| `--debug` | Open a terminal alongside the app showing what it does (see below) |
+| `--log-file <path>` | Also save that log to a file. Implies `--debug` |
 
-Minimise and X both send the window to the tray. Quit from the tray icon's
-right-click menu, or from Settings.
+Minimise goes to the taskbar. X sends the window to the tray or closes the app,
+whichever you choose in Settings (the tray by default). You can also quit from the
+tray icon's right-click menu, or from Settings.
 
 ## Tests
 
@@ -58,9 +61,10 @@ front end (`src/ui`).
 one small blob, atomically.
 
 **What's on disk.** Everything sensitive is encrypted: passwords, account names,
-usernames and settings. Each ciphertext is bound to its vault, row and field, so it
-can't be swapped into another row. A stolen file reveals only how many accounts
-exist.
+usernames and the security settings. Each ciphertext is bound to its vault, row and
+field, so it can't be swapped into another row. A stolen file reveals only how many
+accounts exist, plus the theme and X button choices. Those two are deliberately
+unencrypted, because they have to apply before the vault is unlocked.
 
 **Copying.** Each press decrypts, unless a press within the configured window
 already did. Each press restarts that window, at most one plaintext is cached, and
@@ -70,6 +74,41 @@ and on quit, but only if it still holds what Latchkey put there.
 
 **Auto-lock.** Counts time since you last used Latchkey itself, not the computer, so
 it locks even if you are busy in other apps. It is timer-driven, with no polling.
+
+## Debug mode
+
+`latchkey.exe --debug` opens a terminal next to the app that shows, live, how data
+moves between its parts:
+
+```
+  time (s)      from   to         what
+    4.102       user → app        pressed Get PW for account 9ea1cf55 (tray popup)
+    4.102      cache → vault      miss for account 9ea1cf55
+    4.102         db → vault      SELECT accounts.password of account 9ea1cf55: 59 B [c3a1f09d..7be20c14]
+    4.102     crypto → vault      decrypted password of account 9ea1cf55 from 59 B [c3a1f09d..7be20c14] in 31.0µs
+    4.103        app → clipboard  password written, 40 B, excluded from history and cloud sync
+    4.103      vault → cache      holding password of account 9ea1cf55 for 5.0s
+```
+
+Closing the terminal or pressing Ctrl+C in it quits the app cleanly. If Latchkey is
+already running, it has to be quit first for `--debug` to take effect.
+
+**Secrets can't reach the log.** Events only have fields that can't hold a secret:
+numbers, enums, labels fixed at compile time, the first bytes of an account's random
+id, and summaries of bytes already stored in the file. Account names and usernames
+are left out as well. The log does show password *lengths*, as the vault file already
+does.
+
+**How it's structured.** `src/observe` defines the events and a `Sink` trait.
+
+- App code only calls `observe::emit(|| Event::...)`, and has no idea whether anything
+  is listening. With no sink installed the closure never runs.
+- `src/ui/debug_console.rs` opens the terminal and installs a sink at startup. It is the
+  only code that knows the terminal exists, and it touches nothing else in the app.
+- Writing happens on a background thread, because selecting text in a console pauses
+  whatever writes to it, which must not freeze the UI or delay auto-lock.
+
+To send events somewhere else, implement `Sink` and install it; no app code changes.
 
 ## Limits
 

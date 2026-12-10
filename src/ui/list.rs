@@ -25,6 +25,7 @@ const ID_EMPTY: i32 = 999;
 pub const LIST_CLASS: &str = "LatchkeyList";
 
 const ROW_HEIGHT: i32 = 54;
+const COPY_LABEL: &str = "Get PW";
 
 pub struct ListState {
     pub hwnd: Cell<HWND>,
@@ -147,7 +148,7 @@ fn ensure_pool(s: &Surface) {
         );
         Style::Small.apply(user);
         set_font(user, s.fonts.borrow().for_style(Style::Small));
-        make_button(s, list, row, SLOT_COPY, "Copy", Style::Primary);
+        make_button(s, list, row, SLOT_COPY, COPY_LABEL, Style::Primary);
         if s.is_main() {
             make_button(s, list, row, SLOT_EDIT, "Edit", Style::Secondary);
             make_button(s, list, row, SLOT_DELETE, "Delete", Style::Danger);
@@ -267,7 +268,7 @@ pub fn bind(s: &Surface) {
         show(name, true);
 
         let is_copied = id.is_some() && id == copied;
-        set_text(buttons[0].0, if is_copied { "Copied" } else { "Copy" });
+        set_text(buttons[0].0, if is_copied { "Copied" } else { COPY_LABEL });
         invalidate(buttons[0].0);
     }
     invalidate(list);

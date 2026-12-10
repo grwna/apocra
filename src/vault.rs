@@ -9,10 +9,12 @@
 //! stolen file reveals only how many accounts there are.
 
 use crate::crypto::{self, KdfParams, SALT_LEN};
-use crate::settings::Settings;
+use crate::observe::{self, AccountRef, Blob, Event};
+use crate::settings::{Settings, UiPrefs};
 use crate::{Error, Result, SecretBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const APPLICATION_ID: i32 = 0x4C4B_4559; // "LKEY"
@@ -45,11 +47,14 @@ pub struct UnlockRequest {
 impl UnlockRequest {
     /// Runs Argon2id and unwraps the vault key.
     pub fn derive(&self, master: &[u8]) -> Result<VaultKey> {
-        let wrapping = crypto::derive_key(master, &self.salt, self.kdf)?;
+        let wrapping = derive_key(master, &self.salt, self.kdf)?;
         let aad = wrap_aad(&self.vault_id, &self.salt, self.kdf);
-        match crypto::open(&wrapping, &aad, &self.wrapped_key) {
+        match open(&wrapping, &aad, "vault key", None, &self.wrapped_key) {
             Ok(key) if key.len() == crypto::KEY_LEN => Ok(VaultKey(key)),
-            _ => Err(Error::WrongPassword),
+            _ => {
+                observe::emit(|| Event::UnlockRejected);
+                Err(Error::WrongPassword)
+            }
         }
     }
 }
@@ -76,6 +81,7 @@ struct Unlocked {
 pub struct Vault {
     conn: Connection,
     header: UnlockRequest,
+    ui_prefs: UiPrefs,
     unlocked: Option<Unlocked>,
 }
 
@@ -95,6 +101,76 @@ fn wrap_aad(vault_id: &[u8; 16], salt: &[u8; SALT_LEN], kdf: KdfParams) -> Vec<u
         id.extend_from_slice(&v.to_le_bytes());
     }
     aad(vault_id, "wrapped-key", &id)
+}
+
+fn account_ref(id: &AccountId) -> AccountRef {
+    AccountRef::new(id)
+}
+
+fn derive_key(master: &[u8], salt: &[u8], kdf: KdfParams) -> Result<SecretBuf> {
+    observe::emit(|| Event::KeyDerivationStarted { kdf });
+    let started = Instant::now();
+    let key = crypto::derive_key(master, salt, kdf)?;
+    observe::emit(|| Event::KeyDerived {
+        took: started.elapsed(),
+    });
+    Ok(key)
+}
+
+/// [`crypto::seal`], reported to any observer.
+fn seal(
+    key: &SecretBuf,
+    aad: &[u8],
+    field: &'static str,
+    account: Option<&AccountId>,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let blob = crypto::seal(key, aad, plaintext)?;
+    observe::emit(|| Event::Encrypted {
+        field,
+        account: account.map(account_ref),
+        ciphertext: Blob::of_stored(&blob),
+        took: started.elapsed(),
+    });
+    Ok(blob)
+}
+
+/// [`crypto::open`], reported to any observer.
+fn open(
+    key: &SecretBuf,
+    aad: &[u8],
+    field: &'static str,
+    account: Option<&AccountId>,
+    blob: &[u8],
+) -> Result<SecretBuf> {
+    let started = Instant::now();
+    let result = crypto::open(key, aad, blob);
+    observe::emit(|| {
+        let account = account.map(account_ref);
+        let ciphertext = Blob::of_stored(blob);
+        if result.is_ok() {
+            Event::Decrypted {
+                field,
+                account,
+                ciphertext,
+                took: started.elapsed(),
+            }
+        } else {
+            Event::AuthenticationFailed {
+                field,
+                account,
+                ciphertext,
+            }
+        }
+    });
+    result
+}
+
+fn wipe_cache(state: &mut Unlocked, reason: &'static str) {
+    if state.cache.take().is_some() {
+        observe::emit(|| Event::CacheWiped { reason });
+    }
 }
 
 fn check_master(master: &[u8]) -> Result<()> {
@@ -133,22 +209,34 @@ fn not_a_database_is_unsupported(e: Error) -> Error {
     }
 }
 
-fn put_meta(conn: &Connection, key: &str, value: &[u8]) -> Result<()> {
+fn put_meta(conn: &Connection, key: &'static str, value: &[u8]) -> Result<()> {
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         params![key, value],
     )?;
+    observe::emit(|| Event::DbWrite {
+        operation: "UPSERT",
+        target: key,
+        account: None,
+        bytes: value.len(),
+    });
     Ok(())
 }
 
-fn get_meta(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
-    Ok(conn
+fn get_meta(conn: &Connection, key: &'static str) -> Result<Option<Vec<u8>>> {
+    let value: Option<Vec<u8>> = conn
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-        .optional()?)
+        .optional()?;
+    observe::emit(|| Event::DbRead {
+        target: key,
+        account: None,
+        value: value.as_deref().map(Blob::of_stored),
+    });
+    Ok(value)
 }
 
-fn require_meta<const N: usize>(conn: &Connection, key: &str) -> Result<[u8; N]> {
+fn require_meta<const N: usize>(conn: &Connection, key: &'static str) -> Result<[u8; N]> {
     get_meta(conn, key)?
         .and_then(|v| v.try_into().ok())
         .ok_or(Error::UnsupportedFormat)
@@ -198,9 +286,14 @@ impl Vault {
         let vault_id: [u8; 16] = crypto::random_bytes()?;
         let salt: [u8; SALT_LEN] = crypto::random_bytes()?;
         let key = crypto::random_key()?;
-        let wrapping = crypto::derive_key(master, &salt, kdf)?;
-        let wrapped_key =
-            crypto::seal(&wrapping, &wrap_aad(&vault_id, &salt, kdf), key.as_slice())?;
+        let wrapping = derive_key(master, &salt, kdf)?;
+        let wrapped_key = seal(
+            &wrapping,
+            &wrap_aad(&vault_id, &salt, kdf),
+            "vault key",
+            None,
+            key.as_slice(),
+        )?;
 
         // Built under a temporary name and renamed once complete, so a crash
         // here can never leave a half-made file that blocks first-run setup.
@@ -237,8 +330,10 @@ impl Vault {
         let mut vault = Self {
             conn,
             header,
+            ui_prefs: UiPrefs::default(),
             unlocked: None,
         };
+        observe::emit(|| Event::VaultCreated);
         vault.finish_unlock(VaultKey(key))?;
         Ok(vault)
     }
@@ -262,9 +357,15 @@ impl Vault {
             kdf: kdf_from_bytes(require_meta(&conn, "kdf")?).validate()?,
             wrapped_key: get_meta(&conn, "wrapped_key")?.ok_or(Error::UnsupportedFormat)?,
         };
+        // Vaults made before these preferences existed have no row: defaults apply.
+        let ui_prefs = get_meta(&conn, "ui_prefs")?
+            .and_then(|bytes| UiPrefs::decode(&bytes))
+            .unwrap_or_default();
+        observe::emit(|| Event::VaultOpened { prefs: ui_prefs });
         Ok(Self {
             conn,
             header,
+            ui_prefs,
             unlocked: None,
         })
     }
@@ -289,9 +390,13 @@ impl Vault {
         let accounts = self.load_accounts(&key)?;
         // Damaged settings fall back to the defaults, which are the safe ones.
         let settings = get_meta(&self.conn, "settings")?
-            .and_then(|blob| crypto::open(&key, &self.settings_aad(), &blob).ok())
+            .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
             .and_then(|plain| Settings::decode(plain.as_slice()))
             .unwrap_or_default();
+        observe::emit(|| Event::Unlocked {
+            accounts: accounts.len(),
+            damaged: accounts.iter().filter(|a| a.damaged).count(),
+        });
         self.unlocked = Some(Unlocked {
             key,
             accounts,
@@ -305,7 +410,12 @@ impl Vault {
     /// Drops the key, the decrypted metadata and any cached plaintext. All are
     /// wiped by their destructors.
     pub fn lock(&mut self) {
-        self.unlocked = None;
+        if let Some(state) = self.unlocked.take() {
+            observe::emit(|| Event::Locked {
+                accounts_wiped: state.accounts.len(),
+                cached_plaintext_wiped: state.cache.is_some(),
+            });
+        }
     }
 
     fn state(&self) -> Result<&Unlocked> {
@@ -324,14 +434,24 @@ impl Vault {
         aad(&self.header.vault_id, field, id)
     }
 
+    fn seal_field(
+        &self,
+        key: &SecretBuf,
+        field: &'static str,
+        id: &AccountId,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        seal(key, &self.field_aad(field, id), field, Some(id), plaintext)
+    }
+
     fn open_text(
         &self,
         key: &SecretBuf,
-        field: &str,
+        field: &'static str,
         id: &AccountId,
         blob: &[u8],
     ) -> Result<Zeroizing<String>> {
-        let plain = crypto::open(key, &self.field_aad(field, id), blob)?;
+        let plain = open(key, &self.field_aad(field, id), field, Some(id), blob)?;
         let text = std::str::from_utf8(plain.as_slice()).map_err(|_| Error::Corrupt)?;
         Ok(Zeroizing::new(text.to_owned()))
     }
@@ -353,6 +473,16 @@ impl Vault {
             let Ok(id) = AccountId::try_from(id) else {
                 continue;
             };
+            observe::emit(|| Event::DbRead {
+                target: "accounts.name",
+                account: Some(account_ref(&id)),
+                value: Some(Blob::of_stored(&name)),
+            });
+            observe::emit(|| Event::DbRead {
+                target: "accounts.username",
+                account: Some(account_ref(&id)),
+                value: Some(Blob::of_stored(&username)),
+            });
             // One damaged row must not lock the user out of all the others.
             let account = match (
                 self.open_text(key, "name", &id, &name),
@@ -402,13 +532,19 @@ impl Vault {
         }
         let id: AccountId = crypto::random_bytes()?;
         let key = &self.state()?.key;
-        let name_ct = crypto::seal(key, &self.field_aad("name", &id), name.as_bytes())?;
-        let user_ct = crypto::seal(key, &self.field_aad("username", &id), username.as_bytes())?;
-        let pass_ct = crypto::seal(key, &self.field_aad("password", &id), password)?;
+        let name_ct = self.seal_field(key, "name", &id, name.as_bytes())?;
+        let user_ct = self.seal_field(key, "username", &id, username.as_bytes())?;
+        let pass_ct = self.seal_field(key, "password", &id, password)?;
         self.conn.execute(
             "INSERT INTO accounts (id, name, username, password) VALUES (?1, ?2, ?3, ?4)",
             params![&id[..], name_ct, user_ct, pass_ct],
         )?;
+        observe::emit(|| Event::DbWrite {
+            operation: "INSERT",
+            target: "accounts",
+            account: Some(account_ref(&id)),
+            bytes: name_ct.len() + user_ct.len() + pass_ct.len(),
+        });
 
         let state = self.state_mut()?;
         state.accounts.push(Account {
@@ -438,10 +574,10 @@ impl Vault {
             return Err(Error::Invalid("Enter a password."));
         }
         let key = &self.state()?.key;
-        let name_ct = crypto::seal(key, &self.field_aad("name", id), name.as_bytes())?;
-        let user_ct = crypto::seal(key, &self.field_aad("username", id), username.as_bytes())?;
+        let name_ct = self.seal_field(key, "name", id, name.as_bytes())?;
+        let user_ct = self.seal_field(key, "username", id, username.as_bytes())?;
         let pass_ct = new_password
-            .map(|p| crypto::seal(key, &self.field_aad("password", id), p))
+            .map(|p| self.seal_field(key, "password", id, p))
             .transpose()?;
 
         let changed = self.conn.execute(
@@ -452,9 +588,15 @@ impl Vault {
         if changed == 0 {
             return Err(Error::NotFound);
         }
+        observe::emit(|| Event::DbWrite {
+            operation: "UPDATE",
+            target: "accounts",
+            account: Some(account_ref(id)),
+            bytes: name_ct.len() + user_ct.len() + pass_ct.as_ref().map_or(0, Vec::len),
+        });
 
         let state = self.state_mut()?;
-        state.cache = None;
+        wipe_cache(state, "account edited");
         if let Some(account) = state.accounts.iter_mut().find(|a| &a.id == id) {
             account.name = Zeroizing::new(name.to_owned());
             account.username = Zeroizing::new(username.to_owned());
@@ -468,8 +610,14 @@ impl Vault {
         self.state()?;
         self.conn
             .execute("DELETE FROM accounts WHERE id = ?1", [&id[..]])?;
+        observe::emit(|| Event::DbWrite {
+            operation: "DELETE",
+            target: "accounts",
+            account: Some(account_ref(id)),
+            bytes: 0,
+        });
         let state = self.state_mut()?;
-        state.cache = None;
+        wipe_cache(state, "account deleted");
         state.accounts.retain(|a| &a.id != id);
         Ok(())
     }
@@ -492,10 +640,17 @@ impl Vault {
         if let Some(cache) = &mut state.cache {
             if &cache.id == id && now_ms < cache.expires_ms {
                 cache.expires_ms = now_ms.saturating_add(ttl_ms);
+                observe::emit(|| Event::CacheHit {
+                    account: account_ref(id),
+                    restarted_for: Duration::from_millis(ttl_ms),
+                });
                 return Ok(use_password(cache.plaintext.as_slice()));
             }
-            state.cache = None;
+            wipe_cache(state, "replaced by another account's password");
         }
+        observe::emit(|| Event::CacheMiss {
+            account: account_ref(id),
+        });
 
         let blob: Vec<u8> = self
             .conn
@@ -506,12 +661,21 @@ impl Vault {
             )
             .optional()?
             .ok_or(Error::NotFound)?;
+        observe::emit(|| Event::DbRead {
+            target: "accounts.password",
+            account: Some(account_ref(id)),
+            value: Some(Blob::of_stored(&blob)),
+        });
         let aad = self.field_aad("password", id);
         let state = self.state_mut()?;
-        let plaintext = crypto::open(&state.key, &aad, &blob)?;
+        let plaintext = open(&state.key, &aad, "password", Some(id), &blob)?;
         state.decryptions += 1;
         let result = use_password(plaintext.as_slice());
         if ttl_ms > 0 {
+            observe::emit(|| Event::CacheStored {
+                account: account_ref(id),
+                valid_for: Duration::from_millis(ttl_ms),
+            });
             state.cache = Some(PlaintextCache {
                 id: *id,
                 plaintext,
@@ -533,7 +697,7 @@ impl Vault {
             return false;
         };
         if state.cache.as_ref().is_some_and(|c| now_ms >= c.expires_ms) {
-            state.cache = None;
+            wipe_cache(state, "window expired");
         }
         state.cache.is_some()
     }
@@ -543,17 +707,38 @@ impl Vault {
         self.unlocked.as_ref().map_or(0, |u| u.decryptions)
     }
 
+    /// Available while locked, since the lock screen needs them.
+    pub fn ui_prefs(&self) -> UiPrefs {
+        self.ui_prefs
+    }
+
+    /// Changing preferences requires being unlocked, even though reading doesn't.
+    pub fn set_ui_prefs(&mut self, prefs: UiPrefs) -> Result<()> {
+        self.state()?;
+        put_meta(&self.conn, "ui_prefs", &prefs.encode())?;
+        self.ui_prefs = prefs;
+        observe::emit(|| Event::PrefsChanged { prefs });
+        Ok(())
+    }
+
     pub fn settings(&self) -> Result<Settings> {
         Ok(self.state()?.settings)
     }
 
     pub fn set_settings(&mut self, settings: Settings) -> Result<()> {
-        let blob = crypto::seal(&self.state()?.key, &self.settings_aad(), &settings.encode())?;
+        let blob = seal(
+            &self.state()?.key,
+            &self.settings_aad(),
+            "settings",
+            None,
+            &settings.encode(),
+        )?;
         put_meta(&self.conn, "settings", &blob)?;
         let state = self.state_mut()?;
         state.settings = settings;
         // The cached plaintext was admitted under the old TTL.
-        state.cache = None;
+        wipe_cache(state, "settings changed");
+        observe::emit(|| Event::SettingsChanged { settings });
         Ok(())
     }
 
@@ -568,10 +753,12 @@ impl Vault {
         let vault_id = self.header.vault_id;
         let kdf = KdfParams::DEFAULT;
         let salt: [u8; SALT_LEN] = crypto::random_bytes()?;
-        let wrapping = crypto::derive_key(new, &salt, kdf)?;
-        let wrapped_key = crypto::seal(
+        let wrapping = derive_key(new, &salt, kdf)?;
+        let wrapped_key = seal(
             &wrapping,
             &wrap_aad(&vault_id, &salt, kdf),
+            "vault key",
+            None,
             self.state()?.key.as_slice(),
         )?;
 
@@ -586,6 +773,7 @@ impl Vault {
             kdf,
             wrapped_key,
         };
+        observe::emit(|| Event::MasterPasswordChanged);
         Ok(())
     }
 }
@@ -593,6 +781,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{CloseAction, ThemeChoice};
     use std::path::PathBuf;
 
     const FAST: KdfParams = KdfParams {
@@ -1055,6 +1244,90 @@ mod tests {
         let mut v = Vault::open(&t.path).unwrap();
         v.unlock(MASTER).unwrap();
         assert_eq!(v.settings().unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn ui_prefs_persist_and_are_readable_before_unlocking() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(v.ui_prefs(), UiPrefs::default());
+        let prefs = UiPrefs {
+            theme: ThemeChoice::Light,
+            close_action: CloseAction::Quit,
+        };
+        v.set_ui_prefs(prefs).unwrap();
+        drop(v);
+
+        let v = Vault::open(&t.path).unwrap();
+        assert!(v.is_locked());
+        assert_eq!(v.ui_prefs(), prefs);
+    }
+
+    #[test]
+    fn ui_prefs_cannot_be_changed_while_locked() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.lock();
+        let prefs = UiPrefs {
+            theme: ThemeChoice::Dark,
+            close_action: CloseAction::Tray,
+        };
+        assert!(matches!(v.set_ui_prefs(prefs), Err(Error::Locked)));
+        assert_eq!(v.ui_prefs(), UiPrefs::default());
+    }
+
+    #[test]
+    fn vault_from_before_ui_prefs_existed_opens_with_defaults() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let id = v.add_account("a", "", b"pw").unwrap();
+        v.set_ui_prefs(UiPrefs {
+            theme: ThemeChoice::Dark,
+            close_action: CloseAction::Quit,
+        })
+        .unwrap();
+        drop(v);
+        t.raw()
+            .execute("DELETE FROM meta WHERE key = 'ui_prefs'", [])
+            .unwrap();
+
+        let mut v = Vault::open(&t.path).unwrap();
+        assert_eq!(v.ui_prefs(), UiPrefs::default());
+        v.unlock(MASTER).unwrap();
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"pw");
+    }
+
+    #[test]
+    fn invalid_stored_ui_prefs_fall_back_to_defaults() {
+        let t = TempVault::new();
+        drop(t.create());
+        t.raw()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('ui_prefs', x'FFFF')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(Vault::open(&t.path).unwrap().ui_prefs(), UiPrefs::default());
+    }
+
+    #[test]
+    fn changing_ui_prefs_leaves_the_plaintext_cache_alone() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.set_settings(Settings {
+            plaintext_cache_secs: 10,
+            ..Settings::default()
+        })
+        .unwrap();
+        let id = v.add_account("a", "", b"pw").unwrap();
+        password_of(&mut v, &id, 0).unwrap();
+        v.set_ui_prefs(UiPrefs {
+            theme: ThemeChoice::Dark,
+            ..UiPrefs::default()
+        })
+        .unwrap();
+        password_of(&mut v, &id, 1).unwrap();
+        assert_eq!(v.decryption_count(), 1);
     }
 
     #[test]

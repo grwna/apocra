@@ -3,8 +3,10 @@
 
 mod app;
 mod clipboard;
+mod debug_console;
 mod kit;
 mod list;
+mod options;
 mod pages;
 mod tray;
 

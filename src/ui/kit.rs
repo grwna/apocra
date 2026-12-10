@@ -4,7 +4,7 @@
 //! null handle makes a call fail harmlessly rather than touch invalid memory.
 //! Pointers passed are to locals or NUL-terminated buffers that outlive the call.
 
-use latchkey::SecretBuf;
+use latchkey::{SecretBuf, ThemeChoice};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -156,7 +156,7 @@ pub fn scale(v: i32, dpi: i32) -> i32 {
     (v * dpi + 48) / 96
 }
 
-/// Colours and brushes for the current system light/dark setting.
+/// Colours and brushes for the light or dark theme.
 pub struct Theme {
     pub dark: bool,
     pub bg: u32,
@@ -195,8 +195,12 @@ fn system_uses_dark_mode() -> bool {
 }
 
 impl Theme {
-    pub fn from_system() -> Self {
-        let dark = system_uses_dark_mode();
+    pub fn new(choice: ThemeChoice) -> Self {
+        let dark = match choice {
+            ThemeChoice::System => system_uses_dark_mode(),
+            ThemeChoice::Light => false,
+            ThemeChoice::Dark => true,
+        };
         let (bg, surface, raised, raised_hover, border, text, muted, danger) = if dark {
             (
                 rgb(0x1F, 0x20, 0x24),
@@ -264,6 +268,16 @@ impl Theme {
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
                 (&raw const on).cast(),
                 4,
+            );
+            // Repaints the title bar now, not whenever it next changes.
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }

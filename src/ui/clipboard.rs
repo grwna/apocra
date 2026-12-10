@@ -1,6 +1,7 @@
 //! Writes passwords to the clipboard without leaving copies behind.
 
 use super::kit::wide;
+use latchkey::observe::{self, Event};
 use std::ptr::copy_nonoverlapping;
 use std::thread::sleep;
 use std::time::Duration;
@@ -101,6 +102,9 @@ pub fn copy_secret(owner: HWND, utf8: &[u8]) -> Result<(), &'static str> {
     if !written {
         return Err("Could not write to the clipboard.");
     }
+    observe::emit(|| Event::ClipboardWritten {
+        bytes: utf16.len() * 2,
+    });
     Ok(())
 }
 
@@ -113,15 +117,18 @@ pub fn copy_secret(owner: HWND, utf8: &[u8]) -> Result<(), &'static str> {
 pub fn clear_if_ours(owner: HWND) -> bool {
     // SAFETY: no preconditions.
     if unsafe { GetClipboardOwner() } != owner {
+        observe::emit(|| Event::ClipboardLeftAlone);
         return true;
     }
     if !open(owner) {
+        observe::emit(|| Event::ClipboardBusy);
         return false;
     }
     // SAFETY: opened above. Rechecked now that nobody else can write.
     unsafe {
         if GetClipboardOwner() == owner {
             EmptyClipboard();
+            observe::emit(|| Event::ClipboardCleared);
         }
         CloseClipboard();
     }

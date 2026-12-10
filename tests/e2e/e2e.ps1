@@ -20,6 +20,8 @@ public static class W {
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int cy, uint flags);
     [DllImport("user32")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32")] public static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32")] public static extern int GetDlgCtrlID(IntPtr h);
@@ -35,6 +37,8 @@ public static class W {
     [DllImport("user32")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32")] public static extern bool OpenClipboard(IntPtr h);
     [DllImport("user32")] public static extern bool CloseClipboard();
+    [DllImport("user32")] public static extern IntPtr GetClipboardOwner();
+    public static uint ClipboardOwnerPid() { uint p = 0; var h = GetClipboardOwner(); if (h != IntPtr.Zero) GetWindowThreadProcessId(h, out p); return p; }
     [DllImport("user32")] public static extern uint EnumClipboardFormats(uint f);
     [DllImport("user32", CharSet=CharSet.Unicode)] public static extern int GetClipboardFormatName(uint f, StringBuilder b, int n);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -76,7 +80,7 @@ $ID_OK = 1; $ID_BACK = 2; $ID_ERR = 12; $ID_STATUS = 13; $ID_TITLE = 10
 $ID_MASTER = 20; $ID_CONFIRM = 21; $ID_CURRENT = 22
 $ID_SEARCH = 30; $ID_ADD = 31; $ID_SETTINGS = 32; $ID_LOCK = 33; $ID_OPEN = 34; $ID_QUIT = 35; $ID_CHANGE = 36
 $ID_NAME = 40; $ID_USER = 41; $ID_PASS = 42; $ID_SHOW = 43
-$ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_LIST = 60
+$ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_THEME = 53; $ID_CLOSE_ACTION = 54; $ID_LIST = 60
 $ROW_BASE = 1000; $S_NAME = 0; $S_USER = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
 $WM_TRAY = 0x8001; $NIN_SELECT = 0x400
 
@@ -151,6 +155,26 @@ function Shot([IntPtr]$hwnd, [string]$name) {
     $g.ReleaseHdc($dc); $g.Dispose()
     $bmp.Save((Join-Path $OutDir "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
+}
+# 'light' or 'dark', read from the window's actual pixels.
+function Brightness([IntPtr]$hwnd) {
+    $r = New-Object W+RECT
+    [void][W]::GetWindowRect($hwnd, [ref]$r)
+    $bmp = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $dc = $g.GetHdc()
+    [void][W]::PrintWindow($hwnd, $dc, 2)
+    $g.ReleaseHdc($dc); $g.Dispose()
+    # Near the bottom middle: plain background on every page.
+    $px = $bmp.GetPixel([int]($bmp.Width / 2), $bmp.Height - 30)
+    $bmp.Dispose()
+    if ($px.GetBrightness() -gt 0.5) { 'light' } else { 'dark' }
+}
+# The app keeps its log open for writing, so it must be opened with shared access.
+function ReadShared([string]$path) {
+    $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
+    try { $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 function Clip { try { [Windows.Forms.Clipboard]::GetText() } catch { '<busy>' } }
 function SetClip([string]$s) {
@@ -246,7 +270,7 @@ try {
     Check 'excluded from clipboard history' ($formats -contains 'CanIncludeInClipboardHistory')
     Check 'excluded from cloud clipboard' ($formats -contains 'CanUploadToCloudClipboard')
     Check 'excluded from clipboard monitors' ($formats -contains 'ExcludeClipboardContentFromMonitorProcessing')
-    Check 'button reverts' (WaitFor { [W]::Text((RowCtl $main 2 $S_COPY)) -eq 'Copy' } 3000)
+    Check 'button reverts' (WaitFor { [W]::Text((RowCtl $main 2 $S_COPY)) -eq 'Get PW' } 3000)
     ClickRow $main 1 $S_COPY
     Check 'unicode password survives intact' (WaitFor { (Clip) -ceq $PW2 })
     ClickRow $main 1 $S_COPY
@@ -335,12 +359,16 @@ try {
 
     Write-Output 'Manual lock and unlock'
     ClickRow $main 2 $S_COPY
-    [void](WaitFor { (Clip) -ceq $PW1 })
+    Check 'Get PW before locking fills the clipboard' (WaitFor { (Clip) -ceq $PW1 })
     Click $main $ID_LOCK
     Check 'lock shows the unlock page' (WaitFor { (Has $main $ID_MASTER) -and -not (Has $main $ID_SEARCH) })
     $cleared = WaitFor { (Clip) -eq '' } 2000
-    $state = if ($cleared) { 'empty' } elseif ((Clip) -ceq $PW1) { 'STILL THE PASSWORD' } else { 'other content: did something else copy during the test?' }
-    Check "lock clears the clipboard ($state)" $cleared
+    $now = Clip
+    # Never prints the content: it may be something the user really copied.
+    $ownerPid = [W]::ClipboardOwnerPid()
+    $owner = if ($ownerPid -eq 0) { 'nobody' } elseif ($ownerPid -eq $proc.Id) { 'the app' } elseif ($ownerPid -eq $PID) { 'this test' } else { "process $((Get-Process -Id $ownerPid -ErrorAction SilentlyContinue).ProcessName)" }
+    $state = if ($cleared) { 'empty' } elseif ($now -ceq $PW1) { 'STILL THE PASSWORD' } elseif ($now -eq '<busy>') { 'clipboard busy when read' } elseif ($now -ceq 'something the user copied') { 'the earlier test text' } else { "other text, $($now.Length) chars" }
+    Check "lock clears the clipboard ($state, owner: $owner)" $cleared
     Check 'no account names left in any window' (-not ((AllWindowText).Contains('GitHub')))
     Shot $main '11-locked'
     Type-Into $main $ID_MASTER 'not the right password'
@@ -357,8 +385,12 @@ try {
     Write-Output 'Tray popup'
     Check 'popup starts hidden' (-not [W]::IsWindowVisible($popup))
     [void][W]::PostMessage($main, 0x0112 <#WM_SYSCOMMAND#>, [IntPtr]0xF020 <#SC_MINIMIZE#>, [IntPtr]::Zero)
-    Check 'minimise goes to the tray' (WaitFor { -not [W]::IsWindowVisible($main) })
+    Check 'minimise goes to the taskbar' (WaitFor { [W]::IsIconic($main) })
+    Check 'minimised window stays on the taskbar, not hidden' ([W]::IsWindowVisible($main))
     Check 'process keeps running' (-not $proc.HasExited)
+    # Windows activates another window as the minimise finishes, which would close
+    # a popup opened in that instant, as losing focus should.
+    Start-Sleep -Milliseconds 400
     [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
     Check 'tray click opens the popup' (WaitFor { [W]::IsWindowVisible($popup) })
     Check 'popup lists accounts' (WaitFor { (VisibleRows $popup).Count -eq 3 })
@@ -372,7 +404,8 @@ try {
     ClickRow $popup 2 $S_COPY
     Check 'copy from the popup works' (WaitFor { (Clip) -ceq $PW1 })
     Type-Into $popup $ID_SEARCH 'alpha'
-    Check 'popup search filters' (WaitFor { ((VisibleRows $popup) -join '|') -eq 'alpha' })
+    $filtered = WaitFor { ((VisibleRows $popup) -join '|') -eq 'alpha' }
+    Check "popup search filters (popup visible=$([W]::IsWindowVisible($popup)))" $filtered
     Start-Sleep -Milliseconds 100
     Shot $popup '14-popup-copied'
     PressKey (Ctl $popup $ID_SEARCH) 0x1B
@@ -390,6 +423,29 @@ try {
     Check 'unlock from the popup updates both windows' (WaitFor { (Has $popup $ID_SEARCH) -and (Has $main $ID_SEARCH) } 8000)
     Click $popup $ID_OPEN
     Check 'Open window swaps popup for main' (WaitFor { [W]::IsWindowVisible($main) -and -not [W]::IsWindowVisible($popup) })
+    Check 'and restores it from minimised' (WaitFor { -not [W]::IsIconic($main) })
+
+    Write-Output 'Pages rebuilt while minimised'
+    Start-Sleep -Milliseconds 200
+    [void][W]::PostMessage($main, 0x0112, [IntPtr]0xF020, [IntPtr]::Zero)
+    [void](WaitFor { [W]::IsIconic($main) })
+    Start-Sleep -Milliseconds 200
+    [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
+    [void](WaitFor { [W]::IsWindowVisible($popup) })
+    Click $popup $ID_LOCK
+    Check 'locks while minimised' (WaitFor { (Has $main $ID_MASTER) -and (Has $popup $ID_MASTER) })
+    Type-Into $popup $ID_MASTER $MASTER_PW
+    Click $popup $ID_OK
+    Check 'unlocks while minimised' (WaitFor { (Has $main $ID_SEARCH) -and (Has $popup $ID_SEARCH) } 8000)
+    Click $popup $ID_OPEN
+    [void](WaitFor { -not [W]::IsIconic($main) })
+    Check 'list is laid out after restoring' (WaitFor {
+        $sr = New-Object W+RECT
+        [void][W]::GetClientRect((Ctl $main $ID_LIST), [ref]$sr)
+        $sr.B -gt 100 -and (VisibleRows $main).Count -eq 3 -and [W]::IsWindowVisible((RowCtl $main 0 $S_COPY))
+    })
+    Start-Sleep -Milliseconds 150
+    Shot $main '13b-restored-after-minimised-unlock'
 
     Write-Output 'Close and single instance'
     # Window managers such as komorebi can re-show a window hidden within
@@ -495,6 +551,56 @@ try {
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
 
+    Write-Output 'Theme'
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_THEME })
+    Check 'theme defaults to following Windows' ((ComboValue $main $ID_THEME) -eq 0)
+    Check 'X defaults to the tray' ((ComboValue $main $ID_CLOSE_ACTION) -eq 0)
+    $sr = New-Object W+RECT; $qr = New-Object W+RECT
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 1, 1, 0x16)  # clamped to the minimum size
+    Sync $main
+    [void][W]::GetClientRect($main, [ref]$sr)
+    [void][W]::GetWindowRect((Ctl $main $ID_QUIT), [ref]$qr)
+    $winRect = New-Object W+RECT; [void][W]::GetWindowRect($main, [ref]$winRect)
+    Check "settings all fit at the smallest window ($($sr.B) px client height)" (($qr.B - $winRect.T) -lt ($winRect.B - $winRect.T))
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 720, 640, 0x16)
+    $sysDark = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize').AppsUseLightTheme -eq 0
+    $sysTheme = if ($sysDark) { 'dark' } else { 'light' }
+    Start-Sleep -Milliseconds 200
+    Check "following Windows gives $sysTheme" ((Brightness $main) -eq $sysTheme)
+    Select-Combo $main $ID_THEME 1
+    Check 'choosing Light applies immediately' (WaitFor { (Brightness $main) -eq 'light' } 2000)
+    [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
+    [void](WaitFor { [W]::IsWindowVisible($popup) })
+    Check 'the popup changes too' (WaitFor { (Brightness $popup) -eq 'light' } 2000)
+    [void][W]::PostMessage($popup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+    Start-Sleep -Milliseconds 200
+    Shot $main '18-light-settings'
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    Start-Sleep -Milliseconds 200
+    Shot $main '19-light-list'
+    ClickRow $main 0 $S_COPY
+    Start-Sleep -Milliseconds 200
+    Shot $main '20-light-copied'
+    Click $main $ID_ADD
+    [void](WaitFor { Has $main $ID_PASS })
+    Type-Into $main $ID_PASS 'visual-check'
+    Start-Sleep -Milliseconds 200
+    Shot $main '21-light-edit'
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_THEME })
+    Select-Combo $main $ID_THEME 2
+    Check 'choosing Dark applies immediately' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+    Select-Combo $main $ID_THEME 1
+    [void](WaitFor { (Brightness $main) -eq 'light' } 2000)
+    Check 'changing the theme keeps the page open' (Has $main $ID_THEME)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
     Write-Output 'Auto-lock (one minute, real time)'
     ClickRow $main 0 $S_COPY
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -513,17 +619,210 @@ try {
     Check 'activity postponed the lock' (Has $main $ID_SEARCH)
     $locked = WaitFor { (Has $main $ID_MASTER) -and -not (Has $main $ID_SEARCH) } 15000
     Check "auto-locks after inactivity (at $([int]$sw.Elapsed.TotalSeconds) s)" $locked
+    if (-not $locked) { Write-Output "        foreground input to the window postpones this; still unlocked at $([int]$sw.Elapsed.TotalSeconds) s" }
     Check 'auto-lock wiped the screen' (-not ((AllWindowText).Contains('GitHub')))
 
-    Click $main $ID_MASTER
+    Write-Output 'Preferences apply before unlocking, and X can close the app'
+    [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Check 'X while locked still goes to the tray' ((WaitFor { -not [W]::IsWindowVisible($main) }) -and -not $proc.HasExited)
+    $second = Start-Process -FilePath $Exe -ArgumentList @('--vault', "`"$VAULT`"") -PassThru
+    [void]$second.WaitForExit(5000)
+    [void](WaitFor { [W]::IsWindowVisible($main) })
+    Start-Sleep -Milliseconds 200
+
     Type-Into $main $ID_MASTER $NEW_MASTER
     Click $main $ID_OK
     [void](WaitFor { Has $main $ID_SEARCH } 8000)
     Click $main $ID_SETTINGS
-    [void](WaitFor { Has $main $ID_AUTOLOCK })
-    Select-Combo $main $ID_AUTOLOCK 0
+    [void](WaitFor { Has $main $ID_CLOSE_ACTION })
+    Select-Combo $main $ID_CLOSE_ACTION 1
+    Start-Sleep -Milliseconds 200
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
+    ClickRow $main 0 $S_COPY
+    [void](WaitFor { (Clip) -ne '' })
+    Start-Sleep -Milliseconds 200
+    [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Check 'with Close the app chosen, X ends the process' ($proc.WaitForExit(5000))
+    Check 'closing this way also clears the clipboard' (WaitFor { (Clip) -eq '' } 2000)
+
+    Launch @('--tray')
+    Start-Sleep -Milliseconds 300
+    [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
+    [void](WaitFor { [W]::IsWindowVisible($popup) })
+    Check 'locked popup uses the chosen theme after a restart' (WaitFor { (Brightness $popup) -eq 'light' } 2000)
+    Start-Sleep -Milliseconds 150
+    Shot $popup '22-light-popup-locked'
+    Type-Into $popup $ID_MASTER $NEW_MASTER
+    Click $popup $ID_OK
+    [void](WaitFor { Has $popup $ID_SEARCH } 8000)
+    Start-Sleep -Milliseconds 150
+    Shot $popup '23-light-popup'
+    Click $popup $ID_OPEN
+    [void](WaitFor { [W]::IsWindowVisible($main) })
+    Start-Sleep -Milliseconds 200
+    [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Check 'the X choice survives a restart' ($proc.WaitForExit(5000))
+
+    Write-Output 'Debug mode'
+    # Reads a process's console from a separate hidden process, because attaching
+    # to one means leaving this script's own. -Interrupt then sends it Ctrl+C.
+    $peekScript = Join-Path $WORK 'peek.ps1'
+    Set-Content -Path $peekScript -Value @'
+param([int]$TargetPid, [string]$Out, [switch]$Interrupt, [switch]$CloseWindow)
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class C {
+  [DllImport("kernel32")] public static extern bool FreeConsole();
+  [DllImport("kernel32", SetLastError=true)] public static extern bool AttachConsole(uint p);
+  [DllImport("kernel32")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("kernel32")] public static extern bool SetConsoleCtrlHandler(IntPtr h, bool add);
+  [DllImport("kernel32")] public static extern bool GenerateConsoleCtrlEvent(uint e, uint g);
+  [DllImport("kernel32", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFile(string n, uint a, uint s, IntPtr p, uint d, uint f, IntPtr t);
+  [DllImport("kernel32", CharSet=CharSet.Unicode)] public static extern bool ReadConsoleOutputCharacter(IntPtr h, StringBuilder b, uint n, uint coord, out uint read);
+  [StructLayout(LayoutKind.Sequential)] public struct Info { public short W, H, X, Y; public ushort Attr; public short L, T, R, B, MaxW, MaxH; }
+  [DllImport("kernel32")] public static extern bool GetConsoleScreenBufferInfo(IntPtr h, out Info i);
+  public static string Read(int lines) {
+    IntPtr h = CreateFile("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+    Info info; if (!GetConsoleScreenBufferInfo(h, out info)) return "";
+    var o = new StringBuilder();
+    for (int y = 0; y < lines && y < info.H; y++) { var b = new StringBuilder(info.W + 1); uint r; if (!ReadConsoleOutputCharacter(h, b, (uint)info.W, (uint)y << 16, out r)) break; o.AppendLine(b.ToString(0, (int)r).TrimEnd()); }
+    return o.ToString();
+  }
+}
+"@
+[void][C]::FreeConsole()
+if (-not [C]::AttachConsole([uint32]$TargetPid)) { [IO.File]::WriteAllText($Out, "NO CONSOLE, error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"); exit }
+$text = [C]::Read(300)
+[IO.File]::WriteAllText($Out, $text)
+if ($Interrupt) {
+    [void][C]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+    [IO.File]::WriteAllText("$Out.sent", [string][C]::GenerateConsoleCtrlEvent(0, 0))
+}
+if ($CloseWindow) {
+    [IO.File]::WriteAllText("$Out.sent", [string][C]::PostMessage([C]::GetConsoleWindow(), 0x0010, [IntPtr]::Zero, [IntPtr]::Zero))
+}
+'@
+    function Peek([int]$target, [string]$action) {
+        $script:peekOut = Join-Path $WORK ('peek-' + [guid]::NewGuid() + '.txt')
+        $peekArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$peekScript`"", '-TargetPid', $target, '-Out', "`"$script:peekOut`"")
+        if ($action) { $peekArgs += "-$action" }
+        Start-Process powershell.exe -ArgumentList $peekArgs -WindowStyle Hidden -Wait
+        Get-Content -Raw -Encoding UTF8 -LiteralPath $script:peekOut
+    }
+    # The helper occasionally ends without confirming that it sent anything, and
+    # closing a terminal ends the helper too. So this retries only while the app
+    # is still running and no send was confirmed: an app that ignores an event
+    # which was really sent still fails the checks after this.
+    function SendToTerminal([string]$action) {
+        for ($try = 1; $try -le 3; $try++) {
+            $seen = Peek $proc.Id $action
+            $sent = "$script:peekOut.sent"
+            if ((Test-Path $sent) -and (Get-Content -Raw $sent) -match 'True') { return $true }
+            if ($proc.WaitForExit(1500)) { return $true }
+            Write-Output "  note  helper did not confirm $action (try $try): $($seen.Substring(0, [Math]::Min(40, $seen.Length)).Trim())" | Out-Host
+        }
+        $false
+    }
+
+    Launch @('--tray')
+    Check 'without --debug there is no terminal' ((Peek $proc.Id) -match 'NO CONSOLE')
+    $proc.Kill(); [void]$proc.WaitForExit(3000)
+
+    $LOGFILE = Join-Path $WORK 'debug.log'
+    Launch @('--debug', '--tray', '--log-file', "`"$LOGFILE`"")
+    [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
+    [void](WaitFor { [W]::IsWindowVisible($popup) })
+    Type-Into $popup $ID_MASTER 'a wrong master password'
+    Click $popup $ID_OK
+    [void](WaitFor { (Txt $popup $ID_ERR) -match 'Wrong' } 8000)
+    Type-Into $popup $ID_MASTER $NEW_MASTER
+    Click $popup $ID_OK
+    [void](WaitFor { Has $popup $ID_SEARCH } 8000)
+    # Two quick presses on one account: the debounce should decrypt only once.
+    ClickRow $popup 0 $S_COPY
+    [void](WaitFor { (Clip) -ne '' })
+    ClickRow $popup 0 $S_COPY
+    Start-Sleep -Milliseconds 300
+    Click $popup $ID_OPEN
+    [void](WaitFor { [W]::IsWindowVisible($main) })
+    Start-Sleep -Milliseconds 200
+    AddAccount 'CANARY-debug-name' 'CANARY-debug-user' 'CANARY-debug-password'
+    Start-Sleep -Milliseconds 500
+
+    $log = (ReadShared $LOGFILE)
+    $has = { param($pattern) $log -match $pattern }
+    Check 'log: startup and vault path' (& $has 'started, existing .*vault\.db')
+    Check 'log: a rejected unlock' (& $has 'unlock rejected')
+    Check 'log: Argon2id with its cost and timing' ((& $has 'Argon2id started \(64 MiB, 3 passes') -and (& $has 'Argon2id finished in'))
+    Check 'log: the tray click' (& $has 'tray icon: left click')
+    Check 'log: button presses name the account by id only' (& $has 'pressed Get PW for account [0-9a-f]{8} \(tray popup\)')
+    Check 'log: ciphertext read from the database' (& $has 'SELECT accounts\.password of account [0-9a-f]{8}: \d+ B \[[0-9a-f]{8}\.\.[0-9a-f]{8}\]')
+    Check 'log: the decryption' (& $has 'decrypted password of account [0-9a-f]{8} from \d+ B')
+    Check 'log: the clipboard write' (& $has 'password written, \d+ B, excluded from history')
+    Check 'log: the debounce hit' (& $has 'hit for account [0-9a-f]{8}, no decryption needed')
+    $gets = ([regex]::Matches($log, 'pressed Get PW')).Count
+    $decrypts = ([regex]::Matches($log, 'decrypted password')).Count
+    Check "log: $gets presses caused $decrypts decryption" ($gets -eq 2 -and $decrypts -eq 1)
+    Check 'log: writing a new account' ((& $has 'encrypted password of account') -and (& $has 'INSERT accounts of account'))
+    Check 'log: timers' ((& $has 'clipboard clear in') -and (& $has 'plaintext cache expiry in'))
+    Check 'log file has no colour codes' (-not $log.Contains([string][char]27))
+    $leaked = @($NEW_MASTER, 'a wrong master password', $MASTER_PW, $PW1, $PW2, 'pw-alpha', 'GitHub', 'octo', 'renamed', 'Bank', 'CANARY') | Where-Object { $log.Contains($_) }
+    Check "log contains no secrets or account details (leaked: $($leaked -join ', '))" ($leaked.Count -eq 0)
+
+    $screen = Peek $proc.Id
+    Check 'the terminal really shows the log' (($screen -match 'Latchkey debug log') -and ($screen -match 'decrypted password of account'))
+    Check 'the terminal shows no secrets either' (-not ($screen.Contains($NEW_MASTER) -or $screen.Contains($PW1) -or $screen.Contains('CANARY')))
+    [IO.File]::WriteAllText((Join-Path $OutDir 'debug-terminal.txt'), $screen)
+    [IO.File]::WriteAllText((Join-Path $OutDir 'debug-log.txt'), $log)
+    $rendered = $screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1
+    Check 'escape codes render instead of printing' (-not ($rendered -match '\[3\d?m'))
+    Check 'the terminal shows arrows, not mis-decoded UTF-8' ($rendered.Contains([string][char]0x2192))
+    $header = $screen -split "`n" | Where-Object { $_ -match 'time \(s\)' } | Select-Object -First 1
+    $sample = $screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1
+    Check 'the column header lines up with the rows' ($header.IndexOf('what') -eq $sample.IndexOf('decrypted'))
+
+    # A password on the clipboard must not outlive the terminal being closed.
+    ClickRow $main 0 $S_COPY
+    [void](WaitFor { (Clip) -ne '' })
+    Start-Sleep -Milliseconds 200
+    Check 'Ctrl+C was delivered to the terminal' (SendToTerminal 'Interrupt')
+    $exited = $proc.WaitForExit(6000)
+    Check 'Ctrl+C in the terminal quits the app' $exited
+    # Read right away, so that the clipboard timer can't pass this for the app.
+    Check 'and that was a clean exit: clipboard cleared' ($exited -and (Clip) -eq '')
+    Check 'the log records the shutdown, fully flushed' ((ReadShared $LOGFILE) -match 'stopping')
+
+    function LaunchUnlockedWithCopy([string[]]$extra) {
+        Launch $extra
+        [void](WaitFor { Has $main $ID_MASTER } 5000)
+        Type-Into $main $ID_MASTER $NEW_MASTER
+        Click $main $ID_OK
+        if (-not (WaitFor { Has $main $ID_SEARCH } 8000)) { throw 'unlock failed' }
+        ClickRow $main 0 $S_COPY
+        if (-not (WaitFor { (Clip) -ne '' })) { throw 'Get PW did not fill the clipboard' }
+        Start-Sleep -Milliseconds 200
+    }
+
+    # What most people will really do to end a debug session.
+    LaunchUnlockedWithCopy @('--debug', '--log-file', "`"$LOGFILE`"")
+    Check 'the close request reached the terminal window' (SendToTerminal 'CloseWindow')
+    $exited = $proc.WaitForExit(6000)
+    Check 'closing the terminal window quits the app' $exited
+    Check 'with the clipboard cleared, not left holding the password' ($exited -and (Clip) -eq '')
+    Check 'and the log records the shutdown' ((ReadShared $LOGFILE) -match 'stopping')
+    if (-not $proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(3000) }
+
+    Write-Output 'Quit while another program holds the clipboard'
+    LaunchUnlockedWithCopy @()
+    if (-not [W]::OpenClipboard([IntPtr]::Zero)) { throw 'could not hold the clipboard' }
+    [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 800
+    [void][W]::CloseClipboard()
+    $exited = $proc.WaitForExit(6000)
+    Check 'the app still exits' $exited
+    Check 'the password is not left on the clipboard' ($exited -and (Clip) -eq '')
 }
 catch {
     $script:fail++
