@@ -31,6 +31,18 @@ Minimise goes to the taskbar. X sends the window to the tray or closes the app,
 whichever you choose in Settings (the tray by default). You can also quit from the
 tray icon's right-click menu, or from Settings.
 
+## Releases
+
+Pushing a tag builds the Windows exe and publishes a GitHub release with the binary,
+`SHA256SUMS` and `SHA512SUMS` (`.github/workflows/release.yml`):
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release. The tests must pass
+first. Set the same version in `Cargo.toml` before tagging, or the run warns about it.
+
 ## Tests
 
 ```sh

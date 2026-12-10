@@ -1,0 +1,112 @@
+# Builds the Windows app and publishes it as a GitHub release when a tag is pushed.
+#
+#   git tag v1.2.3 && git push origin v1.2.3
+#
+# The tag must point at a commit that contains this file. A tag with a hyphen in
+# it, such as v1.2.3-rc1, is published as a pre-release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Keep in step with what the app is developed and tested on. The target and
+      # the C compiler it needs are the same ones `cargo win` uses from WSL.
+      RUST_VERSION: "1.100.1"
+      TARGET: x86_64-pc-windows-gnu
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Dependencies' build scripts run below and have no need for the token.
+          persist-credentials: false
+
+      - name: Install the Windows C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+
+      - name: Run the tests
+        run: cargo test --locked
+
+      - name: Build the Windows app
+        run: cargo win --locked
+
+      - name: Package the binary and its checksums
+        run: |
+          built="target/$TARGET/release/latchkey.exe"
+          if [[ "$(head --bytes=2 "$built")" != "MZ" ]]; then
+            echo "::error::$built is not a Windows executable"
+            exit 1
+          fi
+
+          # A tag can hold characters that don't belong in a file name.
+          version=$(printf '%s' "$GITHUB_REF_NAME" | tr --complement 'A-Za-z0-9._-' '-')
+          asset="latchkey-$version-windows-x86_64.exe"
+          mkdir dist
+          cp "$built" "dist/$asset"
+
+          cd dist
+          sha256sum "$asset" > SHA256SUMS
+          sha512sum "$asset" > SHA512SUMS
+          sha256sum --check SHA256SUMS
+          sha512sum --check SHA512SUMS
+          cd ..
+
+          {
+            echo '## Checksums'
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo
+            echo 'To check your download in PowerShell, compare this with the value above:'
+            echo
+            echo '```powershell'
+            echo "(Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()"
+            echo '```'
+            echo
+            echo 'The binary is not code-signed, so Windows SmartScreen may warn when it first runs.'
+          } > release-notes.md
+
+          declared=$(cargo metadata --no-deps --locked --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [[ "${GITHUB_REF_NAME#v}" != "$declared" ]]; then
+            echo "::warning::The tag $GITHUB_REF_NAME doesn't match version $declared in Cargo.toml"
+          fi
+
+      # Refuses to run again for a tag that already has a release, so binaries
+      # that people may have downloaded are never silently replaced.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
+            --generate-notes \
+            "${prerelease[@]}"
