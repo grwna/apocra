@@ -133,6 +133,51 @@ pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// Like `place`, but leaves the control alone, unpainted, if it's already there.
+pub fn place_if_changed(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        GetWindowRect(hwnd, &mut rc);
+        // Two points: this converts the rectangle to the parent's coordinates.
+        MapWindowPoints(null_mut(), GetParent(hwnd), (&raw mut rc).cast(), 2);
+    }
+    let same = rc.left == x
+        && rc.top == y
+        && rc.right - rc.left == w.max(0)
+        && rc.bottom - rc.top == h.max(0);
+    if !same {
+        place(hwnd, x, y, w, h);
+    }
+}
+
+/// Like `show`, but leaves the control alone, unpainted, if it's already so.
+/// Reads the control's own flag: `IsWindowVisible` also says no when a parent is
+/// hidden, and then a row that should be hidden would stay shown for later.
+pub fn show_if_changed(hwnd: HWND, visible: bool) {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    if (style & WS_VISIBLE != 0) != visible {
+        show(hwnd, visible);
+    }
+}
+
+/// Like `set_text`, but leaves the control alone, unpainted, if it already says
+/// this. Returns whether the text changed.
+pub fn set_text_if_changed(hwnd: HWND, text: &str) -> bool {
+    let want: Vec<u16> = text.encode_utf16().collect();
+    let mut now = vec![0u16; want.len() + 2];
+    let len = unsafe { GetWindowTextW(hwnd, now.as_mut_ptr(), now.len() as i32) } as usize;
+    if now[..len] == want[..] {
+        return false;
+    }
+    set_text(hwnd, text);
+    true
+}
+
 pub fn client_size(hwnd: HWND) -> (i32, i32) {
     let mut rc = RECT {
         left: 0,

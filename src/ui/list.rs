@@ -35,6 +35,11 @@ pub struct ListState {
     pub pool: Cell<usize>,
     /// The account whose button currently reads "Copied".
     pub copied: Cell<Option<AccountId>>,
+    /// Wheel movement not yet worth a whole row. Trackpads send many tiny deltas.
+    wheel_remainder: Cell<i32>,
+    /// What the separators were last painted for: width, height, row height and
+    /// rows on screen.
+    painted: Cell<(i32, i32, i32, usize)>,
 }
 
 impl ListState {
@@ -45,6 +50,8 @@ impl ListState {
             top: Cell::new(0),
             pool: Cell::new(0),
             copied: Cell::new(None),
+            wheel_remainder: Cell::new(0),
+            painted: Cell::new((0, 0, 0, 0)),
         }
     }
 }
@@ -65,12 +72,16 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
         LIST_CLASS,
         "",
         WS_VSCROLL | WS_TABSTOP,
-        WS_EX_CONTROLPARENT,
+        // Composited: the list and its rows are painted together off screen, so
+        // rows changing text never show half drawn.
+        WS_EX_CONTROLPARENT | WS_EX_COMPOSITED,
         super::pages::ID_LIST,
     );
     s.list.hwnd.set(list);
     s.list.pool.set(0);
     s.list.top.set(0);
+    s.list.wheel_remainder.set(0);
+    s.list.painted.set((0, 0, 0, 0));
     app()
         .theme
         .borrow()
@@ -194,19 +205,19 @@ pub fn bind(s: &Surface) {
         nPos: top as i32,
         nTrackPos: 0,
     };
-    unsafe { SetScrollInfo(list, SB_VERT, &info, 1) };
+    set_scroll_info_if_changed(list, &info);
     // Measured after SetScrollInfo, which may have just added the scroll bar.
     let (w, _) = client_size(list);
 
     let empty = dlg(list, ID_EMPTY);
-    show(empty, ids.is_empty());
+    show_if_changed(empty, ids.is_empty());
     if ids.is_empty() {
         let any = app()
             .vault
             .borrow()
             .as_ref()
             .is_some_and(|v| !v.accounts().is_empty());
-        set_text(
+        set_text_if_changed(
             empty,
             if any {
                 "No matching accounts."
@@ -214,7 +225,7 @@ pub fn bind(s: &Surface) {
                 "No accounts yet."
             },
         );
-        place(empty, d(12), d(32), w - d(24), d(24));
+        place_if_changed(empty, d(12), d(32), w - d(24), d(24));
     }
 
     let copied = s.list.copied.get();
@@ -235,10 +246,10 @@ pub fn bind(s: &Surface) {
             Some((a.name.clone(), a.username.clone()))
         });
         let Some((name_text, user_text)) = account else {
-            show(name, false);
-            show(user, false);
+            show_if_changed(name, false);
+            show_if_changed(user, false);
             for (b, _) in buttons {
-                show(b, false);
+                show_if_changed(b, false);
             }
             continue;
         };
@@ -250,28 +261,58 @@ pub fn bind(s: &Surface) {
                 continue;
             }
             right -= bw;
-            place(*b, right, y + (rh - btn_h) / 2, *bw, btn_h);
-            show(*b, true);
+            place_if_changed(*b, right, y + (rh - btn_h) / 2, *bw, btn_h);
+            show_if_changed(*b, true);
             right -= d(6);
         }
         let label_w = right - pad - d(4);
         if user_text.is_empty() {
-            place(name, pad, y + (rh - d(20)) / 2, label_w, d(20));
-            show(user, false);
+            place_if_changed(name, pad, y + (rh - d(20)) / 2, label_w, d(20));
+            show_if_changed(user, false);
         } else {
-            place(name, pad, y + d(8), label_w, d(20));
-            place(user, pad, y + d(28), label_w, d(18));
-            set_text(user, &user_text);
-            show(user, true);
+            place_if_changed(name, pad, y + d(8), label_w, d(20));
+            place_if_changed(user, pad, y + d(28), label_w, d(18));
+            set_text_if_changed(user, &user_text);
+            show_if_changed(user, true);
         }
-        set_text(name, &name_text);
-        show(name, true);
+        set_text_if_changed(name, &name_text);
+        show_if_changed(name, true);
 
         let is_copied = id.is_some() && id == copied;
-        set_text(buttons[0].0, if is_copied { "Copied" } else { COPY_LABEL });
-        invalidate(buttons[0].0);
+        let label = if is_copied { "Copied" } else { COPY_LABEL };
+        if set_text_if_changed(buttons[0].0, label) {
+            invalidate(buttons[0].0);
+        }
     }
-    invalidate(list);
+
+    // Rows stay in fixed places while their contents change, so the separators
+    // need repainting only when the size or the number of rows does.
+    let on_screen = (ids.len() - top).min((h / rh.max(1) + 1) as usize);
+    let painted = (w, h, rh, on_screen);
+    if s.list.painted.replace(painted) != painted {
+        invalidate(list);
+    }
+}
+
+fn set_scroll_info_if_changed(list: HWND, info: &SCROLLINFO) {
+    let mut now = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_PAGE | SIF_POS | SIF_RANGE,
+        nMin: 0,
+        nMax: 0,
+        nPage: 0,
+        nPos: 0,
+        nTrackPos: 0,
+    };
+    let known = unsafe { GetScrollInfo(list, SB_VERT, &mut now) } != 0;
+    let same = known
+        && now.nMin == info.nMin
+        && now.nMax == info.nMax
+        && now.nPage == info.nPage
+        && now.nPos == info.nPos;
+    if !same {
+        unsafe { SetScrollInfo(list, SB_VERT, info, 1) };
+    }
 }
 
 /// The account shown on a pool row.
@@ -279,9 +320,30 @@ pub fn account_at(s: &Surface, row: usize) -> Option<AccountId> {
     s.list.ids.borrow().get(s.list.top.get() + row).copied()
 }
 
+/// Does nothing unless a row actually moves, so idle input causes no repaint.
 fn scroll_to(s: &Surface, top: i32) {
-    s.list.top.set(top.max(0) as usize);
-    bind(s);
+    let top = top.max(0) as usize;
+    let (_, h) = client_size(s.list.hwnd.get());
+    let fits = (h / row_h(s).max(1)).max(1) as usize;
+    let last = s.list.ids.borrow().len().saturating_sub(fits);
+    let top = top.min(last);
+    if top != s.list.top.get() {
+        s.list.top.set(top);
+        bind(s);
+    }
+}
+
+/// Adds a wheel delta to what's left over from earlier ones, and splits the sum
+/// into whole rows and a new remainder. Rows are positive when scrolling up.
+fn wheel_rows(remainder: i32, delta: i32, lines: i32) -> (i32, i32) {
+    // Turning back shouldn't first have to undo movement that showed nothing.
+    let remainder = if remainder.signum() * delta.signum() < 0 {
+        0
+    } else {
+        remainder
+    };
+    let total = remainder + delta * lines;
+    (total / WHEEL_DELTA as i32, total % WHEEL_DELTA as i32)
 }
 
 fn paint_separators(s: &Surface, hwnd: HWND) {
@@ -345,8 +407,15 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             unsafe {
                 SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0);
             }
-            let rows = (delta * lines.clamp(1, 3) as i32) / 120;
-            scroll_to(s, s.list.top.get() as i32 - rows);
+            let (rows, rest) = wheel_rows(
+                s.list.wheel_remainder.get(),
+                delta,
+                lines.clamp(1, 3) as i32,
+            );
+            s.list.wheel_remainder.set(rest);
+            if rows != 0 {
+                scroll_to(s, s.list.top.get() as i32 - rows);
+            }
             0
         }
         (WM_VSCROLL, Some(s)) => {
@@ -399,4 +468,36 @@ pub fn register() {
         hIconSm: null_mut(),
     };
     unsafe { RegisterClassExW(&wc) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_rows;
+
+    #[test]
+    fn small_wheel_deltas_add_up_to_a_row() {
+        let mut rest = 0;
+        let mut rows = 0;
+        for _ in 0..13 {
+            let (r, left) = wheel_rows(rest, 3, 3);
+            rows += r;
+            rest = left;
+            if rows == 0 {
+                assert!(rest > 0, "movement must not be lost");
+            }
+        }
+        assert_eq!((rows, rest), (0, 117));
+        assert_eq!(wheel_rows(rest, 3, 3).0, 1);
+    }
+
+    #[test]
+    fn a_mouse_notch_is_exact_in_both_directions() {
+        assert_eq!(wheel_rows(0, 120, 3), (3, 0));
+        assert_eq!(wheel_rows(0, -120, 3), (-3, 0));
+    }
+
+    #[test]
+    fn turning_back_drops_the_leftover() {
+        assert_eq!(wheel_rows(90, -3, 3), (0, -9));
+    }
 }

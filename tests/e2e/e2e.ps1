@@ -38,6 +38,14 @@ public static class W {
     [DllImport("user32")] public static extern bool OpenClipboard(IntPtr h);
     [DllImport("user32")] public static extern bool CloseClipboard();
     [DllImport("user32")] public static extern IntPtr GetClipboardOwner();
+    [StructLayout(LayoutKind.Sequential)] public struct GuiInfo { public int Size, Flags; public IntPtr Active, Focus, Capture, Menu, Move, Caret; public RECT Caret2; }
+    [DllImport("user32")] public static extern bool GetGUIThreadInfo(uint t, ref GuiInfo i);
+    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    public static string FocusInfo(IntPtr main) {
+        var i = new GuiInfo(); i.Size = Marshal.SizeOf(i); uint p;
+        GetGUIThreadInfo(GetWindowThreadProcessId(main, out p), ref i);
+        return "foreground=" + (GetForegroundWindow() == main) + " control=" + (i.Focus == IntPtr.Zero ? "none" : GetDlgCtrlID(i.Focus) + "/" + Cls(i.Focus));
+    }
     public static uint ClipboardOwnerPid() { uint p = 0; var h = GetClipboardOwner(); if (h != IntPtr.Zero) GetWindowThreadProcessId(h, out p); return p; }
     [DllImport("user32")] public static extern uint EnumClipboardFormats(uint f);
     [DllImport("user32", CharSet=CharSet.Unicode)] public static extern int GetClipboardFormatName(uint f, StringBuilder b, int n);
@@ -119,9 +127,20 @@ function Sync([IntPtr]$hwnd) { [void][W]::SendMessage($hwnd, 0, [IntPtr]::Zero, 
 function Has([IntPtr]$parent, [int]$id) { Sync $parent; (Ctl $parent $id) -ne [IntPtr]::Zero }
 function Txt([IntPtr]$parent, [int]$id) { [W]::Text((Ctl $parent $id)) }
 function Type-Into([IntPtr]$parent, [int]$id, [string]$s) { [W]::SetText((Ctl $parent $id), $s) }
-function Click([IntPtr]$parent, [int]$id) { [void][W]::SendMessage((Ctl $parent $id), 0x00F5 <#BM_CLICK#>, [IntPtr]::Zero, [IntPtr]::Zero) }
+# Sends what a clicked button sends to its window. BM_CLICK is no use here: it
+# sometimes does nothing while the window isn't active, as its documentation
+# warns, and tests can't rely on that, or on it moving the focus. Like a real
+# button, this does nothing while the control is hidden, disabled or missing.
+function CanClick([IntPtr]$control) { ($control -ne [IntPtr]::Zero) -and [W]::IsWindowVisible($control) -and [W]::IsWindowEnabled($control) }
+function SendClick([IntPtr]$window, [IntPtr]$control) {
+    if (CanClick $control) { [void][W]::SendMessage($window, 0x0111 <#WM_COMMAND#>, [IntPtr][W]::GetDlgCtrlID($control), $control) }
+}
+function PostClick([IntPtr]$window, [IntPtr]$control) {
+    if (CanClick $control) { [void][W]::PostMessage($window, 0x0111 <#WM_COMMAND#>, [IntPtr][W]::GetDlgCtrlID($control), $control) }
+}
+function Click([IntPtr]$parent, [int]$id) { SendClick $parent (Ctl $parent $id) }
 function RowCtl([IntPtr]$surface, [int]$row, [int]$slot) { Ctl (Ctl $surface $ID_LIST) ($ROW_BASE + $row * 10 + $slot) }
-function ClickRow([IntPtr]$surface, [int]$row, [int]$slot) { [void][W]::SendMessage((RowCtl $surface $row $slot), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) }
+function ClickRow([IntPtr]$surface, [int]$row, [int]$slot) { SendClick $surface (RowCtl $surface $row $slot) }
 function PressKey([IntPtr]$hwnd, [int]$vk) {
     [void][W]::PostMessage($hwnd, 0x100, [IntPtr]$vk, [IntPtr]1)
     [void][W]::PostMessage($hwnd, 0x101, [IntPtr]$vk, [IntPtr]::new(0xC0000001L))
@@ -317,17 +336,17 @@ try {
     AddAccount 'to-delete' '' 'pw-delete'
     $idx = [array]::IndexOf((VisibleRows $main), 'to-delete')
     $btn = RowCtl $main $idx $S_DELETE
-    [void][W]::PostMessage($btn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+    PostClick $main $btn
     $dialog = $null
     [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32770' } | Select-Object -First 1; $null -ne $script:dialog })
     Check 'delete asks for confirmation' ($null -ne $script:dialog)
-    [void][W]::PostMessage((Ctl $script:dialog 7), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)  # No
+    PostClick $script:dialog (Ctl $script:dialog 7)  # No
     [void](WaitFor { -not [W]::IsWindow($script:dialog) })
     Check 'answering No keeps it' ((VisibleRows $main) -contains 'to-delete')
-    [void][W]::PostMessage($btn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+    PostClick $main $btn
     $script:dialog = $null
     [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32770' } | Select-Object -First 1; $null -ne $script:dialog })
-    [void][W]::PostMessage((Ctl $script:dialog 6), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)  # Yes
+    PostClick $script:dialog (Ctl $script:dialog 6)  # Yes
     Check 'answering Yes removes it' (WaitFor { -not ((VisibleRows $main) -contains 'to-delete') })
 
     Write-Output 'Settings'
@@ -379,7 +398,9 @@ try {
     Shot $main '12-wrong-password'
     Type-Into $main $ID_MASTER $MASTER_PW
     PressKey (Ctl $main $ID_MASTER) 0x0D
-    Check 'Enter in the field unlocks' (WaitFor { Has $main $ID_SEARCH } 8000)
+    $unlocked = WaitFor { Has $main $ID_SEARCH } 8000
+    Check 'Enter in the field unlocks' $unlocked
+    if (-not $unlocked) { Write-Output "        focus: $([W]::FocusInfo($main)); error text: [$(Txt $main $ID_ERR)]; field chars: $([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero))" }
     Check 'accounts return' ((VisibleRows $main).Count -eq 3)
 
     Write-Output 'Tray popup'
@@ -483,6 +504,100 @@ try {
     Check 'can scroll to the last account' ($atEnd[-1] -eq 'GitHub')
     [void][W]::SendMessage($list, 0x115, [IntPtr]6, [IntPtr]::Zero)
 
+    Write-Output 'No flicker while scrolling'
+    # Samples the window's own surface from another thread while the list scrolls,
+    # which catches half-painted states that a screenshot taken afterwards can't.
+    Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Threading;
+public static class Flicker {
+    [DllImport("user32")] static extern IntPtr GetDCEx(IntPtr h, IntPtr r, uint f);
+    [DllImport("user32")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("gdi32")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint op);
+    [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr dc, ref Bmi b, uint u, out IntPtr bits, IntPtr sec, uint off);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out Rc r);
+    [DllImport("user32")] static extern bool GetClientRect(IntPtr h, out Rc r);
+    [DllImport("user32")] static extern bool ClientToScreen(IntPtr h, ref Pt p);
+    [DllImport("user32")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [StructLayout(LayoutKind.Sequential)] struct Rc { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)] struct Pt { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct Bmi { public int Size, W, H; public short Planes, Bits; public int Comp, Img, X, Y, Used, Imp; }
+    public class Result { public int Samples, Changes, Blanked; }
+    public static Result Measure(IntPtr main, IntPtr list, Action drive) {
+        Rc wr, cr; GetWindowRect(main, out wr); GetClientRect(list, out cr);
+        Pt o = new Pt(); ClientToScreen(list, ref o);
+        int w = cr.R, h = cr.B, ox = o.X - wr.L, oy = o.Y - wr.T;
+        var labels = new List<Rc>();
+        for (int row = 0; row < 60; row++) {
+            IntPtr n = GetDlgItem(list, 1000 + row * 10);
+            if (n == IntPtr.Zero) break;
+            Rc r; GetWindowRect(n, out r);
+            if (r.B - o.Y > h) break;
+            labels.Add(new Rc { L = r.L - o.X, T = r.T - o.Y, R = r.R - o.X, B = r.B - o.Y });
+        }
+        var res = new Result(); bool stop = false;
+        var t = new Thread(() => {
+            IntPtr dc = GetDCEx(main, IntPtr.Zero, 3 /*DCX_WINDOW|DCX_CACHE*/), mem = CreateCompatibleDC(dc), bits;
+            var bmi = new Bmi { Size = 40, W = w, H = -h, Planes = 1, Bits = 32 };
+            IntPtr bmp = CreateDIBSection(dc, ref bmi, 0, out bits, IntPtr.Zero, 0);
+            SelectObject(mem, bmp);
+            int[] px = new int[w * h]; ulong last = 0; bool first = true;
+            while (!Volatile.Read(ref stop)) {
+                BitBlt(mem, 0, 0, w, h, dc, ox, oy, 0x00CC0020);
+                Marshal.Copy(bits, px, 0, px.Length);
+                ulong hash = 14695981039346656037UL;
+                for (int i = 0; i < px.Length; i += 3) { hash ^= (uint)px[i]; hash *= 1099511628211UL; }
+                res.Samples++;
+                if (!first && hash != last) res.Changes++;
+                last = hash; first = false;
+                int bg = px[w * 2 + 2]; bool blank = false;
+                foreach (var l in labels) {
+                    bool ink = false;
+                    for (int y = l.T; y < l.B && !ink; y++) for (int x = l.L; x < l.R; x++) if (px[y * w + x] != bg) { ink = true; break; }
+                    if (!ink) blank = true;
+                }
+                if (blank) res.Blanked++;
+            }
+            DeleteObject(bmp); DeleteDC(mem); ReleaseDC(main, dc);
+        });
+        t.Start(); Thread.Sleep(150); drive(); Thread.Sleep(250);
+        Volatile.Write(ref stop, true); t.Join();
+        return res;
+    }
+    public static void Wheel(IntPtr list, int delta, int count, int gapMs) {
+        Rc r; GetWindowRect(list, out r);
+        IntPtr at = (IntPtr)((((r.T + r.B) / 2) << 16) | (((r.L + r.R) / 2) & 0xFFFF));
+        for (int i = 0; i < count; i++) { PostMessage(list, 0x20A, (IntPtr)((delta & 0xFFFF) << 16), at); Thread.Sleep(gapMs); }
+    }
+    public static void Lines(IntPtr list, int count, int gapMs) {
+        for (int i = 0; i < count; i++) { PostMessage(list, 0x115, (IntPtr)1, IntPtr.Zero); Thread.Sleep(gapMs); }
+    }
+}
+'@
+    # Lets the "Copied" label from the check above go back first.
+    Start-Sleep -Seconds 2
+    $firstBefore = (VisibleRows $main)[0]
+    $r = [Flicker]::Measure($main, $list, [Action]{ [Flicker]::Wheel($list, -3, 10, 12) }.GetNewClosure())
+    Check "the check can see the list ($($r.Samples) samples)" ($r.Samples -gt 20)
+    Check "trackpad movement under one row repaints nothing ($($r.Changes) image changes)" ($r.Changes -eq 0)
+    Check 'and the list stays where it was' ((VisibleRows $main)[0] -eq $firstBefore)
+    [void][W]::SendMessage($list, 0x115, [IntPtr]6, [IntPtr]::Zero); Start-Sleep -Milliseconds 300
+    # 40 x delta 3 at the default of 3 lines per notch is 3 rows.
+    $r = [Flicker]::Measure($main, $list, [Action]{ [Flicker]::Wheel($list, -3, 40, 8) }.GetNewClosure())
+    Check 'a slow trackpad swipe still scrolls' ((VisibleRows $main)[0] -ne $firstBefore)
+    Check "with one clean image per row ($($r.Changes) changes, $($r.Blanked) blanked)" ($r.Changes -le 4 -and $r.Blanked -eq 0)
+    [void][W]::SendMessage($list, 0x115, [IntPtr]6, [IntPtr]::Zero); Start-Sleep -Milliseconds 300
+    $r = [Flicker]::Measure($main, $list, [Action]{ [Flicker]::Lines($list, 5, 60) }.GetNewClosure())
+    Check "scroll bar steps paint one clean image each ($($r.Changes) changes for 5, $($r.Blanked) blanked)" ($r.Changes -le 6 -and $r.Blanked -eq 0)
+    [void][W]::SendMessage($list, 0x115, [IntPtr]7, [IntPtr]::Zero); Start-Sleep -Milliseconds 300
+    $r = [Flicker]::Measure($main, $list, [Action]{ [Flicker]::Wheel($list, -120, 5, 60) }.GetNewClosure())
+    Check "the wheel at the end of the list repaints nothing ($($r.Changes) changes)" ($r.Changes -eq 0)
+    [void][W]::SendMessage($list, 0x115, [IntPtr]6, [IntPtr]::Zero)
+
     Write-Output 'Change master password'
     Click $main $ID_SETTINGS
     [void](WaitFor { Has $main $ID_CHANGE })
@@ -541,7 +656,7 @@ try {
     Type-Into $popup $ID_MASTER $NEW_MASTER
     Click $popup $ID_OK
     Check 'new master password works after restart' (WaitFor { Has $popup $ID_SEARCH } 8000)
-    # A hidden window ignores BM_CLICK, so open it as a user would.
+    # A hidden window's buttons can't be pressed, so open it as a user would.
     Click $popup $ID_OPEN
     [void](WaitFor { [W]::IsWindowVisible($main) })
     Click $main $ID_SETTINGS
@@ -683,18 +798,18 @@ public static class C {
   [DllImport("kernel32", CharSet=CharSet.Unicode)] public static extern bool ReadConsoleOutputCharacter(IntPtr h, StringBuilder b, uint n, uint coord, out uint read);
   [StructLayout(LayoutKind.Sequential)] public struct Info { public short W, H, X, Y; public ushort Attr; public short L, T, R, B, MaxW, MaxH; }
   [DllImport("kernel32")] public static extern bool GetConsoleScreenBufferInfo(IntPtr h, out Info i);
-  public static string Read(int lines) {
+  public static string Read() {
     IntPtr h = CreateFile("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
     Info info; if (!GetConsoleScreenBufferInfo(h, out info)) return "";
     var o = new StringBuilder();
-    for (int y = 0; y < lines && y < info.H; y++) { var b = new StringBuilder(info.W + 1); uint r; if (!ReadConsoleOutputCharacter(h, b, (uint)info.W, (uint)y << 16, out r)) break; o.AppendLine(b.ToString(0, (int)r).TrimEnd()); }
+    for (int y = 0; y <= info.Y; y++) { var b = new StringBuilder(info.W + 1); uint r; if (!ReadConsoleOutputCharacter(h, b, (uint)info.W, (uint)y << 16, out r)) break; o.AppendLine(b.ToString(0, (int)r).TrimEnd()); }
     return o.ToString();
   }
 }
 "@
 [void][C]::FreeConsole()
 if (-not [C]::AttachConsole([uint32]$TargetPid)) { [IO.File]::WriteAllText($Out, "NO CONSOLE, error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"); exit }
-$text = [C]::Read(300)
+$text = [C]::Read()
 [IO.File]::WriteAllText($Out, $text)
 if ($Interrupt) {
     [void][C]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
@@ -776,12 +891,11 @@ if ($CloseWindow) {
     Check 'the terminal shows no secrets either' (-not ($screen.Contains($NEW_MASTER) -or $screen.Contains($PW1) -or $screen.Contains('CANARY')))
     [IO.File]::WriteAllText((Join-Path $OutDir 'debug-terminal.txt'), $screen)
     [IO.File]::WriteAllText((Join-Path $OutDir 'debug-log.txt'), $log)
-    $rendered = $screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1
+    $rendered = [string]($screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1)
     Check 'escape codes render instead of printing' (-not ($rendered -match '\[3\d?m'))
     Check 'the terminal shows arrows, not mis-decoded UTF-8' ($rendered.Contains([string][char]0x2192))
-    $header = $screen -split "`n" | Where-Object { $_ -match 'time \(s\)' } | Select-Object -First 1
-    $sample = $screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1
-    Check 'the column header lines up with the rows' ($header.IndexOf('what') -eq $sample.IndexOf('decrypted'))
+    $header = [string]($screen -split "`n" | Where-Object { $_ -match 'time \(s\)' } | Select-Object -First 1)
+    Check 'the column header lines up with the rows' ($rendered -and $header.IndexOf('what') -eq $rendered.IndexOf('decrypted'))
 
     # A password on the clipboard must not outlive the terminal being closed.
     ClickRow $main 0 $S_COPY
