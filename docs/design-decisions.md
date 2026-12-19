@@ -86,6 +86,11 @@ changes appearance and close behaviour. Changing either requires being unlocked.
 ### X sends to tray by default; minimise goes to the taskbar
 Configurable, because people expect different things from X.
 
+### CSV import does not import tags
+CSV import (not yet built) has no tag column and no way
+to tag accounts during import, which keeps the hand-written format quick to type.
+Tags are added in Latchkey afterwards.
+
 ## UI construction
 
 ### Pages are destroyed and rebuilt
@@ -119,3 +124,26 @@ delay auto-lock.
 It cannot type or click into whatever else is on the desktop. **Cost:** it depends
 on control ids and on messages that mirror real input, which can differ slightly
 from a real user.
+
+## Declined
+
+Ideas that were considered and turned down, so they are not reopened without a new
+reason.
+
+### Merging an encrypted backup into a profile
+Proposed in December 2026 for syncing by USB stick, and not wanted. A backup is
+only restored as a new profile.
+
+### Two-factor (TOTP) codes
+Considered in December 2026. Keeping codes beside passwords puts both factors in
+one vault, and a forgotten master password would lose both. The motive was fear of
+losing a phone, which an authenticator's own backup and each site's recovery codes
+address without that cost.
+
+### A terminal (TUI) or command-line version
+Considered in December 2026. No user for it was identified: on Windows the tray
+popup already copies a password quickly. A terminal also protects typed secrets
+and the clipboard less well than the desktop app, and subcommands would ask for the
+master password on every run or need a background process holding the key.
+**Reconsider if** Linux support is wanted before a native Linux app is affordable;
+a TUI would be the cheaper first step.
