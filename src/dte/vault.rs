@@ -313,9 +313,9 @@ mod tests {
 
         // Full 32-entry vault with shared personas and repeated passwords
         let mut full_entries = Vec::with_capacity(MAX_SLOTS);
-        for i in 0..MAX_SLOTS {
+        for (i, domain) in t.domains.items.iter().enumerate().take(MAX_SLOTS) {
             full_entries.push(PlainEntry {
-                domain: t.domains.items[i].clone(),
+                domain: domain.clone(),
                 username: format!("persona_{}@gmail.com", i % 4),
                 password: format!("ReusedP@ss_{:02}!", i % 6),
             });

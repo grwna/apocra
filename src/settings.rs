@@ -83,10 +83,13 @@ impl UiPrefs {
     }
 }
 
+#[allow(dead_code)]
 const FORMAT: u8 = 1;
+#[allow(dead_code)]
 const ENCODED_LEN: usize = 13;
 
 impl Settings {
+    #[allow(dead_code)]
     pub(crate) fn encode(&self) -> [u8; ENCODED_LEN] {
         let mut out = [0u8; ENCODED_LEN];
         out[0] = FORMAT;
@@ -96,6 +99,7 @@ impl Settings {
         out
     }
 
+    #[allow(dead_code)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != ENCODED_LEN || bytes[0] != FORMAT {
             return None;
