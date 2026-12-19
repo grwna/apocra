@@ -30,31 +30,7 @@ quit it (tray menu → Quit) before testing a new build or enabling `--debug`.
 
 ## Release
 
-1. Set `version` in `Cargo.toml`. `assets/app.manifest` also carries a version
-   that is updated by hand.
-2. Run the checks in [development.md](development.md#before-you-finish) and the
-   end-to-end test. CI runs only `cargo test`.
-3. Tag and push:
-
-   ```sh
-   git tag v0.1.0 && git push origin v0.1.0
-   ```
-
-The workflow tests, builds, and publishes `latchkey-<tag>-windows-x86_64.exe` with
-`SHA256SUMS` and `SHA512SUMS`. A tag containing `-` becomes a pre-release. A
-version that differs from `Cargo.toml` only warns. An existing release is never
-overwritten: publish a new tag instead.
-
-The toolchain is pinned by `RUST_VERSION` in `release.yml`; keep it in step with
-what you develop on.
-
-Verify a download:
-
-```powershell
-(Get-FileHash .\latchkey-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
-```
-
-The binary is unsigned, so SmartScreen may warn.
+See [releasing.md](releasing.md).
 
 ## Diagnose
 
