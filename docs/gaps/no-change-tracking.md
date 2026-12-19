@@ -15,7 +15,8 @@ copies share the vault key, and a master password change on one leaves the other
 on the old password. The unlocked account list is not reloaded if the file
 changes underneath.
 
+**Status.** A design has been agreed. None of it is built.
+
 **Possible fix.** Per-row revision and device metadata, tombstones for deletes,
 a defined conflict rule and a reload path. Depends on
-[no-schema-migration](no-schema-migration.md). To be settled in a
-[plan](../plans/README.md).
+[no-schema-migration](no-schema-migration.md).

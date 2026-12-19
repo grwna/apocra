@@ -7,6 +7,7 @@ all of it. Start with [agent-guide.md](agent-guide.md).
 |---|---|
 | How should I work in this repo? | [agent-guide.md](agent-guide.md) |
 | Which docs must my change update? | [docs-maintenance.md](docs-maintenance.md) |
+| How do I write a changelog entry? | [changelog-guide.md](changelog-guide.md) |
 | What is known to be missing or wrong? | [../gaps/](../gaps/README.md) |
 | Where is X? | [code-map.md](code-map.md) |
 | What can the core do? | [core-api.md](core-api.md) |
@@ -16,6 +17,7 @@ all of it. Start with [agent-guide.md](agent-guide.md).
 | The debug log | [observability.md](observability.md) |
 | What must I never break? | [invariants.md](invariants.md) |
 | What tends to go wrong? | [gotchas.md](gotchas.md) |
+| How should it look? | [../design-guide.md](../design-guide.md) |
 
 ## Project in one paragraph
 

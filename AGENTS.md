@@ -15,6 +15,8 @@ Latchkey is an offline password manager for Windows: a portable Rust core
 ## Implementing a plan
 
 Read [docs/plans/roadmap.md](docs/plans/roadmap.md) first and follow its order.
+When a plan is finished, follow the roadmap's "Completed plans" steps. A new
+non-trivial feature gets a plan there before any code.
 
 ## Update the docs with the code (required)
 
@@ -24,9 +26,11 @@ until the docs match it.
 1. Before reporting a task as done, go through the diff against
    [docs-maintenance.md](docs/knowledge-base/docs-maintenance.md).
 2. Update every document it names for the kinds of change you made.
-3. In your final report, list the docs you updated, or say that none needed it
+3. If users would notice the change, add it to [CHANGELOG.md](CHANGELOG.md)
+   following the [changelog guide](docs/knowledge-base/changelog-guide.md).
+4. In your final report, list the docs you updated, or say that none needed it
    and why.
-4. If you find a gap or a wrong statement in the docs, fix the statement, or add
+5. If you find a gap or a wrong statement in the docs, fix the statement, or add
    a file to `docs/gaps/`, even if it is outside your task. Do not fix unrelated
    code without asking.
 

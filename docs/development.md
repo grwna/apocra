@@ -116,7 +116,7 @@ There is no migration mechanism, so this is a design task first.
   a test that opens a version 1 vault. Data needing encryption can only be
   migrated after unlock. Older builds will refuse the migrated file.
 
-Write a [plan](plans/README.md) for this kind of change.
+Agree the design with the owner before writing this kind of change.
 
 ### Add a debug event
 

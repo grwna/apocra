@@ -21,7 +21,7 @@ fix the document.
 | Copy, clipboard, timers | flows | `src/ui/app.rs`, `src/ui/clipboard.rs` |
 | Debug log | observability | `src/observe/` |
 | Tests | ../testing.md | `tests/`, test modules |
-| Build or release | ../runbook.md | `.cargo/config.toml`, `.github/workflows/release.yml` |
+| Build or release | ../runbook.md, ../releasing.md | `.cargo/config.toml`, `.github/workflows/release.yml` |
 
 `src/vault.rs` is over half tests: the code ends at `mod tests`. `tests/e2e/e2e.ps1`
 is long; search for the section's `Write-Output '...'` heading.
@@ -49,8 +49,8 @@ app against the default vault; pass `--vault` with a temporary path.
 - Never weaken a security property to make something work. Raise it instead.
 - Do not change stored formats or AAD strings without a migration plan.
 - Ask before adding dependencies or anything that uses the network.
-- For a non-trivial feature, write a plan in [../plans/](../plans/README.md) and
-  settle open questions first.
+- For a non-trivial feature, agree the design and settle open questions with the
+  owner before writing code.
 - Match the surrounding style: comments say why.
 
 ## Keeping the docs current

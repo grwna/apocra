@@ -14,7 +14,7 @@ Update the docs if someone relying on them would now be **wrong**, or would be
 | File or module added, removed, renamed or re-purposed | KB/code-map, architecture |
 | Function or type named in the docs renamed or moved | search `docs/` for the name |
 | Public API of the core (`Vault`, `Settings`, `Error`, `SecretBuf`, `crypto`) | KB/core-api |
-| Schema, `meta` key, encoding, AAD string, blob layout | KB/data-format, security; plan first |
+| Schema, `meta` key, encoding, AAD string, blob layout | KB/data-format, security; agree a design first |
 | Algorithm, KDF cost, key handling, where secrets live or when wiped | security, design-decisions, KB/invariants |
 | New data stored unencrypted, or new way data leaves the process | security, KB/invariants, design-decisions |
 | New or changed setting, preference or default | KB/core-api, KB/data-format, `../README.md` |
@@ -23,14 +23,16 @@ Update the docs if someone relying on them would now be **wrong**, or would be
 | New or changed event, sink or log wording | KB/observability, runbook sample |
 | Module boundary or threading model | architecture, design-decisions, KB/invariants |
 | Command-line option | runbook, `../README.md` |
-| Build flags, toolchain, dependencies, release workflow | runbook, development, KB/code-map |
+| Versioning, release workflow, published files | releasing |
+| Anything a user of a release would notice | `../CHANGELOG.md`, following KB/changelog-guide |
+| Build flags, toolchain, dependencies | runbook, development, KB/code-map |
 | Test layout, helpers, commands or end-to-end prerequisites | testing |
 | A procedure for adding things has new or fewer steps | development recipes |
+| Colours, fonts, sizes or how a component looks or behaves | design-guide (update its status once implemented) |
 | A choice a future reader might question | design-decisions |
 | A non-obvious trap discovered | KB/gotchas |
 | A problem found but not fixed | new file in gaps/ |
 | A gap fixed | delete its file and its row in gaps/README; search for mentions |
-| Plan added, changed or built | plans/roadmap (order, status, claimed ids); when built, move lasting decisions to design-decisions |
 
 ## Usually no doc change
 
@@ -39,7 +41,7 @@ Update the docs if someone relying on them would now be **wrong**, or would be
 - A bug fix that makes the code do what the docs already say.
 - Added tests that use existing patterns.
 - Dependency patch updates with no behaviour or setup change.
-- Visual adjustments such as spacing or colour values.
+- Visual fixes that bring the app in line with the design guide.
 
 ## How to write it
 
