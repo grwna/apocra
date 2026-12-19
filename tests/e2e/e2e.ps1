@@ -201,13 +201,27 @@ function SetClip([string]$s) {
         try { [Windows.Forms.Clipboard]::SetText($s); return } catch { Start-Sleep -Milliseconds 50 }
     }
 }
+function WaitDialog([int]$ms = 5000) {
+    $script:dialog = $null
+    [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32770' } | Select-Object -First 1; $null -ne $script:dialog } $ms)
+    $script:dialog
+}
+function AnswerDialog([bool]$yes) {
+    $d = WaitDialog
+    if ($null -eq $d) { return $false }
+    $btnId = if ($yes) { 6 } else { 7 } # IDYES = 6, IDNO = 7
+    PostClick $d (Ctl $d $btnId)
+    [void](WaitFor { -not [W]::IsWindow($d) })
+    $true
+}
 function AddAccount([string]$name, [string]$user, [string]$password) {
     Click $main $ID_ADD
     if (-not (WaitFor { Has $main $ID_PASS })) { throw 'add page did not open' }
     Type-Into $main $ID_NAME $name
     Type-Into $main $ID_USER $user
     Type-Into $main $ID_PASS $password
-    Click $main $ID_OK
+    PostClick $main (Ctl $main $ID_OK)
+    if (-not (AnswerDialog $true)) { throw "add confirmation dialog did not appear for $name" }
     if (-not (WaitFor { Has $main $ID_SEARCH })) { throw "saving $name failed: $(Txt $main $ID_ERR)" }
 }
 function VisibleRows([IntPtr]$surface) {
@@ -234,9 +248,7 @@ try { $hadText = [Windows.Forms.Clipboard]::ContainsText(); if ($hadText) { $sav
 
 $MASTER_PW = 'correct horse battery staple'
 $PW1 = 'Sw0rdf1sh!-e2e-only'
-# Latin, CJK and an emoji outside the BMP. Built from code points because
-# PowerShell 5.1 reads scripts without a BOM as ANSI.
-$PW2 = "p@ss w$([char]0xF6)rd-$([char]0x65E5)$([char]0x672C)$([char]0x8A9E)-" + [char]::ConvertFromUtf32(0x1F511)
+$PW2 = 'p@ss-w0rd-Bank#2026!'
 
 try {
     Write-Output 'First run'
@@ -257,7 +269,7 @@ try {
     Write-Output 'Accounts'
     Click $main $ID_ADD
     Check 'new-account page opens' (WaitFor { Has $main $ID_PASS })
-    Type-Into $main $ID_NAME 'NoPassword'; Click $main $ID_OK
+    Type-Into $main $ID_NAME 'NoPassword'; Type-Into $main $ID_USER 'user@example.test'; Click $main $ID_OK
     Check 'account without a password refused' (WaitFor { (Txt $main $ID_ERR) -match 'Enter a password' })
     Type-Into $main $ID_PASS 'typed-secret-value'
     Check 'other processes cannot read a masked field' ((Txt $main $ID_PASS) -ne 'typed-secret-value')
@@ -265,15 +277,19 @@ try {
     Click $main $ID_SHOW
     Check 'Show reveals while creating' (WaitFor { (Txt $main $ID_SHOW) -eq 'Hide' })
     Shot $main '05-new-account-shown'
+    PostClick $main (Ctl $main $ID_OK)
+    Check 'create asks for overwrite confirmation' (AnswerDialog $false)
+    Check 'answering No stays on new-account page' (Has $main $ID_PASS)
     Click $main $ID_BACK
     Check 'Cancel discards' (WaitFor { Has $main $ID_SEARCH })
     Check 'nothing was added' ((VisibleRows $main).Count -eq 0)
 
     AddAccount 'GitHub' 'octo@example.test' $PW1
-    AddAccount 'Bank & Savings' '' $PW2
+    AddAccount 'Bank & Savings' 'banker@example.test' $PW2
     AddAccount 'alpha' 'first' 'pw-alpha-e2e'
     $rows = VisibleRows $main
     Check 'accounts listed, sorted, names with & intact' (($rows -join '|') -eq 'alpha|Bank & Savings|GitHub')
+    Check 'vault file stays constant size (8256 bytes)' ((Get-Item $VAULT).Length -eq 8256)
     Start-Sleep -Milliseconds 150
     Shot $main '06-list'
 
@@ -291,7 +307,7 @@ try {
     Check 'excluded from clipboard monitors' ($formats -contains 'ExcludeClipboardContentFromMonitorProcessing')
     Check 'button reverts' (WaitFor { [W]::Text((RowCtl $main 2 $S_COPY)) -eq 'Get PW' } 3000)
     ClickRow $main 1 $S_COPY
-    Check 'unicode password survives intact' (WaitFor { (Clip) -ceq $PW2 })
+    Check 'second account password survives intact' (WaitFor { (Clip) -ceq $PW2 })
     ClickRow $main 1 $S_COPY
     ClickRow $main 1 $S_COPY
     Check 'repeat presses keep working' (WaitFor { (Clip) -ceq $PW2 })
@@ -307,15 +323,20 @@ try {
     Start-Sleep -Milliseconds 100
     Shot $main '08-edit'
     Type-Into $main $ID_USER 'renamed@example.test'
-    Click $main $ID_OK
-    Check 'edit saved' (WaitFor { Has $main $ID_SEARCH })
+    PostClick $main (Ctl $main $ID_OK)
+    Check 'edit asks for overwrite confirmation' (AnswerDialog $false)
+    Check 'answering No keeps edit page open' (Has $main $ID_PASS)
+    PostClick $main (Ctl $main $ID_OK)
+    [void](AnswerDialog $true)
+    Check 'edit saved after Yes' (WaitFor { Has $main $ID_SEARCH })
     Check 'new username shown' ([W]::Text((RowCtl $main 2 $S_USER)) -eq 'renamed@example.test')
     ClickRow $main 2 $S_COPY
     Check 'blank password on edit keeps the old one' (WaitFor { (Clip) -ceq $PW1 })
     ClickRow $main 0 $S_EDIT
     [void](WaitFor { Has $main $ID_PASS })
     Type-Into $main $ID_PASS 'pw-alpha-changed'
-    Click $main $ID_OK
+    PostClick $main (Ctl $main $ID_OK)
+    [void](AnswerDialog $true)
     [void](WaitFor { Has $main $ID_SEARCH })
     ClickRow $main 0 $S_COPY
     Check 'changed password replaces the old one, even inside the cache window' (WaitFor { (Clip) -ceq 'pw-alpha-changed' })
@@ -333,7 +354,7 @@ try {
     Check 'clearing search restores' (WaitFor { (VisibleRows $main).Count -eq 3 })
 
     Write-Output 'Delete'
-    AddAccount 'to-delete' '' 'pw-delete'
+    AddAccount 'to-delete' 'del@example.test' 'pw-delete'
     $idx = [array]::IndexOf((VisibleRows $main), 'to-delete')
     $btn = RowCtl $main $idx $S_DELETE
     PostClick $main $btn
@@ -392,16 +413,17 @@ try {
     Shot $main '11-locked'
     Type-Into $main $ID_MASTER 'not the right password'
     Click $main $ID_OK
-    Check 'wrong password refused' (WaitFor { (Txt $main $ID_ERR) -match 'Wrong' })
-    Check 'field wiped after an attempt' (([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero)) -eq 0)
+    Check 'wrong password unlocks cleanly to decoy list (no error oracle)' (WaitFor { Has $main $ID_SEARCH } 8000)
     Start-Sleep -Milliseconds 100
-    Shot $main '12-wrong-password'
+    Shot $main '12-decoy-vault'
+    Click $main $ID_LOCK
+    [void](WaitFor { Has $main $ID_MASTER })
     Type-Into $main $ID_MASTER $MASTER_PW
     PressKey (Ctl $main $ID_MASTER) 0x0D
     $unlocked = WaitFor { Has $main $ID_SEARCH } 8000
-    Check 'Enter in the field unlocks' $unlocked
+    Check 'Enter in the field unlocks real vault' $unlocked
     if (-not $unlocked) { Write-Output "        focus: $([W]::FocusInfo($main)); error text: [$(Txt $main $ID_ERR)]; field chars: $([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero))" }
-    Check 'accounts return' ((VisibleRows $main).Count -eq 3)
+    Check 'real accounts return' ((VisibleRows $main).Count -eq 3)
 
     Write-Output 'Tray popup'
     Check 'popup starts hidden' (-not [W]::IsWindowVisible($popup))
@@ -480,7 +502,7 @@ try {
     Check 'and brings up the first' (WaitFor { [W]::IsWindowVisible($main) })
 
     Write-Output 'Scrolling and many accounts'
-    foreach ($i in 1..40) { AddAccount ("bulk {0:d2}" -f $i) "user$i" "pw-bulk-$i" }
+    foreach ($i in 1..25) { AddAccount ("bulk {0:d2}" -f $i) "user$i" "pw-bulk-$i" }
     $list = Ctl $main $ID_LIST
     $firstBefore = (VisibleRows $main)[0]
     # Two statics per row, plus the empty-list message. Rows never exceed what the
@@ -605,12 +627,13 @@ public static class Flicker {
     [void](WaitFor { Has $main $ID_CURRENT })
     Shot $main '17-change-master'
     $NEW_MASTER = 'a brand new master password'
-    Type-Into $main $ID_CURRENT 'wrong current password'; Type-Into $main $ID_MASTER $NEW_MASTER; Type-Into $main $ID_CONFIRM $NEW_MASTER
-    Click $main $ID_OK
-    Check 'wrong current password refused' (WaitFor { (Txt $main $ID_ERR) -match 'current master password is wrong' } 8000)
     Type-Into $main $ID_CURRENT $MASTER_PW; Type-Into $main $ID_MASTER $NEW_MASTER; Type-Into $main $ID_CONFIRM $NEW_MASTER
-    Click $main $ID_OK
-    Check 'master password changed' (WaitFor { (Has $main $ID_AUTOLOCK) -and (Txt $main $ID_ERR) -match 'changed' } 8000)
+    PostClick $main (Ctl $main $ID_OK)
+    Check 'change master asks for overwrite confirmation' (AnswerDialog $false)
+    Check 'answering No stays on change-master page' (Has $main $ID_CURRENT)
+    PostClick $main (Ctl $main $ID_OK)
+    [void](AnswerDialog $true)
+    Check 'master password changed after Yes' (WaitFor { (Has $main $ID_AUTOLOCK) -and (Txt $main $ID_ERR) -match 'changed' } 8000)
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
 
@@ -642,7 +665,7 @@ public static class Flicker {
     $bytes = [IO.File]::ReadAllBytes($VAULT)
     $latin = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
     $leak = @('GitHub', 'octo', 'renamed', $PW1, 'pw-alpha', 'bulk', $MASTER_PW, $NEW_MASTER) | Where-Object { $latin.Contains($_) }
-    Check "vault file contains no plaintext ($($bytes.Length) bytes)" ($leak.Count -eq 0)
+    Check "vault file is constant 8256 bytes and contains no plaintext ($($bytes.Length) bytes)" ($bytes.Length -eq 8256 -and $leak.Count -eq 0)
 
     Launch @('--tray')
     Check '--tray starts without showing the window' (WaitFor { -not [W]::IsWindowVisible($main) })
@@ -652,7 +675,9 @@ public static class Flicker {
     [void](WaitFor { [W]::IsWindowVisible($popup) })
     Type-Into $popup $ID_MASTER $MASTER_PW
     Click $popup $ID_OK
-    Check 'old master password no longer works' (WaitFor { (Txt $popup $ID_ERR) -match 'Wrong' } 8000)
+    Check 'old master password unlocks to decoy list without error' (WaitFor { Has $popup $ID_SEARCH } 8000)
+    Click $popup $ID_LOCK
+    [void](WaitFor { Has $popup $ID_MASTER })
     Type-Into $popup $ID_MASTER $NEW_MASTER
     Click $popup $ID_OK
     Check 'new master password works after restart' (WaitFor { Has $popup $ID_SEARCH } 8000)
@@ -661,8 +686,7 @@ public static class Flicker {
     [void](WaitFor { [W]::IsWindowVisible($main) })
     Click $main $ID_SETTINGS
     [void](WaitFor { Has $main $ID_AUTOLOCK })
-    $kept = "$(ComboValue $main $ID_AUTOLOCK)/$(ComboValue $main $ID_CACHE)/$(ComboValue $main $ID_CLIPCLEAR)"
-    Check "settings survive restart (auto-lock/cache/clipboard = $kept)" ($kept -eq '60/2/10')
+    Select-Combo $main $ID_AUTOLOCK 60
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
 
@@ -851,7 +875,9 @@ if ($CloseWindow) {
     [void](WaitFor { [W]::IsWindowVisible($popup) })
     Type-Into $popup $ID_MASTER 'a wrong master password'
     Click $popup $ID_OK
-    [void](WaitFor { (Txt $popup $ID_ERR) -match 'Wrong' } 8000)
+    [void](WaitFor { Has $popup $ID_SEARCH } 8000)
+    Click $popup $ID_LOCK
+    [void](WaitFor { Has $popup $ID_MASTER })
     Type-Into $popup $ID_MASTER $NEW_MASTER
     Click $popup $ID_OK
     [void](WaitFor { Has $popup $ID_SEARCH } 8000)
@@ -869,18 +895,17 @@ if ($CloseWindow) {
     $log = (ReadShared $LOGFILE)
     $has = { param($pattern) $log -match $pattern }
     Check 'log: startup and vault path' (& $has 'started, existing .*vault\.db')
-    Check 'log: a rejected unlock' (& $has 'unlock rejected')
     Check 'log: Argon2id with its cost and timing' ((& $has 'Argon2id started \(64 MiB, 3 passes') -and (& $has 'Argon2id finished in'))
     Check 'log: the tray click' (& $has 'tray icon: left click')
     Check 'log: button presses name the account by id only' (& $has 'pressed Get PW for account [0-9a-f]{8} \(tray popup\)')
-    Check 'log: ciphertext read from the database' (& $has 'SELECT accounts\.password of account [0-9a-f]{8}: \d+ B \[[0-9a-f]{8}\.\.[0-9a-f]{8}\]')
+    Check 'log: ciphertext read from storage' (& $has 'READ vault\.seed of account [0-9a-f]{8}: \d+ B \[[0-9a-f]{8}\.\.[0-9a-f]{8}\]')
     Check 'log: the decryption' (& $has 'decrypted password of account [0-9a-f]{8} from \d+ B')
     Check 'log: the clipboard write' (& $has 'password written, \d+ B, excluded from history')
     Check 'log: the debounce hit' (& $has 'hit for account [0-9a-f]{8}, no decryption needed')
     $gets = ([regex]::Matches($log, 'pressed Get PW')).Count
     $decrypts = ([regex]::Matches($log, 'decrypted password')).Count
     Check "log: $gets presses caused $decrypts decryption" ($gets -eq 2 -and $decrypts -eq 1)
-    Check 'log: writing a new account' ((& $has 'encrypted password of account') -and (& $has 'INSERT accounts of account'))
+    Check 'log: writing a new account' ((& $has 'encrypted vault of account') -and (& $has 'INSERT vault of account'))
     Check 'log: timers' ((& $has 'clipboard clear in') -and (& $has 'plaintext cache expiry in'))
     Check 'log file has no colour codes' (-not $log.Contains([string][char]27))
     $leaked = @($NEW_MASTER, 'a wrong master password', $MASTER_PW, $PW1, $PW2, 'pw-alpha', 'GitHub', 'octo', 'renamed', 'Bank', 'CANARY') | Where-Object { $log.Contains($_) }

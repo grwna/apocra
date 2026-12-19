@@ -1,24 +1,23 @@
 //! Cryptographic primitives.
 //!
-//! * Argon2id turns the master password into a key-encryption key. It is
-//!   deliberately slow and runs only when unlocking.
-//! * XChaCha20-Poly1305 protects everything stored. It is fast (microseconds
-//!   per password), so decrypting on every copy costs nothing noticeable. Its
-//!   24-byte nonce is large enough to pick at random for every encryption, and
-//!   it runs in constant time without needing AES hardware.
+//! * Argon2id turns the master password into a 256-bit symmetric key. It is
+//!   deliberately slow and runs only when unlocking or changing the master
+//!   password.
+//! * Unauthenticated XChaCha20 encrypts and decrypts the constant-size DTE
+//!   vault seed. Because there is no authentication tag, decrypting under any
+//!   wrong master password succeeds without error and decodes into a plausible
+//!   decoy vault.
 //!
 //! Plaintext is only ever decrypted into a [`SecretBuf`], never the normal heap.
 
 use crate::{Error, Result, SecretBuf};
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{AeadInOut, KeyInit};
-use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use zeroize::Zeroize;
+use chacha20::XChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
 
 pub const KEY_LEN: usize = 32;
 pub const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 16;
+pub const NONCE_LEN: usize = 24;
 
 /// Argon2id cost, stored with the vault so it can be raised later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,9 +37,8 @@ impl KdfParams {
         p: 1,
     };
 
-    /// Rejects values that could only come from a damaged or hostile file:
-    /// too weak to be real, or big enough to exhaust memory before any
-    /// authentication has been possible.
+    /// Rejects values that could only come from a hostile or unsupported file:
+    /// too weak to be real, or big enough to exhaust memory.
     pub fn validate(self) -> Result<Self> {
         let ok = (8 * 1024..=4 * 1024 * 1024).contains(&self.m_kib)
             && (1..=64).contains(&self.t)
@@ -76,49 +74,15 @@ pub fn derive_key(password: &[u8], salt: &[u8], params: KdfParams) -> Result<Sec
     Ok(key)
 }
 
-fn cipher(key: &SecretBuf) -> Result<XChaCha20Poly1305> {
-    XChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| Error::Crypto("bad key length"))
-}
-
-/// Encrypts to `nonce || ciphertext || tag`. `aad` binds the blob to its
-/// context, so it cannot be moved to another row, field or vault.
-pub fn seal(key: &SecretBuf, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let nonce: [u8; NONCE_LEN] = random_bytes()?;
-    let mut blob = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
-    blob.extend_from_slice(&nonce);
-    blob.extend_from_slice(plaintext);
-    let tag = cipher(key)?
-        .encrypt_inout_detached(&XNonce::from(nonce), aad, (&mut blob[NONCE_LEN..]).into())
-        .map_err(|_| Error::Crypto("encryption failed"))?;
-    blob.extend_from_slice(&tag);
-    Ok(blob)
-}
-
-/// Decrypts a [`seal`]ed blob, returning [`Error::Corrupt`] if anything about
-/// it, including `aad`, does not authenticate.
-pub fn open(key: &SecretBuf, aad: &[u8], blob: &[u8]) -> Result<SecretBuf> {
-    if blob.len() < NONCE_LEN + TAG_LEN {
-        return Err(Error::Corrupt);
-    }
-    let (nonce, rest) = blob.split_at(NONCE_LEN);
-    let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
-    let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| Error::Corrupt)?;
-    let tag: [u8; TAG_LEN] = tag.try_into().map_err(|_| Error::Corrupt)?;
-
-    let mut plain = SecretBuf::from_slice(ciphertext);
-    let result = cipher(key)?.decrypt_inout_detached(
-        &XNonce::from(nonce),
-        aad,
-        plain.as_mut_slice().into(),
-        &Tag::from(tag),
-    );
-    match result {
-        Ok(()) => Ok(plain),
-        Err(_) => {
-            plain.as_mut_slice().zeroize();
-            Err(Error::Corrupt)
-        }
-    }
+/// Applies the unauthenticated XChaCha20 keystream in place.
+///
+/// Decryption with any key succeeds without returning an authentication error,
+/// which is required for honey encryption plausible deniability.
+pub fn xchacha20_xor(key: &SecretBuf, nonce: &[u8; NONCE_LEN], data: &mut [u8]) -> Result<()> {
+    let mut stream = XChaCha20::new_from_slices(key.as_slice(), nonce)
+        .map_err(|_| Error::Crypto("bad key length"))?;
+    stream.apply_keystream(data);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -133,52 +97,6 @@ mod tests {
 
     fn key() -> SecretBuf {
         random_key().unwrap()
-    }
-
-    #[test]
-    fn seal_open_roundtrip() {
-        let k = key();
-        let blob = seal(&k, b"ctx", b"hunter2").unwrap();
-        assert_eq!(open(&k, b"ctx", &blob).unwrap().as_slice(), b"hunter2");
-    }
-
-    #[test]
-    fn empty_plaintext_roundtrips() {
-        let k = key();
-        let blob = seal(&k, b"", b"").unwrap();
-        assert!(open(&k, b"", &blob).unwrap().is_empty());
-    }
-
-    #[test]
-    fn ciphertext_hides_plaintext_and_nonces_never_repeat() {
-        let k = key();
-        let a = seal(&k, b"", b"hunter2-hunter2").unwrap();
-        let b = seal(&k, b"", b"hunter2-hunter2").unwrap();
-        assert_ne!(a, b);
-        assert!(!a.windows(7).any(|w| w == b"hunter2"));
-    }
-
-    #[test]
-    fn any_tampering_is_rejected() {
-        let k = key();
-        let blob = seal(&k, b"ctx", b"secret").unwrap();
-        for i in 0..blob.len() {
-            let mut bad = blob.clone();
-            bad[i] ^= 1;
-            assert!(
-                matches!(open(&k, b"ctx", &bad), Err(Error::Corrupt)),
-                "byte {i}"
-            );
-        }
-        assert!(matches!(open(&k, b"ctx", &blob[..10]), Err(Error::Corrupt)));
-    }
-
-    #[test]
-    fn wrong_key_or_context_is_rejected() {
-        let k = key();
-        let blob = seal(&k, b"row-1", b"secret").unwrap();
-        assert!(matches!(open(&k, b"row-2", &blob), Err(Error::Corrupt)));
-        assert!(matches!(open(&key(), b"row-1", &blob), Err(Error::Corrupt)));
     }
 
     #[test]
@@ -228,5 +146,60 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn xchacha20_roundtrip() {
+        let k = key();
+        let nonce: [u8; NONCE_LEN] = random_bytes().unwrap();
+        let original = b"honey-encryption-seed-payload-spanning-more-than-one-64-byte-chacha-block-for-coverage";
+        let mut buf = original.to_vec();
+
+        xchacha20_xor(&k, &nonce, &mut buf).unwrap();
+        assert_ne!(buf.as_slice(), original);
+
+        xchacha20_xor(&k, &nonce, &mut buf).unwrap();
+        assert_eq!(buf.as_slice(), original);
+
+        let mut empty = [];
+        xchacha20_xor(&k, &nonce, &mut empty).unwrap();
+    }
+
+    #[test]
+    fn xchacha20_wrong_key_produces_different_plaintext_without_error() {
+        let k1 = key();
+        let k2 = key();
+        let nonce: [u8; NONCE_LEN] = random_bytes().unwrap();
+        let original = b"plausibly deniable seed bytes";
+        let mut buf = original.to_vec();
+
+        xchacha20_xor(&k1, &nonce, &mut buf).unwrap();
+        xchacha20_xor(&k2, &nonce, &mut buf).unwrap();
+        assert_ne!(buf.as_slice(), original);
+    }
+
+    #[test]
+    fn xchacha20_different_nonces_produce_different_ciphertexts() {
+        let k = key();
+        let n1 = [1u8; NONCE_LEN];
+        let n2 = [2u8; NONCE_LEN];
+        let original = b"same plaintext under distinct nonces";
+        let mut c1 = original.to_vec();
+        let mut c2 = original.to_vec();
+
+        xchacha20_xor(&k, &n1, &mut c1).unwrap();
+        xchacha20_xor(&k, &n2, &mut c2).unwrap();
+        assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn xchacha20_rejects_bad_key_length() {
+        let short_key = SecretBuf::zeroed(16);
+        let nonce = [0u8; NONCE_LEN];
+        let mut buf = [0u8; 32];
+        assert!(matches!(
+            xchacha20_xor(&short_key, &nonce, &mut buf),
+            Err(Error::Crypto(_))
+        ));
     }
 }

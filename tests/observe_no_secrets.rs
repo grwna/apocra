@@ -5,10 +5,12 @@
 //! test in it.
 
 use latchkey::observe::{self, Event, Sink};
+use latchkey::vault::VAULT_FILE_BYTES;
 use latchkey::{Settings, Vault};
 use std::sync::{Arc, Mutex};
 
 const MASTER: &str = "CANARY-master-password";
+const WRONG_MASTER: &str = "CANARY-wrong-password";
 const NEW_MASTER: &str = "CANARY-second-master";
 const NAME: &str = "CANARY-account-name";
 const USERNAME: &str = "CANARY-username";
@@ -35,7 +37,7 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
 
     let dir = std::env::temp_dir().join(format!("latchkey-observe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("vault.db");
+    let path = dir.join("vault.lkhv");
 
     let mut vault = Vault::create(&path, MASTER.as_bytes()).unwrap();
     vault
@@ -59,12 +61,20 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         .update_account(&id, NAME, USERNAME, Some(NEW_PASSWORD.as_bytes()))
         .unwrap();
     vault.lock();
-    assert!(vault.unlock(b"CANARY-wrong-password").is_err());
+
+    // Under Honey Encryption, a wrong password unlocks cleanly to a decoy vault.
+    vault.unlock(WRONG_MASTER.as_bytes()).unwrap();
+    assert!(!vault.is_locked());
+    vault.lock();
+
+    // Re-unlock with the real master password and continue.
     vault.unlock(MASTER.as_bytes()).unwrap();
+    assert_eq!(vault.accounts().len(), 1);
+    let reopened_id = vault.accounts()[0].id;
     vault
         .change_master(MASTER.as_bytes(), NEW_MASTER.as_bytes())
         .unwrap();
-    vault.delete_account(&id).unwrap();
+    vault.delete_account(&reopened_id).unwrap();
     drop(vault);
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -72,7 +82,15 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     let text: String = events.iter().map(|e| format!("{e}\n{e:?}\n")).collect();
 
     // No secret, in the clear or as hex, in either rendering of any event.
-    for secret in [MASTER, NEW_MASTER, NAME, USERNAME, PASSWORD, NEW_PASSWORD] {
+    for secret in [
+        MASTER,
+        WRONG_MASTER,
+        NEW_MASTER,
+        NAME,
+        USERNAME,
+        PASSWORD,
+        NEW_PASSWORD,
+    ] {
         assert!(!text.contains(secret), "{secret} leaked into the log");
         assert!(
             !text.contains(&hex(secret.as_bytes())),
@@ -103,12 +121,12 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         reason: "account edited"
     }));
 
-    // Each decryption was preceded by the ciphertext coming from the database.
+    // Each password decryption was preceded by reading the stored vault seed.
     let at = events.iter().position(decrypted_password).unwrap();
     assert!(matches!(
         events[at - 1],
-        Event::DbRead {
-            target: "accounts.password",
+        Event::VaultRead {
+            target: "vault.seed",
             value: Some(_),
             ..
         }
@@ -116,28 +134,29 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
 
     // The rest of the lifecycle is there too.
     assert_eq!(count(|e| matches!(e, Event::VaultCreated)), 1);
-    assert_eq!(count(|e| matches!(e, Event::UnlockRejected)), 1);
-    assert_eq!(count(|e| matches!(e, Event::Locked { .. })), 1);
+    assert_eq!(count(|e| matches!(e, Event::Unlocked { .. })), 3);
+    assert_eq!(count(|e| matches!(e, Event::Locked { .. })), 2);
     assert_eq!(count(|e| matches!(e, Event::MasterPasswordChanged)), 1);
     assert_eq!(
         count(|e| matches!(
             e,
-            Event::DbWrite {
+            Event::VaultWrite {
                 operation: "INSERT",
+                bytes,
                 ..
-            }
+            } if *bytes == VAULT_FILE_BYTES
         )),
         1
     );
     assert_eq!(
         count(|e| matches!(
             e,
-            Event::DbWrite {
+            Event::VaultWrite {
                 operation: "DELETE",
+                bytes,
                 ..
-            }
+            } if *bytes == VAULT_FILE_BYTES
         )),
         1
     );
-    assert!(count(|e| matches!(e, Event::AuthenticationFailed { .. })) >= 1);
 }

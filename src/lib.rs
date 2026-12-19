@@ -4,6 +4,7 @@
 //! `src/ui` (Windows only) talks to it through [`vault::Vault`].
 
 pub mod crypto;
+pub mod dte;
 pub mod error;
 pub mod observe;
 pub mod secret;

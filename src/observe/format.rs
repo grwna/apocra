@@ -42,7 +42,7 @@ impl fmt::Display for Actor {
             Actor::Vault => "vault",
             Actor::Crypto => "crypto",
             Actor::Cache => "cache",
-            Actor::Database => "db",
+            Actor::Storage => "storage",
             Actor::Clipboard => "clipboard",
             Actor::Timer => "timer",
         })
@@ -104,10 +104,9 @@ impl fmt::Display for Event {
                 };
                 write!(f, "vault opened, locked (theme {theme}, X button {close})")
             }
-            Event::Unlocked { accounts, damaged } => {
-                write!(f, "unlocked: {accounts} accounts, {damaged} damaged")
+            Event::Unlocked { accounts } => {
+                write!(f, "unlocked: {accounts} accounts")
             }
-            Event::UnlockRejected => f.write_str("unlock rejected: wrong master password"),
             Event::Locked {
                 accounts_wiped,
                 cached_plaintext_wiped,
@@ -137,7 +136,7 @@ impl fmt::Display for Event {
                 )
             }
             Event::MasterPasswordChanged => {
-                f.write_str("master password changed: vault key re-wrapped")
+                f.write_str("master password changed: vault re-encrypted")
             }
 
             Event::KeyDerivationStarted { kdf } => write!(
@@ -168,28 +167,19 @@ impl fmt::Display for Event {
                 "decrypted {field}{} from {ciphertext} in {took:.1?}",
                 ForAccount(*account),
             ),
-            Event::AuthenticationFailed {
-                field,
-                account,
-                ciphertext,
-            } => write!(
-                f,
-                "REJECTED {field}{}: {ciphertext} failed authentication",
-                ForAccount(*account),
-            ),
 
-            Event::DbRead {
+            Event::VaultRead {
                 target,
                 account,
                 value,
             } => {
-                write!(f, "SELECT {target}{}: ", ForAccount(*account))?;
+                write!(f, "READ {target}{}: ", ForAccount(*account))?;
                 match value {
                     Some(value) => write!(f, "{value}"),
-                    None => f.write_str("no row"),
+                    None => f.write_str("none"),
                 }
             }
-            Event::DbWrite {
+            Event::VaultWrite {
                 operation,
                 target,
                 account,
@@ -232,7 +222,7 @@ fn color(actor: Actor) -> &'static str {
         Actor::Vault => "\x1b[35m",
         Actor::Crypto => "\x1b[32m",
         Actor::Cache => "\x1b[33m",
-        Actor::Database => "\x1b[34m",
+        Actor::Storage => "\x1b[34m",
         Actor::Clipboard => "\x1b[91m",
         Actor::Timer => "\x1b[90m",
     }
@@ -257,15 +247,15 @@ mod tests {
 
     #[test]
     fn line_shows_time_route_and_description() {
-        let event = Event::DbRead {
-            target: "accounts.password",
+        let event = Event::VaultRead {
+            target: "vault.seed",
             account: Some(AccountRef::new(&[0xAB; 16])),
             value: Some(Blob::of_stored(&[1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8])),
         };
         let text = line(Duration::from_millis(1500), &event, false);
         assert_eq!(
             text,
-            "    1.500         db \u{2192} vault      SELECT accounts.password of account abababab: 12 B [01020304..05060708]\n"
+            "    1.500    storage \u{2192} vault      READ vault.seed of account abababab: 12 B [01020304..05060708]\n"
         );
     }
 

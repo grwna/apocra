@@ -7,8 +7,8 @@
 //! * a `&'static str`, which is a label fixed at compile time, so it cannot hold
 //!   a password typed or decrypted at runtime;
 //! * an [`AccountRef`], derived from an account's random id and not its name;
-//! * a [`Blob`], a summary of bytes as stored in the database, which only this
-//!   crate can create and only from data already on disk in the clear.
+//! * a [`Blob`], a summary of bytes as stored in the vault file, which only this
+//!   crate can create and only from ciphertext already on disk.
 //!
 //! Account names and usernames are absent too: they are encrypted at rest, and a
 //! terminal's scrollback is not.
@@ -30,7 +30,7 @@ pub enum Actor {
     Vault,
     Crypto,
     Cache,
-    Database,
+    Storage,
     Clipboard,
     Timer,
 }
@@ -41,7 +41,7 @@ pub enum Window {
     Popup,
 }
 
-/// The first bytes of an account's random id: enough to follow one account
+/// The leading bytes of an account's random id: enough to follow one account
 /// through the log, while saying nothing about which account it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AccountRef([u8; 4]);
@@ -67,9 +67,8 @@ impl fmt::Debug for AccountRef {
     }
 }
 
-/// The size and outer bytes of a value stored in the database, so the log can
-/// show ciphertext actually moving around. For ciphertext the outer bytes are
-/// part of the random nonce and the authentication tag.
+/// The size and outer bytes of a ciphertext blob stored on disk, so the log can
+/// show ciphertext actually moving around.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Blob {
     len: usize,
@@ -174,9 +173,7 @@ pub enum Event {
     },
     Unlocked {
         accounts: usize,
-        damaged: usize,
     },
-    UnlockRejected,
     Locked {
         accounts_wiped: usize,
         cached_plaintext_wiped: bool,
@@ -208,19 +205,14 @@ pub enum Event {
         ciphertext: Blob,
         took: Duration,
     },
-    AuthenticationFailed {
-        field: &'static str,
-        account: Option<AccountRef>,
-        ciphertext: Blob,
-    },
 
-    // The database.
-    DbRead {
+    // Constant-size vault storage.
+    VaultRead {
         target: &'static str,
         account: Option<AccountRef>,
         value: Option<Blob>,
     },
-    DbWrite {
+    VaultWrite {
         operation: &'static str,
         target: &'static str,
         account: Option<AccountRef>,
@@ -269,17 +261,15 @@ impl Event {
             Event::VaultCreated
             | Event::VaultOpened { .. }
             | Event::Unlocked { .. }
-            | Event::UnlockRejected
             | Event::Locked { .. }
             | Event::MasterPasswordChanged => (Vault, App),
             Event::SettingsChanged { .. } | Event::PrefsChanged { .. } => (App, Vault),
             Event::KeyDerivationStarted { .. } => (Vault, Crypto),
-            Event::KeyDerived { .. }
-            | Event::Encrypted { .. }
-            | Event::Decrypted { .. }
-            | Event::AuthenticationFailed { .. } => (Crypto, Vault),
-            Event::DbRead { .. } => (Database, Vault),
-            Event::DbWrite { .. } => (Vault, Database),
+            Event::KeyDerived { .. } | Event::Encrypted { .. } | Event::Decrypted { .. } => {
+                (Crypto, Vault)
+            }
+            Event::VaultRead { .. } => (Storage, Vault),
+            Event::VaultWrite { .. } => (Vault, Storage),
             Event::CacheHit { .. } | Event::CacheMiss { .. } => (Cache, Vault),
             Event::CacheStored { .. } => (Vault, Cache),
             Event::CacheWiped { .. } => (Cache, Cache),

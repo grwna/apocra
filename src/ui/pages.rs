@@ -242,7 +242,7 @@ impl Surface {
                 );
                 self.label(ID_LABEL_BASE, "Account name", Style::Body);
                 let name = self.field(ID_NAME, "For example, GitHub", false);
-                self.label(ID_LABEL_BASE + 1, "Username (optional)", Style::Body);
+                self.label(ID_LABEL_BASE + 1, "Username", Style::Body);
                 let user = self.field(ID_USER, "", false);
                 if let Some((n, u)) = existing {
                     set_text(name, &n);
@@ -785,7 +785,9 @@ fn delete_account(s: &Surface, account: latchkey::AccountId) {
     };
     let Some(name) = name else { return };
     let text = format!(
-        "Delete \"{}\"?\n\nIts password cannot be recovered.",
+        "Delete \"{}\"?\n\nDeleting this account will overwrite the vault file on disk. \
+         If you unlocked this session with the wrong master password (a decoy vault), \
+         continuing will permanently overwrite your real vault.\n\nContinue?",
         name.as_str()
     );
     let choice = unsafe {
@@ -852,11 +854,36 @@ fn create_vault(s: &'static Surface) {
     }
 }
 
+fn confirm_vault_overwrite(s: &Surface, title: &str, text: &str) -> bool {
+    let choice = unsafe {
+        MessageBoxW(
+            s.hwnd(),
+            wide(text).as_ptr(),
+            wide(title).as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    choice == IDYES
+}
+
 fn change_master(s: &'static Surface) {
     let current = get_secret(s.child(ID_CURRENT));
     let Some(new) = matching_new_password(s) else {
         return;
     };
+    let chars = std::str::from_utf8(new.as_slice())
+        .map(|v| v.chars().count())
+        .unwrap_or(new.len());
+    if chars < 8 {
+        s.set_message("The master password must be at least 8 characters.", true);
+        return;
+    }
+    let warning = "Changing the master password will overwrite the vault file on disk.\n\n\
+         If you unlocked this session with the wrong master password (a decoy vault), \
+         continuing will permanently overwrite your real vault.\n\nContinue?";
+    if !confirm_vault_overwrite(s, "Change master password", warning) {
+        return;
+    }
     let result = with_wait_cursor(|| {
         app()
             .vault
@@ -868,9 +895,6 @@ fn change_master(s: &'static Surface) {
         Some(Ok(())) => {
             s.goto(Page::Settings);
             s.set_message("Master password changed.", false);
-        }
-        Some(Err(Error::WrongPassword)) => {
-            s.set_message("The current master password is wrong.", true)
         }
         Some(Err(e)) => {
             report_failure("changing the master password", &e);
@@ -884,6 +908,44 @@ fn save_account(s: &'static Surface, account: Option<latchkey::AccountId>) {
     let name = get_text(s.child(ID_NAME));
     let username = get_text(s.child(ID_USER));
     let password = get_secret(s.child(ID_PASS));
+    if name.trim().is_empty() {
+        s.set_message("Enter an account name.", true);
+        return;
+    }
+    if username.trim().is_empty() {
+        s.set_message("Enter a username.", true);
+        return;
+    }
+    if account.is_none() && password.is_empty() {
+        s.set_message("Enter a password.", true);
+        return;
+    }
+
+    let (title, warning) = if account.is_some() {
+        (
+            "Save account changes",
+            format!(
+                "Saving changes to \"{}\" will overwrite the vault file on disk.\n\n\
+                 If you unlocked this session with the wrong master password (a decoy vault), \
+                 continuing will permanently overwrite your real vault.\n\nContinue?",
+                name.trim()
+            ),
+        )
+    } else {
+        (
+            "Add account",
+            format!(
+                "Adding \"{}\" will overwrite the vault file on disk.\n\n\
+                 If you unlocked this session with the wrong master password (a decoy vault), \
+                 continuing will permanently overwrite your real vault.\n\nContinue?",
+                name.trim()
+            ),
+        )
+    };
+    if !confirm_vault_overwrite(s, title, &warning) {
+        return;
+    }
+
     let result = {
         let mut vault = app().vault.borrow_mut();
         let Some(vault) = vault.as_mut() else { return };

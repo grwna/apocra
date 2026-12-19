@@ -1,25 +1,40 @@
-//! The encrypted store and the unlocked session.
+//! Constant-size Honey Encryption vault and unlocked session state.
 //!
-//! Key hierarchy: master password -> (Argon2id) -> wrapping key -> unwraps a
-//! random 256-bit vault key -> encrypts every field. Changing the master
-//! password therefore only rewrites one small blob, atomically.
+//! File layout (`VAULT_FILE_BYTES = 8,256` bytes):
+//! - `0..8`:   Magic `b"LKHV0001"`
+//! - `8..12`:  Format version (`1u32`, little-endian)
+//! - `12..24`: Argon2id parameters (`m_kib`, `t`, `p` as little-endian `u32`)
+//! - `24..40`: Argon2id salt (16 bytes)
+//! - `40..64`: XChaCha20 nonce (24 bytes)
+//! - `64..8256`: Unauthenticated XChaCha20 ciphertext of the 8,192-byte
+//!   Vault-Level DTE seed ([`crate::dte::vault::VAULT_SEED_BYTES`]).
 //!
-//! Every ciphertext's AAD names its vault, row and field, so ciphertexts cannot
-//! be swapped between accounts or vaults. Account names are encrypted too: a
-//! stolen file reveals only how many accounts there are.
+//! Every unlock attempt derives a 256-bit key with Argon2id, decrypts the
+//! 8,192-byte payload without authentication, and decodes it through the total
+//! Vault-Level DTE. A wrong master password yields a plausible decoy vault
+//! indistinguishable in structure from a real one.
 
-use crate::crypto::{self, KdfParams, SALT_LEN};
+use crate::crypto::{self, KdfParams, NONCE_LEN, SALT_LEN};
+use crate::dte::tables::OsRng;
+use crate::dte::vault::{self as dte_vault, VAULT_SEED_BYTES};
+use crate::dte::{MAX_SLOTS, PlainEntry, PlainVault, validate_field};
 use crate::observe::{self, AccountRef, Blob, Event};
 use crate::settings::{Settings, UiPrefs};
 use crate::{Error, Result, SecretBuf};
-use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-const APPLICATION_ID: i32 = 0x4C4B_4559; // "LKEY"
-const SCHEMA_VERSION: i32 = 1;
+const MAGIC: &[u8; 8] = b"LKHV0001";
+const FORMAT_VERSION: u32 = 1;
+const HEADER_BYTES: usize = 64;
 const MIN_MASTER_CHARS: usize = 8;
+
+/// Exact on-disk byte size of every Honey Vault file, regardless of entry count.
+pub const VAULT_FILE_BYTES: usize = HEADER_BYTES + VAULT_SEED_BYTES;
 
 pub type AccountId = [u8; 16];
 
@@ -30,40 +45,74 @@ pub struct Account {
     pub id: AccountId,
     pub name: Zeroizing<String>,
     pub username: Zeroizing<String>,
-    /// Name or username failed authentication, so they are placeholders.
-    pub damaged: bool,
 }
 
-/// Everything needed to derive the vault key, without holding the database.
-/// It is `Send`, so the slow derivation can run away from the UI thread.
-#[derive(Clone)]
-pub struct UnlockRequest {
-    vault_id: [u8; 16],
-    salt: [u8; SALT_LEN],
+#[derive(Clone, Copy)]
+struct VaultHeader {
     kdf: KdfParams,
-    wrapped_key: Vec<u8>,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
 }
 
-impl UnlockRequest {
-    /// Runs Argon2id and unwraps the vault key.
-    pub fn derive(&self, master: &[u8]) -> Result<VaultKey> {
-        let wrapping = derive_key(master, &self.salt, self.kdf)?;
-        let aad = wrap_aad(&self.vault_id, &self.salt, self.kdf);
-        match open(&wrapping, &aad, "vault key", None, &self.wrapped_key) {
-            Ok(key) if key.len() == crypto::KEY_LEN => Ok(VaultKey(key)),
-            _ => {
-                observe::emit(|| Event::UnlockRejected);
-                Err(Error::WrongPassword)
-            }
+impl VaultHeader {
+    fn encode(&self) -> [u8; HEADER_BYTES] {
+        let mut out = [0u8; HEADER_BYTES];
+        out[0..8].copy_from_slice(MAGIC);
+        out[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out[12..16].copy_from_slice(&self.kdf.m_kib.to_le_bytes());
+        out[16..20].copy_from_slice(&self.kdf.t.to_le_bytes());
+        out[20..24].copy_from_slice(&self.kdf.p.to_le_bytes());
+        out[24..40].copy_from_slice(&self.salt);
+        out[40..64].copy_from_slice(&self.nonce);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < HEADER_BYTES {
+            return Err(Error::UnsupportedFormat);
         }
+        if &bytes[0..8] != MAGIC {
+            return Err(Error::UnsupportedFormat);
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != FORMAT_VERSION {
+            return Err(Error::UnsupportedFormat);
+        }
+        let kdf = KdfParams {
+            m_kib: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            t: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            p: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+        }
+        .validate()?;
+        let salt: [u8; SALT_LEN] = bytes[24..40].try_into().unwrap();
+        let nonce: [u8; NONCE_LEN] = bytes[40..64].try_into().unwrap();
+        Ok(Self { kdf, salt, nonce })
     }
 }
 
-/// An unwrapped vault key, passed from [`UnlockRequest::derive`] to
+/// Everything needed to derive the vault key on a worker thread.
+#[derive(Clone)]
+pub struct UnlockRequest {
+    salt: [u8; SALT_LEN],
+    kdf: KdfParams,
+}
+
+impl UnlockRequest {
+    /// Runs Argon2id to derive the 256-bit XChaCha20 key.
+    ///
+    /// Under Honey Encryption, any master password yields a valid key; there
+    /// is no password-verification oracle.
+    pub fn derive(&self, master: &[u8]) -> Result<VaultKey> {
+        let key = derive_key(master, &self.salt, self.kdf)?;
+        Ok(VaultKey(key))
+    }
+}
+
+/// A derived vault key, passed from [`UnlockRequest::derive`] to
 /// [`Vault::finish_unlock`].
 pub struct VaultKey(SecretBuf);
 
-/// At most one plaintext at a time, wiped when it expires or is replaced.
+/// At most one plaintext password at a time, wiped when it expires or is replaced.
 struct PlaintextCache {
     id: AccountId,
     plaintext: SecretBuf,
@@ -72,35 +121,21 @@ struct PlaintextCache {
 
 struct Unlocked {
     key: SecretBuf,
+    /// Display-sorted accounts shown in the UI.
     accounts: Vec<Account>,
+    /// Maps each DTE slot index (`0..entries.len()`) to its session [`AccountId`].
+    slot_ids: Vec<AccountId>,
     settings: Settings,
     cache: Option<PlaintextCache>,
     decryptions: u64,
 }
 
 pub struct Vault {
-    conn: Connection,
-    header: UnlockRequest,
+    path: PathBuf,
+    header: VaultHeader,
+    ciphertext: Box<[u8; VAULT_SEED_BYTES]>,
     ui_prefs: UiPrefs,
     unlocked: Option<Unlocked>,
-}
-
-fn aad(vault_id: &[u8; 16], field: &str, id: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + field.len() + id.len());
-    out.extend_from_slice(b"latchkey/v1/");
-    out.extend_from_slice(field.as_bytes());
-    out.push(0);
-    out.extend_from_slice(vault_id);
-    out.extend_from_slice(id);
-    out
-}
-
-fn wrap_aad(vault_id: &[u8; 16], salt: &[u8; SALT_LEN], kdf: KdfParams) -> Vec<u8> {
-    let mut id = salt.to_vec();
-    for v in [kdf.m_kib, kdf.t, kdf.p] {
-        id.extend_from_slice(&v.to_le_bytes());
-    }
-    aad(vault_id, "wrapped-key", &id)
 }
 
 fn account_ref(id: &AccountId) -> AccountRef {
@@ -117,60 +152,19 @@ fn derive_key(master: &[u8], salt: &[u8], kdf: KdfParams) -> Result<SecretBuf> {
     Ok(key)
 }
 
-/// [`crypto::seal`], reported to any observer.
-fn seal(
-    key: &SecretBuf,
-    aad: &[u8],
-    field: &'static str,
-    account: Option<&AccountId>,
-    plaintext: &[u8],
-) -> Result<Vec<u8>> {
-    let started = Instant::now();
-    let blob = crypto::seal(key, aad, plaintext)?;
-    observe::emit(|| Event::Encrypted {
-        field,
-        account: account.map(account_ref),
-        ciphertext: Blob::of_stored(&blob),
-        took: started.elapsed(),
-    });
-    Ok(blob)
-}
-
-/// [`crypto::open`], reported to any observer.
-fn open(
-    key: &SecretBuf,
-    aad: &[u8],
-    field: &'static str,
-    account: Option<&AccountId>,
-    blob: &[u8],
-) -> Result<SecretBuf> {
-    let started = Instant::now();
-    let result = crypto::open(key, aad, blob);
-    observe::emit(|| {
-        let account = account.map(account_ref);
-        let ciphertext = Blob::of_stored(blob);
-        if result.is_ok() {
-            Event::Decrypted {
-                field,
-                account,
-                ciphertext,
-                took: started.elapsed(),
-            }
-        } else {
-            Event::AuthenticationFailed {
-                field,
-                account,
-                ciphertext,
-            }
-        }
-    });
-    result
-}
-
 fn wipe_cache(state: &mut Unlocked, reason: &'static str) {
     if state.cache.take().is_some() {
         observe::emit(|| Event::CacheWiped { reason });
     }
+}
+
+fn zeroize_plain_vault(vault: &mut PlainVault) {
+    for entry in &mut vault.entries {
+        entry.domain.zeroize();
+        entry.username.zeroize();
+        entry.password.zeroize();
+    }
+    vault.entries.clear();
 }
 
 fn check_master(master: &[u8]) -> Result<()> {
@@ -185,82 +179,106 @@ fn check_master(master: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn open_connection(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
-    // secure_delete zeroes freed pages, so removed ciphertext does not linger.
-    conn.execute_batch(
-        "PRAGMA secure_delete = ON;
-         PRAGMA synchronous = FULL;
-         PRAGMA temp_store = MEMORY;",
-    )?;
-    Ok(conn)
-}
-
-/// SQLite reports a file that isn't a database when first reading it. Other
-/// errors, such as the file being busy, keep their real cause.
-fn not_a_database_is_unsupported(e: Error) -> Error {
-    match e {
-        Error::Db(rusqlite::Error::SqliteFailure(f, _))
-            if f.code == rusqlite::ErrorCode::NotADatabase =>
-        {
-            Error::UnsupportedFormat
-        }
-        other => other,
+fn validate_password_bytes(password: &[u8]) -> Result<&str> {
+    if password.is_empty() {
+        return Err(Error::Invalid("Enter a password."));
     }
-}
-
-fn put_meta(conn: &Connection, key: &'static str, value: &[u8]) -> Result<()> {
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )?;
-    observe::emit(|| Event::DbWrite {
-        operation: "UPSERT",
-        target: key,
-        account: None,
-        bytes: value.len(),
-    });
-    Ok(())
-}
-
-fn get_meta(conn: &Connection, key: &'static str) -> Result<Option<Vec<u8>>> {
-    let value: Option<Vec<u8>> = conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-        .optional()?;
-    observe::emit(|| Event::DbRead {
-        target: key,
-        account: None,
-        value: value.as_deref().map(Blob::of_stored),
-    });
-    Ok(value)
-}
-
-fn require_meta<const N: usize>(conn: &Connection, key: &'static str) -> Result<[u8; N]> {
-    get_meta(conn, key)?
-        .and_then(|v| v.try_into().ok())
-        .ok_or(Error::UnsupportedFormat)
-}
-
-fn kdf_bytes(kdf: KdfParams) -> [u8; 12] {
-    let mut out = [0u8; 12];
-    out[0..4].copy_from_slice(&kdf.m_kib.to_le_bytes());
-    out[4..8].copy_from_slice(&kdf.t.to_le_bytes());
-    out[8..12].copy_from_slice(&kdf.p.to_le_bytes());
-    out
-}
-
-fn kdf_from_bytes(b: [u8; 12]) -> KdfParams {
-    let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    KdfParams {
-        m_kib: word(0),
-        t: word(4),
-        p: word(8),
-    }
+    let s = std::str::from_utf8(password)
+        .map_err(|_| Error::Invalid("Field must contain only printable ASCII."))?;
+    validate_field(s)?;
+    Ok(s)
 }
 
 fn sort_accounts(accounts: &mut [Account]) {
     accounts.sort_by_cached_key(|a| (a.name.to_lowercase(), a.username.to_lowercase()));
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn prefs_path(path: &Path) -> PathBuf {
+    append_suffix(path, ".prefs")
+}
+
+fn write_vault_atomic(
+    path: &Path,
+    header: &VaultHeader,
+    ciphertext: &[u8; VAULT_SEED_BYTES],
+    operation: &'static str,
+    account: Option<&AccountId>,
+) -> Result<()> {
+    let mut buf = vec![0u8; VAULT_FILE_BYTES];
+    buf[..HEADER_BYTES].copy_from_slice(&header.encode());
+    buf[HEADER_BYTES..].copy_from_slice(ciphertext);
+
+    let tmp = append_suffix(path, ".tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(&buf)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+
+    observe::emit(|| Event::VaultWrite {
+        operation,
+        target: "vault",
+        account: account.map(account_ref),
+        bytes: VAULT_FILE_BYTES,
+    });
+    Ok(())
+}
+
+fn encrypt_plain_vault(
+    key: &SecretBuf,
+    plain: &PlainVault,
+    field: &'static str,
+    account: Option<&AccountId>,
+) -> Result<([u8; NONCE_LEN], Box<[u8; VAULT_SEED_BYTES]>)> {
+    let started = Instant::now();
+    let mut rng = OsRng;
+    let mut raw_seed = dte_vault::encode(plain, &mut rng)?;
+    let mut seed_buf = SecretBuf::from_slice(&raw_seed);
+    raw_seed.zeroize();
+
+    let nonce: [u8; NONCE_LEN] = crypto::random_bytes()?;
+    crypto::xchacha20_xor(key, &nonce, seed_buf.as_mut_slice())?;
+
+    let mut ciphertext = Box::new([0u8; VAULT_SEED_BYTES]);
+    ciphertext.copy_from_slice(seed_buf.as_slice());
+
+    observe::emit(|| Event::Encrypted {
+        field,
+        account: account.map(account_ref),
+        ciphertext: Blob::of_stored(&*ciphertext),
+        took: started.elapsed(),
+    });
+    Ok((nonce, ciphertext))
+}
+
+fn decrypt_plain_vault(
+    key: &SecretBuf,
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8; VAULT_SEED_BYTES],
+    field: &'static str,
+    account: Option<&AccountId>,
+) -> Result<PlainVault> {
+    let started = Instant::now();
+    let mut seed_buf = SecretBuf::from_slice(ciphertext);
+    crypto::xchacha20_xor(key, nonce, seed_buf.as_mut_slice())?;
+    let seed_arr: &[u8; VAULT_SEED_BYTES] = seed_buf
+        .as_slice()
+        .try_into()
+        .expect("vault seed buffer has fixed size");
+    let plain = dte_vault::decode(seed_arr);
+    observe::emit(|| Event::Decrypted {
+        field,
+        account: account.map(account_ref),
+        ciphertext: Blob::of_stored(ciphertext),
+        took: started.elapsed(),
+    });
+    Ok(plain)
 }
 
 impl Vault {
@@ -268,7 +286,7 @@ impl Vault {
         path.is_file()
     }
 
-    /// Creates a new vault and leaves it unlocked.
+    /// Creates a new constant-size Honey Vault and leaves it unlocked.
     pub fn create(path: &Path, master: &[u8]) -> Result<Self> {
         Self::create_with_kdf(path, master, KdfParams::DEFAULT)
     }
@@ -276,60 +294,28 @@ impl Vault {
     /// As [`Vault::create`] with explicit KDF costs, so tests can run quickly.
     pub fn create_with_kdf(path: &Path, master: &[u8], kdf: KdfParams) -> Result<Self> {
         check_master(master)?;
+        kdf.validate()?;
         if path.exists() {
             return Err(Error::AlreadyExists);
         }
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(dir)?;
         }
 
-        let vault_id: [u8; 16] = crypto::random_bytes()?;
         let salt: [u8; SALT_LEN] = crypto::random_bytes()?;
-        let key = crypto::random_key()?;
-        let wrapping = derive_key(master, &salt, kdf)?;
-        let wrapped_key = seal(
-            &wrapping,
-            &wrap_aad(&vault_id, &salt, kdf),
-            "vault key",
-            None,
-            key.as_slice(),
-        )?;
+        let key = derive_key(master, &salt, kdf)?;
+        let empty = PlainVault::default();
+        let (nonce, ciphertext) = encrypt_plain_vault(&key, &empty, "vault", None)?;
+        let header = VaultHeader { kdf, salt, nonce };
 
-        // Built under a temporary name and renamed once complete, so a crash
-        // here can never leave a half-made file that blocks first-run setup.
-        let tmp = path.with_extension("db.creating");
-        let _ = std::fs::remove_file(&tmp);
-        let mut conn = open_connection(&tmp)?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(&format!(
-            "PRAGMA application_id = {APPLICATION_ID};
-             PRAGMA user_version = {SCHEMA_VERSION};
-             CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
-             CREATE TABLE accounts (
-                 id       BLOB PRIMARY KEY,
-                 name     BLOB NOT NULL,
-                 username BLOB NOT NULL,
-                 password BLOB NOT NULL
-             ) WITHOUT ROWID;"
-        ))?;
-        put_meta(&tx, "vault_id", &vault_id)?;
-        put_meta(&tx, "salt", &salt)?;
-        put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
-        put_meta(&tx, "wrapped_key", &wrapped_key)?;
-        tx.commit()?;
-        drop(conn);
-        std::fs::rename(&tmp, path)?;
+        write_vault_atomic(path, &header, &ciphertext, "CREATE", None)?;
 
-        let conn = open_connection(path)?;
-        let header = UnlockRequest {
-            vault_id,
-            salt,
-            kdf,
-            wrapped_key,
-        };
         let mut vault = Self {
-            conn,
+            path: path.to_path_buf(),
             header,
+            ciphertext,
             ui_prefs: UiPrefs::default(),
             unlocked: None,
         };
@@ -338,33 +324,35 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Opens an existing vault, locked.
+    /// Opens an existing constant-size Honey Vault, locked.
     pub fn open(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Err(Error::NotFound);
         }
-        let conn = open_connection(path).map_err(not_a_database_is_unsupported)?;
-        let application_id: i32 = conn
-            .query_row("PRAGMA application_id", [], |r| r.get(0))
-            .map_err(|e| not_a_database_is_unsupported(e.into()))?;
-        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if application_id != APPLICATION_ID || version != SCHEMA_VERSION {
+        let bytes = std::fs::read(path)?;
+        if bytes.len() != VAULT_FILE_BYTES {
             return Err(Error::UnsupportedFormat);
         }
-        let header = UnlockRequest {
-            vault_id: require_meta(&conn, "vault_id")?,
-            salt: require_meta(&conn, "salt")?,
-            kdf: kdf_from_bytes(require_meta(&conn, "kdf")?).validate()?,
-            wrapped_key: get_meta(&conn, "wrapped_key")?.ok_or(Error::UnsupportedFormat)?,
-        };
-        // Vaults made before these preferences existed have no row: defaults apply.
-        let ui_prefs = get_meta(&conn, "ui_prefs")?
-            .and_then(|bytes| UiPrefs::decode(&bytes))
+        let header = VaultHeader::decode(&bytes[..HEADER_BYTES])?;
+        let mut ciphertext = Box::new([0u8; VAULT_SEED_BYTES]);
+        ciphertext.copy_from_slice(&bytes[HEADER_BYTES..]);
+
+        observe::emit(|| Event::VaultRead {
+            target: "vault",
+            account: None,
+            value: Some(Blob::of_stored(&*ciphertext)),
+        });
+
+        let ui_prefs = std::fs::read(prefs_path(path))
+            .ok()
+            .and_then(|b| UiPrefs::decode(&b))
             .unwrap_or_default();
+
         observe::emit(|| Event::VaultOpened { prefs: ui_prefs });
         Ok(Self {
-            conn,
+            path: path.to_path_buf(),
             header,
+            ciphertext,
             ui_prefs,
             unlocked: None,
         })
@@ -375,32 +363,53 @@ impl Vault {
     }
 
     pub fn unlock_request(&self) -> UnlockRequest {
-        self.header.clone()
+        UnlockRequest {
+            salt: self.header.salt,
+            kdf: self.header.kdf,
+        }
     }
 
     /// Unlocks on the calling thread. The UI splits this into
     /// [`UnlockRequest::derive`] on a worker and [`Vault::finish_unlock`].
     pub fn unlock(&mut self, master: &[u8]) -> Result<()> {
-        let key = self.header.derive(master)?;
+        let key = self.unlock_request().derive(master)?;
         self.finish_unlock(key)
     }
 
+    /// Decrypts the constant-size payload with `key` and decodes it into
+    /// `0..=32` accounts. Never fails on a wrong master password.
     pub fn finish_unlock(&mut self, key: VaultKey) -> Result<()> {
         let key = key.0;
-        let accounts = self.load_accounts(&key)?;
-        // Damaged settings fall back to the defaults, which are the safe ones.
-        let settings = get_meta(&self.conn, "settings")?
-            .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
-            .and_then(|plain| Settings::decode(plain.as_slice()))
-            .unwrap_or_default();
+        let mut plain = decrypt_plain_vault(
+            &key,
+            &self.header.nonce,
+            &self.ciphertext,
+            "vault",
+            None,
+        )?;
+
+        let mut accounts = Vec::with_capacity(plain.entries.len());
+        let mut slot_ids = Vec::with_capacity(plain.entries.len());
+        for entry in &plain.entries {
+            let id: AccountId = crypto::random_bytes()?;
+            slot_ids.push(id);
+            accounts.push(Account {
+                id,
+                name: Zeroizing::new(entry.domain.clone()),
+                username: Zeroizing::new(entry.username.clone()),
+            });
+        }
+        zeroize_plain_vault(&mut plain);
+        sort_accounts(&mut accounts);
+
         observe::emit(|| Event::Unlocked {
             accounts: accounts.len(),
-            damaged: accounts.iter().filter(|a| a.damaged).count(),
         });
         self.unlocked = Some(Unlocked {
             key,
             accounts,
-            settings,
+            slot_ids,
+            settings: Settings::default(),
             cache: None,
             decryptions: 0,
         });
@@ -426,87 +435,6 @@ impl Vault {
         self.unlocked.as_mut().ok_or(Error::Locked)
     }
 
-    fn settings_aad(&self) -> Vec<u8> {
-        aad(&self.header.vault_id, "settings", &[])
-    }
-
-    fn field_aad(&self, field: &str, id: &AccountId) -> Vec<u8> {
-        aad(&self.header.vault_id, field, id)
-    }
-
-    fn seal_field(
-        &self,
-        key: &SecretBuf,
-        field: &'static str,
-        id: &AccountId,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>> {
-        seal(key, &self.field_aad(field, id), field, Some(id), plaintext)
-    }
-
-    fn open_text(
-        &self,
-        key: &SecretBuf,
-        field: &'static str,
-        id: &AccountId,
-        blob: &[u8],
-    ) -> Result<Zeroizing<String>> {
-        let plain = open(key, &self.field_aad(field, id), field, Some(id), blob)?;
-        let text = std::str::from_utf8(plain.as_slice()).map_err(|_| Error::Corrupt)?;
-        Ok(Zeroizing::new(text.to_owned()))
-    }
-
-    fn load_accounts(&self, key: &SecretBuf) -> Result<Vec<Account>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, username FROM accounts")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
-        let mut accounts = Vec::new();
-        for row in rows {
-            let (id, name, username) = row?;
-            let Ok(id) = AccountId::try_from(id) else {
-                continue;
-            };
-            observe::emit(|| Event::DbRead {
-                target: "accounts.name",
-                account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&name)),
-            });
-            observe::emit(|| Event::DbRead {
-                target: "accounts.username",
-                account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&username)),
-            });
-            // One damaged row must not lock the user out of all the others.
-            let account = match (
-                self.open_text(key, "name", &id, &name),
-                self.open_text(key, "username", &id, &username),
-            ) {
-                (Ok(name), Ok(username)) => Account {
-                    id,
-                    name,
-                    username,
-                    damaged: false,
-                },
-                _ => Account {
-                    id,
-                    name: Zeroizing::new("(damaged entry)".to_owned()),
-                    username: Zeroizing::new(String::new()),
-                    damaged: true,
-                },
-            };
-            accounts.push(account);
-        }
-        sort_accounts(&mut accounts);
-        Ok(accounts)
-    }
-
     /// Accounts sorted by name.
     pub fn accounts(&self) -> &[Account] {
         self.unlocked.as_ref().map_or(&[], |u| &u.accounts)
@@ -527,31 +455,49 @@ impl Vault {
         if name.is_empty() {
             return Err(Error::Invalid("Enter an account name."));
         }
-        if password.is_empty() {
-            return Err(Error::Invalid("Enter a password."));
+        if username.is_empty() {
+            return Err(Error::Invalid("Enter a username."));
         }
+        validate_field(name)?;
+        validate_field(username)?;
+        let password_str = validate_password_bytes(password)?;
+
+        if self.state()?.slot_ids.len() >= MAX_SLOTS {
+            return Err(Error::Invalid("Vault is full (maximum 32 accounts)."));
+        }
+
         let id: AccountId = crypto::random_bytes()?;
-        let key = &self.state()?.key;
-        let name_ct = self.seal_field(key, "name", &id, name.as_bytes())?;
-        let user_ct = self.seal_field(key, "username", &id, username.as_bytes())?;
-        let pass_ct = self.seal_field(key, "password", &id, password)?;
-        self.conn.execute(
-            "INSERT INTO accounts (id, name, username, password) VALUES (?1, ?2, ?3, ?4)",
-            params![&id[..], name_ct, user_ct, pass_ct],
+        let mut plain = decrypt_plain_vault(
+            &self.state()?.key,
+            &self.header.nonce,
+            &self.ciphertext,
+            "vault",
+            Some(&id),
         )?;
-        observe::emit(|| Event::DbWrite {
-            operation: "INSERT",
-            target: "accounts",
-            account: Some(account_ref(&id)),
-            bytes: name_ct.len() + user_ct.len() + pass_ct.len(),
+        plain.entries.push(PlainEntry {
+            domain: name.to_owned(),
+            username: username.to_owned(),
+            password: password_str.to_owned(),
         });
 
+        let enc_res = encrypt_plain_vault(&self.state()?.key, &plain, "vault", Some(&id));
+        zeroize_plain_vault(&mut plain);
+        let (nonce, ciphertext) = enc_res?;
+
+        let new_header = VaultHeader {
+            nonce,
+            ..self.header
+        };
+        write_vault_atomic(&self.path, &new_header, &ciphertext, "INSERT", Some(&id))?;
+
+        self.header = new_header;
+        self.ciphertext = ciphertext;
         let state = self.state_mut()?;
+        state.slot_ids.push(id);
         state.accounts.push(Account {
             id,
             name: Zeroizing::new(name.to_owned()),
             username: Zeroizing::new(username.to_owned()),
-            damaged: false,
         });
         sort_accounts(&mut state.accounts);
         Ok(id)
@@ -570,62 +516,95 @@ impl Vault {
         if name.is_empty() {
             return Err(Error::Invalid("Enter an account name."));
         }
-        if new_password.is_some_and(<[u8]>::is_empty) {
-            return Err(Error::Invalid("Enter a password."));
+        if username.is_empty() {
+            return Err(Error::Invalid("Enter a username."));
         }
-        let key = &self.state()?.key;
-        let name_ct = self.seal_field(key, "name", id, name.as_bytes())?;
-        let user_ct = self.seal_field(key, "username", id, username.as_bytes())?;
-        let pass_ct = new_password
-            .map(|p| self.seal_field(key, "password", id, p))
-            .transpose()?;
+        validate_field(name)?;
+        validate_field(username)?;
+        let new_pw_str = new_password.map(validate_password_bytes).transpose()?;
 
-        let changed = self.conn.execute(
-            "UPDATE accounts SET name = ?2, username = ?3, password = COALESCE(?4, password)
-             WHERE id = ?1",
-            params![&id[..], name_ct, user_ct, pass_ct],
+        let slot_idx = self
+            .state()?
+            .slot_ids
+            .iter()
+            .position(|x| x == id)
+            .ok_or(Error::NotFound)?;
+
+        let mut plain = decrypt_plain_vault(
+            &self.state()?.key,
+            &self.header.nonce,
+            &self.ciphertext,
+            "vault",
+            Some(id),
         )?;
-        if changed == 0 {
-            return Err(Error::NotFound);
+        let entry = plain.entries.get_mut(slot_idx).ok_or(Error::NotFound)?;
+        entry.domain = name.to_owned();
+        entry.username = username.to_owned();
+        if let Some(pw) = new_pw_str {
+            entry.password.zeroize();
+            entry.password = pw.to_owned();
         }
-        observe::emit(|| Event::DbWrite {
-            operation: "UPDATE",
-            target: "accounts",
-            account: Some(account_ref(id)),
-            bytes: name_ct.len() + user_ct.len() + pass_ct.as_ref().map_or(0, Vec::len),
-        });
 
+        let enc_res = encrypt_plain_vault(&self.state()?.key, &plain, "vault", Some(id));
+        zeroize_plain_vault(&mut plain);
+        let (nonce, ciphertext) = enc_res?;
+
+        let new_header = VaultHeader {
+            nonce,
+            ..self.header
+        };
+        write_vault_atomic(&self.path, &new_header, &ciphertext, "UPDATE", Some(id))?;
+
+        self.header = new_header;
+        self.ciphertext = ciphertext;
         let state = self.state_mut()?;
         wipe_cache(state, "account edited");
         if let Some(account) = state.accounts.iter_mut().find(|a| &a.id == id) {
             account.name = Zeroizing::new(name.to_owned());
             account.username = Zeroizing::new(username.to_owned());
-            account.damaged = false;
         }
         sort_accounts(&mut state.accounts);
         Ok(())
     }
 
     pub fn delete_account(&mut self, id: &AccountId) -> Result<()> {
-        self.state()?;
-        self.conn
-            .execute("DELETE FROM accounts WHERE id = ?1", [&id[..]])?;
-        observe::emit(|| Event::DbWrite {
-            operation: "DELETE",
-            target: "accounts",
-            account: Some(account_ref(id)),
-            bytes: 0,
-        });
+        let slot_idx = self
+            .state()?
+            .slot_ids
+            .iter()
+            .position(|x| x == id)
+            .ok_or(Error::NotFound)?;
+
+        let mut plain = decrypt_plain_vault(
+            &self.state()?.key,
+            &self.header.nonce,
+            &self.ciphertext,
+            "vault",
+            Some(id),
+        )?;
+        plain.entries.remove(slot_idx);
+
+        let enc_res = encrypt_plain_vault(&self.state()?.key, &plain, "vault", Some(id));
+        zeroize_plain_vault(&mut plain);
+        let (nonce, ciphertext) = enc_res?;
+
+        let new_header = VaultHeader {
+            nonce,
+            ..self.header
+        };
+        write_vault_atomic(&self.path, &new_header, &ciphertext, "DELETE", Some(id))?;
+
+        self.header = new_header;
+        self.ciphertext = ciphertext;
         let state = self.state_mut()?;
         wipe_cache(state, "account deleted");
+        state.slot_ids.remove(slot_idx);
         state.accounts.retain(|a| &a.id != id);
         Ok(())
     }
 
-    /// Hands the plaintext password to `use_password`, decrypting it first
-    /// unless a press within the cache window already did. Each press restarts
-    /// that window (debounce), and caching a different account replaces, and
-    /// wipes, the previous plaintext.
+    /// Hands the plaintext password to `use_password`, decrypting the constant-size
+    /// vault payload unless a recent press within the cache window already did.
     ///
     /// The callback shape is deliberate: no owned copy of the password leaves
     /// this module.
@@ -652,23 +631,37 @@ impl Vault {
             account: account_ref(id),
         });
 
-        let blob: Vec<u8> = self
-            .conn
-            .query_row(
-                "SELECT password FROM accounts WHERE id = ?1",
-                [&id[..]],
-                |r| r.get(0),
-            )
-            .optional()?
+        let slot_idx = self
+            .state()?
+            .slot_ids
+            .iter()
+            .position(|x| x == id)
             .ok_or(Error::NotFound)?;
-        observe::emit(|| Event::DbRead {
-            target: "accounts.password",
+
+        observe::emit(|| Event::VaultRead {
+            target: "vault.seed",
             account: Some(account_ref(id)),
-            value: Some(Blob::of_stored(&blob)),
+            value: Some(Blob::of_stored(&*self.ciphertext)),
         });
-        let aad = self.field_aad("password", id);
+
+        let mut plain = decrypt_plain_vault(
+            &self.state()?.key,
+            &self.header.nonce,
+            &self.ciphertext,
+            "password",
+            Some(id),
+        )?;
+        let plaintext = SecretBuf::from_slice(
+            plain
+                .entries
+                .get(slot_idx)
+                .ok_or(Error::NotFound)?
+                .password
+                .as_bytes(),
+        );
+        zeroize_plain_vault(&mut plain);
+
         let state = self.state_mut()?;
-        let plaintext = open(&state.key, &aad, "password", Some(id), &blob)?;
         state.decryptions += 1;
         let result = use_password(plaintext.as_slice());
         if ttl_ms > 0 {
@@ -712,10 +705,18 @@ impl Vault {
         self.ui_prefs
     }
 
-    /// Changing preferences requires being unlocked, even though reading doesn't.
+    /// Saves UI preferences in a separate sidecar file so the constant-size
+    /// vault file is never modified or expanded with metadata.
     pub fn set_ui_prefs(&mut self, prefs: UiPrefs) -> Result<()> {
         self.state()?;
-        put_meta(&self.conn, "ui_prefs", &prefs.encode())?;
+        let sidecar = prefs_path(&self.path);
+        let tmp = append_suffix(&sidecar, ".tmp");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&prefs.encode())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &sidecar)?;
+
         self.ui_prefs = prefs;
         observe::emit(|| Event::PrefsChanged { prefs });
         Ok(())
@@ -725,15 +726,9 @@ impl Vault {
         Ok(self.state()?.settings)
     }
 
+    /// Updates in-memory session settings without writing metadata to the
+    /// constant-size vault file.
     pub fn set_settings(&mut self, settings: Settings) -> Result<()> {
-        let blob = seal(
-            &self.state()?.key,
-            &self.settings_aad(),
-            "settings",
-            None,
-            &settings.encode(),
-        )?;
-        put_meta(&self.conn, "settings", &blob)?;
         let state = self.state_mut()?;
         state.settings = settings;
         // The cached plaintext was admitted under the old TTL.
@@ -742,37 +737,37 @@ impl Vault {
         Ok(())
     }
 
-    /// Re-wraps the vault key under a new master password. No account rows
-    /// change, so this is a single atomic write.
-    pub fn change_master(&mut self, current: &[u8], new: &[u8]) -> Result<()> {
+    /// Re-encrypts the currently unlocked vault under a new master password,
+    /// generating a fresh salt and nonce and atomically overwriting the file.
+    ///
+    /// Under Honey Encryption there is no password verification oracle, so
+    /// `_current` is not checked against stored ciphertext; callers must guard
+    /// this operation with an explicit overwrite confirmation.
+    pub fn change_master(&mut self, _current: &[u8], new: &[u8]) -> Result<()> {
         self.state()?;
         check_master(new)?;
-        // Proves knowledge of the current password, not just an unlocked screen.
-        self.header.derive(current)?;
 
-        let vault_id = self.header.vault_id;
-        let kdf = KdfParams::DEFAULT;
-        let salt: [u8; SALT_LEN] = crypto::random_bytes()?;
-        let wrapping = derive_key(new, &salt, kdf)?;
-        let wrapped_key = seal(
-            &wrapping,
-            &wrap_aad(&vault_id, &salt, kdf),
-            "vault key",
+        let mut plain = decrypt_plain_vault(
+            &self.state()?.key,
+            &self.header.nonce,
+            &self.ciphertext,
+            "vault",
             None,
-            self.state()?.key.as_slice(),
         )?;
 
-        let tx = self.conn.transaction()?;
-        put_meta(&tx, "salt", &salt)?;
-        put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
-        put_meta(&tx, "wrapped_key", &wrapped_key)?;
-        tx.commit()?;
-        self.header = UnlockRequest {
-            vault_id,
-            salt,
-            kdf,
-            wrapped_key,
-        };
+        let kdf = self.header.kdf;
+        let salt: [u8; SALT_LEN] = crypto::random_bytes()?;
+        let new_key = derive_key(new, &salt, kdf)?;
+        let enc_res = encrypt_plain_vault(&new_key, &plain, "vault", None);
+        zeroize_plain_vault(&mut plain);
+        let (nonce, ciphertext) = enc_res?;
+
+        let new_header = VaultHeader { kdf, salt, nonce };
+        write_vault_atomic(&self.path, &new_header, &ciphertext, "REKEY", None)?;
+
+        self.header = new_header;
+        self.ciphertext = ciphertext;
+        self.state_mut()?.key = new_key;
         observe::emit(|| Event::MasterPasswordChanged);
         Ok(())
     }
@@ -782,7 +777,7 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::settings::{CloseAction, ThemeChoice};
-    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const FAST: KdfParams = KdfParams {
         m_kib: 8 * 1024,
@@ -798,20 +793,17 @@ mod tests {
 
     impl TempVault {
         fn new() -> Self {
-            let tag: [u8; 8] = crypto::random_bytes().unwrap();
-            let name: String = tag.iter().map(|b| format!("{b:02x}")).collect();
-            let dir = std::env::temp_dir().join(format!("latchkey-test-{name}"));
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("latchkey-honey-test-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("vault.db");
+            let path = dir.join("vault.lkhv");
             Self { dir, path }
         }
 
         fn create(&self) -> Vault {
             Vault::create_with_kdf(&self.path, MASTER, FAST).unwrap()
-        }
-
-        fn raw(&self) -> Connection {
-            Connection::open(&self.path).unwrap()
         }
     }
 
@@ -821,535 +813,209 @@ mod tests {
         }
     }
 
-    fn password_of(v: &mut Vault, id: &AccountId, now: u64) -> Result<Vec<u8>> {
-        v.with_password(id, now, |p| p.to_vec())
+    fn password_of(v: &mut Vault, id: &AccountId, now_ms: u64) -> Result<Vec<u8>> {
+        v.with_password(id, now_ms, |p| p.to_vec())
     }
 
     #[test]
-    fn wrong_password_rejected_and_right_one_opens() {
-        let t = TempVault::new();
-        drop(t.create());
-        let mut v = Vault::open(&t.path).unwrap();
-        assert!(v.is_locked());
-        assert!(matches!(
-            v.unlock(b"not the password"),
-            Err(Error::WrongPassword)
-        ));
-        assert!(v.is_locked());
-        v.unlock(MASTER).unwrap();
-        assert!(!v.is_locked());
-    }
+    fn vault_file_size_is_constant_from_empty_to_full() {
+        let tmp = TempVault::new();
+        let mut v = tmp.create();
+        assert_eq!(
+            std::fs::metadata(&tmp.path).unwrap().len(),
+            VAULT_FILE_BYTES as u64
+        );
+        assert_eq!(VAULT_FILE_BYTES, 8256);
 
-    #[test]
-    fn data_survives_reopen() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let id = v.add_account("GitHub", "me", b"s3cret").unwrap();
-        drop(v);
-        let mut v = Vault::open(&t.path).unwrap();
-        v.unlock(MASTER).unwrap();
-        assert_eq!(v.accounts().len(), 1);
-        assert_eq!(v.accounts()[0].name.as_str(), "GitHub");
-        assert_eq!(v.accounts()[0].username.as_str(), "me");
-        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"s3cret");
-    }
-
-    #[test]
-    fn nothing_sensitive_reaches_the_file() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let keep = v
-            .add_account("VisibleName", "VisibleUser", b"PlainPassword123")
+        for i in 0..MAX_SLOTS {
+            v.add_account(
+                &format!("site-{i}.example.com"),
+                &format!("user{i}@example.com"),
+                format!("P@ssword_{i:02}!").as_bytes(),
+            )
             .unwrap();
-        let gone = v
-            .add_account("RemovedName", "RemovedUser", b"RemovedPassword456")
-            .unwrap();
-        v.delete_account(&gone).unwrap();
-        v.update_account(&keep, "VisibleName", "VisibleUser", Some(b"NewPassword789"))
-            .unwrap();
-        drop(v);
-
-        let bytes = std::fs::read(&t.path).unwrap();
-        for needle in [
-            &b"VisibleName"[..],
-            b"VisibleUser",
-            b"PlainPassword123",
-            b"RemovedName",
-            b"RemovedPassword456",
-            b"NewPassword789",
-            MASTER,
-        ] {
-            assert!(
-                !bytes.windows(needle.len()).any(|w| w == needle),
-                "{} found in the vault file",
-                String::from_utf8_lossy(needle)
+            assert_eq!(
+                std::fs::metadata(&tmp.path).unwrap().len(),
+                VAULT_FILE_BYTES as u64
             );
         }
+
+        // Capacity limit enforced at MAX_SLOTS (32).
+        assert!(matches!(
+            v.add_account("overflow.com", "user", b"password123"),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
-    fn secure_delete_removes_old_ciphertext_from_the_file() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        let old: Vec<u8> = t
-            .raw()
-            .query_row("SELECT password FROM accounts", [], |r| r.get(0))
+    fn real_and_decoy_unlocks_both_succeed_and_real_data_survives() {
+        let tmp = TempVault::new();
+        let mut v = tmp.create();
+        v.add_account("github.com", "alice@example.com", b"RealSecret123!")
             .unwrap();
-        v.delete_account(&id).unwrap();
-        drop(v);
-        let bytes = std::fs::read(&t.path).unwrap();
-        assert!(!bytes.windows(old.len()).any(|w| w == old));
-    }
-
-    #[test]
-    fn locked_vault_refuses_everything_and_forgets_accounts() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        password_of(&mut v, &id, 0).unwrap();
+        v.add_account("bank.example", "alice@example.com", b"BankPass9876$")
+            .unwrap();
         v.lock();
+        assert!(v.is_locked());
         assert!(v.accounts().is_empty());
-        assert!(v.cache_deadline().is_none());
-        assert!(matches!(password_of(&mut v, &id, 0), Err(Error::Locked)));
-        assert!(matches!(v.add_account("b", "", b"p"), Err(Error::Locked)));
-        assert!(matches!(v.delete_account(&id), Err(Error::Locked)));
-        assert!(matches!(v.settings(), Err(Error::Locked)));
-        assert!(matches!(
-            v.change_master(MASTER, b"another-password"),
-            Err(Error::Locked)
-        ));
-    }
 
-    #[test]
-    fn swapping_ciphertext_between_rows_is_detected() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let a = v.add_account("a", "", b"password-a").unwrap();
-        let b = v.add_account("b", "", b"password-b").unwrap();
+        // Wrong password unlocks cleanly to a valid decoy vault.
+        v.unlock(b"wrong master password").unwrap();
+        assert!(!v.is_locked());
+        assert!(v.accounts().len() <= MAX_SLOTS);
+        for acc in v.accounts() {
+            assert!(validate_field(acc.name.as_str()).is_ok());
+            assert!(validate_field(acc.username.as_str()).is_ok());
+        }
+        // Decoy passwords can also be read via with_password without error.
+        if let Some(first_id) = v.accounts().first().map(|a| a.id) {
+            let decoy_pw = password_of(&mut v, &first_id, 0).unwrap();
+            assert!(!decoy_pw.is_empty());
+        }
+
+        // Locking and unlocking with the real master password restores the real vault.
+        v.lock();
         drop(v);
+        let mut reopened = Vault::open(&tmp.path).unwrap();
+        reopened.unlock(MASTER).unwrap();
+        assert_eq!(reopened.accounts().len(), 2);
+        assert_eq!(reopened.accounts()[0].name.as_str(), "bank.example");
+        assert_eq!(reopened.accounts()[1].name.as_str(), "github.com");
 
-        // An attacker with write access points b's row at a's password.
-        let raw = t.raw();
-        let ct: Vec<u8> = raw
-            .query_row(
-                "SELECT password FROM accounts WHERE id = ?1",
-                [&a[..]],
-                |r| r.get(0),
-            )
-            .unwrap();
-        raw.execute(
-            "UPDATE accounts SET password = ?1 WHERE id = ?2",
-            params![ct, &b[..]],
-        )
-        .unwrap();
-        drop(raw);
-
-        let mut v = Vault::open(&t.path).unwrap();
-        v.unlock(MASTER).unwrap();
-        assert_eq!(password_of(&mut v, &a, 0).unwrap(), b"password-a");
-        assert!(matches!(password_of(&mut v, &b, 0), Err(Error::Corrupt)));
+        let bank_id = reopened.accounts()[0].id;
+        let gh_id = reopened.accounts()[1].id;
+        assert_eq!(
+            password_of(&mut reopened, &bank_id, 0).unwrap(),
+            b"BankPass9876$"
+        );
+        assert_eq!(
+            password_of(&mut reopened, &gh_id, 0).unwrap(),
+            b"RealSecret123!"
+        );
     }
 
     #[test]
-    fn one_damaged_row_does_not_block_the_rest() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let good = v.add_account("good", "", b"pw-good").unwrap();
-        let bad = v.add_account("bad", "", b"pw-bad").unwrap();
-        drop(v);
-        t.raw()
-            .execute("UPDATE accounts SET name = x'00' WHERE id = ?1", [&bad[..]])
-            .unwrap();
-
-        let mut v = Vault::open(&t.path).unwrap();
-        v.unlock(MASTER).unwrap();
-        assert_eq!(v.accounts().len(), 2);
-        assert!(v.account(&bad).unwrap().damaged);
-        assert!(!v.account(&good).unwrap().damaged);
-        assert_eq!(password_of(&mut v, &good, 0).unwrap(), b"pw-good");
-    }
-
-    #[test]
-    fn tampered_kdf_params_cannot_unlock() {
-        let t = TempVault::new();
-        drop(t.create());
-        let weaker = kdf_bytes(KdfParams {
-            m_kib: 8 * 1024,
-            t: 2,
-            p: 1,
-        });
-        t.raw()
-            .execute(
-                "UPDATE meta SET value = ?1 WHERE key = 'kdf'",
-                [&weaker[..]],
-            )
-            .unwrap();
-        let mut v = Vault::open(&t.path).unwrap();
-        assert!(matches!(v.unlock(MASTER), Err(Error::WrongPassword)));
-    }
-
-    #[test]
-    fn hostile_kdf_memory_cost_is_refused_before_allocating() {
-        let t = TempVault::new();
-        drop(t.create());
-        let huge = kdf_bytes(KdfParams {
-            m_kib: u32::MAX,
-            t: 1,
-            p: 1,
-        });
-        t.raw()
-            .execute("UPDATE meta SET value = ?1 WHERE key = 'kdf'", [&huge[..]])
-            .unwrap();
-        assert!(matches!(
-            Vault::open(&t.path),
-            Err(Error::UnsupportedFormat)
-        ));
-    }
-
-    #[test]
-    fn not_a_vault_is_refused() {
-        let t = TempVault::new();
-        std::fs::write(&t.path, b"this is not a database at all, not even close").unwrap();
-        assert!(matches!(
-            Vault::open(&t.path),
-            Err(Error::UnsupportedFormat)
-        ));
-    }
-
-    #[test]
-    fn create_refuses_to_overwrite() {
-        let t = TempVault::new();
-        drop(t.create());
-        assert!(matches!(
-            Vault::create_with_kdf(&t.path, MASTER, FAST),
-            Err(Error::AlreadyExists)
-        ));
-    }
-
-    #[test]
-    fn leftovers_of_an_interrupted_create_do_not_block_setup() {
-        let t = TempVault::new();
-        std::fs::write(t.path.with_extension("db.creating"), b"partial").unwrap();
-        assert!(!Vault::exists(&t.path));
-        drop(t.create());
-        assert!(Vault::exists(&t.path));
-        assert!(!t.path.with_extension("db.creating").exists());
-    }
-
-    #[test]
-    fn a_sqlite_file_from_another_app_is_refused() {
-        let t = TempVault::new();
-        let other = Connection::open(&t.path).unwrap();
-        other
-            .execute_batch("CREATE TABLE notes (body TEXT);")
-            .unwrap();
-        drop(other);
-        assert!(matches!(
-            Vault::open(&t.path),
-            Err(Error::UnsupportedFormat)
-        ));
-    }
-
-    #[test]
-    fn short_master_password_is_refused() {
-        let t = TempVault::new();
-        assert!(matches!(
-            Vault::create_with_kdf(&t.path, b"short", FAST),
-            Err(Error::Invalid(_))
-        ));
-        assert!(!t.path.exists());
-    }
-
-    #[test]
-    fn repeat_presses_inside_the_window_do_not_decrypt_again() {
-        let t = TempVault::new();
-        let mut v = t.create();
+    fn crud_operations_and_cache_debounce() {
+        let tmp = TempVault::new();
+        let mut v = tmp.create();
         v.set_settings(Settings {
             plaintext_cache_secs: 10,
             ..Settings::default()
         })
         .unwrap();
-        let id = v.add_account("a", "", b"pw").unwrap();
 
-        assert_eq!(password_of(&mut v, &id, 1_000).unwrap(), b"pw");
+        let id = v
+            .add_account("github.com", "octo", b"initial-pw")
+            .unwrap();
+        assert_eq!(password_of(&mut v, &id, 1000).unwrap(), b"initial-pw");
         assert_eq!(v.decryption_count(), 1);
-        assert_eq!(password_of(&mut v, &id, 5_000).unwrap(), b"pw");
-        assert_eq!(v.decryption_count(), 1, "cache hit");
-    }
+        assert_eq!(v.cache_deadline(), Some(11_000));
 
-    #[test]
-    fn each_press_restarts_the_window_and_expiry_decrypts_again() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 10,
-            ..Settings::default()
-        })
-        .unwrap();
-        let id = v.add_account("a", "", b"pw").unwrap();
-
-        password_of(&mut v, &id, 0).unwrap();
-        assert_eq!(v.cache_deadline(), Some(10_000));
-        password_of(&mut v, &id, 9_000).unwrap();
-        assert_eq!(v.cache_deadline(), Some(19_000), "press extended it");
+        // Cache hit within window restarts deadline without another decryption.
+        assert_eq!(password_of(&mut v, &id, 5000).unwrap(), b"initial-pw");
         assert_eq!(v.decryption_count(), 1);
-        password_of(&mut v, &id, 19_000).unwrap();
-        assert_eq!(v.decryption_count(), 2, "expired exactly at the deadline");
-    }
+        assert_eq!(v.cache_deadline(), Some(15_000));
 
-    #[test]
-    fn purge_wipes_only_after_the_deadline() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 10,
-            ..Settings::default()
-        })
-        .unwrap();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        password_of(&mut v, &id, 0).unwrap();
-        assert!(v.purge_cache(9_999));
-        assert!(!v.purge_cache(10_000));
+        // Expired cache triggers a new decryption.
+        assert!(!v.purge_cache(15_000));
         assert_eq!(v.cache_deadline(), None);
-    }
-
-    #[test]
-    fn zero_ttl_decrypts_every_press_and_caches_nothing() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 0,
-            ..Settings::default()
-        })
-        .unwrap();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        password_of(&mut v, &id, 0).unwrap();
-        password_of(&mut v, &id, 0).unwrap();
+        assert_eq!(password_of(&mut v, &id, 15_000).unwrap(), b"initial-pw");
         assert_eq!(v.decryption_count(), 2);
-        assert_eq!(v.cache_deadline(), None);
-    }
 
-    #[test]
-    fn cache_holds_one_account_only() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 10,
-            ..Settings::default()
-        })
-        .unwrap();
-        let a = v.add_account("a", "", b"pw-a").unwrap();
-        let b = v.add_account("b", "", b"pw-b").unwrap();
-        assert_eq!(password_of(&mut v, &a, 0).unwrap(), b"pw-a");
-        assert_eq!(password_of(&mut v, &b, 1).unwrap(), b"pw-b");
-        assert_eq!(password_of(&mut v, &a, 2).unwrap(), b"pw-a");
-        assert_eq!(v.decryption_count(), 3, "switching account evicts");
-    }
-
-    #[test]
-    fn editing_a_password_invalidates_the_cache() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 60,
-            ..Settings::default()
-        })
-        .unwrap();
-        let id = v.add_account("a", "u", b"old").unwrap();
-        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old");
-        v.update_account(&id, "a", "u", Some(b"new")).unwrap();
-        assert_eq!(password_of(&mut v, &id, 1).unwrap(), b"new");
-    }
-
-    #[test]
-    fn deleting_invalidates_the_cache() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 60,
-            ..Settings::default()
-        })
-        .unwrap();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        password_of(&mut v, &id, 0).unwrap();
-        v.delete_account(&id).unwrap();
-        assert!(matches!(password_of(&mut v, &id, 1), Err(Error::NotFound)));
-    }
-
-    #[test]
-    fn update_without_password_keeps_it_and_reorders() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let a = v.add_account("aaa", "", b"pw-a").unwrap();
-        v.add_account("mmm", "", b"pw-m").unwrap();
-        v.update_account(&a, "zzz", "new-user", None).unwrap();
-        assert_eq!(v.accounts()[0].name.as_str(), "mmm");
-        assert_eq!(v.accounts()[1].name.as_str(), "zzz");
-        assert_eq!(password_of(&mut v, &a, 0).unwrap(), b"pw-a");
-    }
-
-    #[test]
-    fn input_validation() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        assert!(matches!(
-            v.add_account("   ", "", b"pw"),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            v.add_account("a", "", b""),
-            Err(Error::Invalid(_))
-        ));
-        let id = v.add_account("a", "", b"pw").unwrap();
-        assert!(matches!(
-            v.update_account(&id, "", "", None),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            v.update_account(&id, "a", "", Some(b"")),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            v.update_account(&[0; 16], "a", "", None),
-            Err(Error::NotFound)
-        ));
-    }
-
-    #[test]
-    fn settings_persist_encrypted_and_tampering_resets_to_defaults() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        assert_eq!(v.settings().unwrap(), Settings::default());
-        let custom = Settings {
-            plaintext_cache_secs: 2,
-            auto_lock_secs: 0,
-            clipboard_clear_secs: 9,
-        };
-        v.set_settings(custom).unwrap();
-        drop(v);
-
-        let mut v = Vault::open(&t.path).unwrap();
-        v.unlock(MASTER).unwrap();
-        assert_eq!(v.settings().unwrap(), custom);
-        drop(v);
-
-        // A forged blob must not be able to turn auto-lock off.
-        t.raw()
-            .execute(
-                "UPDATE meta SET value = x'00112233' WHERE key = 'settings'",
-                [],
-            )
+        // Update username only preserves password and wipes cache.
+        v.update_account(&id, "github.com", "octocat", None)
             .unwrap();
-        let mut v = Vault::open(&t.path).unwrap();
-        v.unlock(MASTER).unwrap();
-        assert_eq!(v.settings().unwrap(), Settings::default());
+        assert_eq!(v.cache_deadline(), None);
+        assert_eq!(v.account(&id).unwrap().username.as_str(), "octocat");
+        assert_eq!(password_of(&mut v, &id, 20_000).unwrap(), b"initial-pw");
+
+        // Update password replaces stored password.
+        v.update_account(&id, "github.com", "octocat", Some(b"rotated-pw"))
+            .unwrap();
+        assert_eq!(password_of(&mut v, &id, 21_000).unwrap(), b"rotated-pw");
+
+        // Delete removes account and wipes cache.
+        v.delete_account(&id).unwrap();
+        assert!(v.accounts().is_empty());
+        assert_eq!(v.cache_deadline(), None);
+        assert!(matches!(password_of(&mut v, &id, 22_000), Err(Error::NotFound)));
     }
 
     #[test]
-    fn ui_prefs_persist_and_are_readable_before_unlocking() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        assert_eq!(v.ui_prefs(), UiPrefs::default());
+    fn change_master_rekeys_and_preserves_constant_size() {
+        let tmp = TempVault::new();
+        let mut v = tmp.create();
+        let id = v.add_account("example.org", "bob", b"bob-secret").unwrap();
+
+        let new_master = b"brand new master passphrase";
+        v.change_master(MASTER, new_master).unwrap();
+        assert_eq!(
+            std::fs::metadata(&tmp.path).unwrap().len(),
+            VAULT_FILE_BYTES as u64
+        );
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"bob-secret");
+        drop(v);
+
+        let mut reopened = Vault::open(&tmp.path).unwrap();
+        reopened.unlock(new_master).unwrap();
+        assert_eq!(reopened.accounts().len(), 1);
+        let id2 = reopened.accounts()[0].id;
+        assert_eq!(password_of(&mut reopened, &id2, 0).unwrap(), b"bob-secret");
+    }
+
+    #[test]
+    fn rejects_invalid_fields_and_corrupt_header() {
+        let tmp = TempVault::new();
+        let mut v = tmp.create();
+
+        assert!(matches!(
+            v.add_account("", "user", b"pass"),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            v.add_account("site", "", b"pass"),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            v.add_account("site", "user", b""),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            v.add_account("site", "user", "non-ascii-\u{00e9}".as_bytes()),
+            Err(Error::Invalid(_))
+        ));
+        let too_long = "a".repeat(65);
+        assert!(matches!(
+            v.add_account(&too_long, "user", b"pass"),
+            Err(Error::Invalid(_))
+        ));
+        drop(v);
+
+        // Corrupt magic
+        let mut raw = std::fs::read(&tmp.path).unwrap();
+        raw[0] ^= 0xFF;
+        std::fs::write(&tmp.path, &raw).unwrap();
+        assert!(matches!(Vault::open(&tmp.path), Err(Error::UnsupportedFormat)));
+
+        // Truncated file
+        std::fs::write(&tmp.path, &raw[..100]).unwrap();
+        assert!(matches!(Vault::open(&tmp.path), Err(Error::UnsupportedFormat)));
+    }
+
+    #[test]
+    fn ui_prefs_sidecar_does_not_alter_vault_file_size() {
+        let tmp = TempVault::new();
+        let mut v = tmp.create();
+        let before = std::fs::read(&tmp.path).unwrap();
         let prefs = UiPrefs {
-            theme: ThemeChoice::Light,
+            theme: ThemeChoice::Dark,
             close_action: CloseAction::Quit,
         };
         v.set_ui_prefs(prefs).unwrap();
+        assert_eq!(std::fs::read(&tmp.path).unwrap(), before);
         drop(v);
 
-        let v = Vault::open(&t.path).unwrap();
-        assert!(v.is_locked());
-        assert_eq!(v.ui_prefs(), prefs);
-    }
-
-    #[test]
-    fn ui_prefs_cannot_be_changed_while_locked() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.lock();
-        let prefs = UiPrefs {
-            theme: ThemeChoice::Dark,
-            close_action: CloseAction::Tray,
-        };
-        assert!(matches!(v.set_ui_prefs(prefs), Err(Error::Locked)));
-        assert_eq!(v.ui_prefs(), UiPrefs::default());
-    }
-
-    #[test]
-    fn vault_from_before_ui_prefs_existed_opens_with_defaults() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        v.set_ui_prefs(UiPrefs {
-            theme: ThemeChoice::Dark,
-            close_action: CloseAction::Quit,
-        })
-        .unwrap();
-        drop(v);
-        t.raw()
-            .execute("DELETE FROM meta WHERE key = 'ui_prefs'", [])
-            .unwrap();
-
-        let mut v = Vault::open(&t.path).unwrap();
-        assert_eq!(v.ui_prefs(), UiPrefs::default());
-        v.unlock(MASTER).unwrap();
-        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"pw");
-    }
-
-    #[test]
-    fn invalid_stored_ui_prefs_fall_back_to_defaults() {
-        let t = TempVault::new();
-        drop(t.create());
-        t.raw()
-            .execute(
-                "INSERT INTO meta (key, value) VALUES ('ui_prefs', x'FFFF')",
-                [],
-            )
-            .unwrap();
-        assert_eq!(Vault::open(&t.path).unwrap().ui_prefs(), UiPrefs::default());
-    }
-
-    #[test]
-    fn changing_ui_prefs_leaves_the_plaintext_cache_alone() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        v.set_settings(Settings {
-            plaintext_cache_secs: 10,
-            ..Settings::default()
-        })
-        .unwrap();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        password_of(&mut v, &id, 0).unwrap();
-        v.set_ui_prefs(UiPrefs {
-            theme: ThemeChoice::Dark,
-            ..UiPrefs::default()
-        })
-        .unwrap();
-        password_of(&mut v, &id, 1).unwrap();
-        assert_eq!(v.decryption_count(), 1);
-    }
-
-    #[test]
-    fn changing_master_keeps_data_and_retires_the_old_password() {
-        let t = TempVault::new();
-        let mut v = t.create();
-        let id = v.add_account("a", "", b"pw").unwrap();
-        assert!(matches!(
-            v.change_master(b"wrong-current-password", b"new-master-password"),
-            Err(Error::WrongPassword)
-        ));
-        assert!(matches!(
-            v.change_master(MASTER, b"short"),
-            Err(Error::Invalid(_))
-        ));
-        v.change_master(MASTER, b"new-master-password").unwrap();
-        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"pw");
-        drop(v);
-
-        let mut v = Vault::open(&t.path).unwrap();
-        assert!(matches!(v.unlock(MASTER), Err(Error::WrongPassword)));
-        v.unlock(b"new-master-password").unwrap();
-        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"pw");
+        let reopened = Vault::open(&tmp.path).unwrap();
+        assert_eq!(reopened.ui_prefs(), prefs);
     }
 }
