@@ -1,0 +1,121 @@
+# Design decisions
+
+Why things are the way they are, and what changing each would cost. These are
+taken from the README and from comments in the code. Add an entry when you make a
+decision a future reader might question.
+
+## Platform and stack
+
+### Native Win32 through `windows-sys`
+No GPU context, webview or runtime: a single small executable (about 2.4 MB) and
+no idle CPU. Native password fields also refuse to give their text to other
+processes. **Cost:** Windows-only UI, `unsafe` FFI, and hand-written layout, theme
+and DPI handling.
+
+### Portable core, separate front end
+Everything that touches secrets builds and tests on Linux without a Windows
+machine. **Cost:** the boundary must be respected; UI concerns stay out of the
+core.
+
+### SQLite, bundled
+Crash-safe writes matter most in a password manager. `synchronous = FULL` for
+durability, `secure_delete` to zero removed data, `temp_store = MEMORY` to keep
+temporaries off disk. **Cost:** compiles C, so cross-compiling needs mingw-w64.
+
+### Cross-compiled from WSL/Linux
+Development happens in WSL; `cargo win` produces the `.exe`. `.cargo/config.toml`
+sets `_WIN32_WINNT` because mingw defaults hide APIs SQLite uses.
+
+### `panic = "abort"`, fat LTO, stripped
+A small release binary. **Cost:** no unwinding, so destructors (including wiping)
+do not run on a panic; the process memory is released by the OS instead.
+
+## Cryptography and storage
+
+### Argon2id, 64 MiB, 3 passes, 1 lane
+Memory-hard, and under a second at unlock. More lanes would not help because the
+build uses no extra threads for it. Costs are stored per vault so they can be
+raised later; `change_master` applies the current defaults.
+
+### XChaCha20-Poly1305
+Authenticated, constant time without AES hardware, and nonces can safely be
+random, so there is no counter to persist or get wrong.
+
+### Key wrapping
+Master password changes are one small atomic write. **Cost:** the vault key never
+rotates.
+
+### Per-field encryption rather than encrypting the whole file
+A password is decrypted only when asked for, one damaged row does not take the
+others with it, and writes are small transactions. **Cost:** account count and
+field lengths are visible.
+
+### AAD binds vault, row and field
+An attacker with write access cannot move one account's password under another
+account's name.
+
+### Vault created under a temporary name, then renamed
+A crash during first-run setup cannot leave a half-made file that blocks setup.
+
+## Behaviour
+
+### Passwords are write-only
+They can be copied, never viewed. The Show button reveals only what is being
+typed. This limits what shoulder surfing or a moment of unattended access gets.
+
+### Decrypt on demand, cache one plaintext briefly
+Repeated presses are common when pasting fails, so a short debounce window reuses
+the plaintext. Each press restarts it; a different account replaces and wipes it.
+Setting it to 0 decrypts every time.
+
+### Auto-lock measures use of Latchkey, not of the computer
+It locks even while you are busy elsewhere. Focus changes deliberately do not
+count, so switching apps cannot postpone it.
+
+### Clipboard cleared only if still ours
+Clipboard ownership says exactly whether the contents are a password we wrote, so
+something the user copied afterwards is never erased. If another program holds the
+clipboard, clearing is retried rather than abandoned.
+
+### Settings encrypted, UI preferences not
+Someone with write access must not be able to turn off auto-lock, so `Settings`
+is authenticated and falls back to defaults if damaged. Theme and the X button
+must work on the lock screen, so `UiPrefs` is plaintext; tampering with it only
+changes appearance and close behaviour. Changing either requires being unlocked.
+
+### X sends to tray by default; minimise goes to the taskbar
+Configurable, because people expect different things from X.
+
+## UI construction
+
+### Pages are destroyed and rebuilt
+No stale state, and secret fields are wiped on the way out. **Cost:** input is
+lost on navigation, and clicks must be deferred (`WM_APP_CLICK`) because handling
+one usually destroys the button that sent it.
+
+### A pool of real controls for the list
+Thousands of accounts cost about a screenful of windows, while every button stays
+keyboard accessible. Controls are updated only when changed, and the list is
+composited, to avoid flicker.
+
+### Only unlock derives its key off the UI thread
+Create and change-password block the UI behind a wait cursor. The code records no
+reason for the difference; presumably they are too rare to justify a thread.
+
+## Observability
+
+### Debug events designed to be unable to hold secrets
+Safety comes from the type, not from care at each call site. `Blob::of_stored` is
+crate-private so the UI cannot summarise a secret. Names and usernames are
+excluded too, since terminal scrollback is not encrypted.
+
+### Log writing on its own thread
+Selecting text in a Windows console pauses writers; that must not freeze the UI or
+delay auto-lock.
+
+## Testing
+
+### The end-to-end test uses window messages, not synthetic input
+It cannot type or click into whatever else is on the desktop. **Cost:** it depends
+on control ids and on messages that mirror real input, which can differ slightly
+from a real user.

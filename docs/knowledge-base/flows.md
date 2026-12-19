@@ -1,0 +1,80 @@
+# Flows
+
+## Startup (`app::run`)
+
+1. Parse options; make the instance tag from the vault path.
+2. Create the named mutex. If it exists, broadcast the activate message and exit.
+3. Init common controls; in debug mode open the console and install the sink.
+4. If the file exists, `Vault::open` (on error: message box, exit).
+5. Build `App`, register window classes, create main window and popup.
+6. Main shows Setup (no vault) or Unlock; popup shows Unlock. Add the tray icon.
+7. Show the main window unless `--tray` and a vault exists. Run the message loop.
+
+## First run
+
+Setup page → both entries match → `Vault::create` (writes `*.db.creating`, renames)
+→ unlocked → `on_unlocked`.
+
+## Unlock
+
+1. `begin_unlock`: ignore if already unlocking; read the field into a `SecretBuf`,
+   wipe the field, disable the button, show "Unlocking...".
+2. Worker thread: `UnlockRequest::derive`, then post `WM_APP_UNLOCKED`.
+3. `on_unlock_done`: `finish_unlock`, or show the error.
+4. `on_unlocked`: record activity, set tray icon, show the list on **both**
+   surfaces, arm auto-lock.
+
+## Add or edit
+
+Save → `add_account` / `update_account` (blank password on edit keeps the old) →
+list page → `refresh_lists`. An edit wipes the plaintext cache.
+
+## Delete
+
+Confirmation box (default No) → `delete_account` → `refresh_lists`. The vault may
+have auto-locked while the box was open.
+
+## Copy
+
+1. Row click → `copy_password`.
+2. `with_password`: cache hit restarts the window; otherwise wipe any other
+   plaintext, read the row, decrypt, cache if the window is above 0.
+3. Callback `clipboard::copy_secret`: open (up to 25 tries, 10 ms apart), empty,
+   write `CF_UNICODETEXT` and the three exclusion formats. If the markers fail,
+   empty the clipboard again.
+4. Arm cache and clipboard timers, set the status line, show "Copied" for 1.5 s.
+
+## Clipboard clear
+
+Timer, lock or quit → `clear_if_ours`: leave it if another window owns the
+clipboard; if busy, retry every 500 ms. On shutdown, up to 8 immediate attempts.
+
+## Auto-lock
+
+Keys, mouse buttons, wheel, button clicks and combo changes move a timestamp.
+The timer set at unlock fires, compares, and either locks or re-arms for the
+remainder. Focus changes do not count.
+
+## Lock (`App::lock`)
+
+Triggers: Lock button, tray menu, auto-lock. Clear clipboard → `Vault::lock` →
+kill auto-lock, cache and feedback timers → tray icon → both surfaces to Unlock.
+
+## Closing and quitting
+
+- Main X: hide to tray, or quit if `close_action` is `Quit`.
+- Popup X, Esc on unlock or list, or losing focus: hide the popup.
+- Main window Esc: back from Edit, Settings or Change password; clears search.
+- Quit (button, tray menu, console close or Ctrl+C) → `shutdown`: clear
+  clipboard, lock, wipe fields, remove icon, flush log.
+- Windows session end also runs `shutdown`.
+
+## Master password change
+
+New entries match → `change_master`: check length, verify current by deriving,
+new salt, derive, re-wrap, update three `meta` rows in one transaction.
+
+## Theme change
+
+Preference saved, or Windows' `ImmersiveColorSet` changes → `apply_theme` restyles
+and repaints both windows without rebuilding pages.

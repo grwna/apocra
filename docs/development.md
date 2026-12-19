@@ -1,0 +1,144 @@
+# Developer guide
+
+## Setup
+
+You need Linux or WSL with:
+
+- Rust (the release build pins 1.100.1; the crate uses edition 2024)
+- the Windows target: `rustup target add x86_64-pc-windows-gnu`
+- mingw-w64 (`gcc-mingw-w64-x86-64` on Debian and Ubuntu)
+
+Running the app and the end-to-end test needs Windows. Python with Pillow is only
+needed to regenerate icons.
+
+```sh
+cargo test                  # core tests, natively
+cargo win                   # release .exe at target/x86_64-pc-windows-gnu/release/
+cargo fmt --check
+cargo clippy --all-targets
+cargo clippy --all-targets --target x86_64-pc-windows-gnu   # the only one that lints src/ui
+```
+
+A `linker stderr: corrupt .drectve at end of def file` warning currently appears
+in Windows builds; the build still succeeds.
+
+A native `cargo test` or `cargo clippy` does **not** compile `src/ui`. Always
+build or lint the Windows target after UI changes.
+
+## Conventions
+
+- **Core stays portable.** No `windows-sys` outside `src/ui`, except the memory
+  calls in `secret.rs` behind `cfg(windows)`.
+- **Secrets** go in `SecretBuf` or `Zeroizing`. Read [security.md](security.md)
+  first.
+- **Errors.** Return `latchkey::Result`. `Error::Invalid` messages are shown to
+  users as written. Log `error.kind()`, never the `Display` text.
+- **`unsafe`** carries a `SAFETY:` comment (`kit.rs` has one for the module).
+  Prefer adding a safe wrapper in `kit` to calling Win32 from `pages`.
+- **Sizes** in the UI are in 96-DPI units and pass through `scale(v, dpi)`.
+- **Comments** explain why, not what. Module headers (`//!`) state the module's
+  job.
+- **Dependencies** are few, with default features off where possible. Justify new
+  ones, especially any that touch secrets.
+- **Borrowing.** `App` uses `RefCell`/`Cell`. Release a `vault` borrow before
+  anything that can re-enter the window procedure (message boxes, `goto`, focus or
+  text changes), or it will panic.
+
+## Recipes
+
+Each lists every place to touch. Exhaustive `match`es on `Page`, `Event` and
+`Style` help the compiler find most, but not all.
+
+### Add a vault operation
+
+1. Add a method to `Vault` in `src/vault.rs`. Start with `self.state()?` so it
+   fails when locked.
+2. Encrypt with `seal_field` or `seal`, with a distinct AAD field name.
+3. Write to the database first, then update the in-memory `accounts`. Use a
+   transaction if more than one statement must succeed together.
+4. Call `wipe_cache` if the cached plaintext could now be wrong.
+5. Emit `DbWrite` (and other events as fitting).
+6. Add tests in the same file, including the locked case.
+
+### Add an encrypted setting
+
+1. `src/settings.rs`: add the field to `Settings` and `Default`, and extend
+   `encode`/`decode`.
+   - `decode` requires an exact length and format byte. To avoid silently
+     resetting users' settings, bump `FORMAT` and keep decoding version 1, filling
+     in the default for the new field. Add a test for that.
+2. `src/ui/pages.rs`: preset list, an `ID_*`, a label and `combo` in `build`,
+   slots in `layout`, and read it in `on_settings_changed`.
+3. `src/observe/format.rs`: include it in the `SettingsChanged` line.
+4. Act on it, usually in `app.rs` (`on_settings_applied` re-arms timers).
+5. Update the control ids in `tests/e2e/e2e.ps1`.
+
+**The Settings page is short of space.** It does not scroll, and the end-to-end
+test checks that it fits the minimum window (560×600). See
+[settings-page-space](gaps/settings-page-space.md).
+
+### Add a UI preference (readable while locked)
+
+Only for things that reveal nothing and are harmless if tampered with.
+
+1. Add to `UiPrefs`. Append a byte in `encode`; make `decode` treat a missing byte
+   as the default, so existing 2-byte values still load.
+2. Handle it in `on_ui_prefs_changed`, `on_combo_changed` (which routes by id) and
+   the Settings page.
+3. Update the `VaultOpened` and `PrefsChanged` log lines.
+
+### Add a page
+
+1. `app.rs`: a `Page` variant and its `name`.
+2. `pages.rs`: arms in `build`, `default_focus` and `layout`; handle `ID_OK` and
+   `ID_BACK` in `on_click`, and `button_name` for `ID_OK`.
+3. Add any new secret field id to `SECRET_FIELDS`.
+4. Decide whether the popup can reach it (it currently has unlock and list only).
+5. Add an end-to-end section.
+
+### Add a button or control
+
+1. An unused `ID_*` in `pages.rs` (see [ui.md](knowledge-base/ui.md) for the
+   ranges).
+2. Create it in `build` with `self.button`, `field`, `combo` or `label`.
+3. Place it: a `Slot` in `layout`, or `layout_list`.
+4. Handle it in `on_click` and add a fixed label to `button_name`. Edit-control
+   notifications are handled under `WM_COMMAND` in `app.rs`.
+
+### Add a column to accounts, or other schema change
+
+There is no migration mechanism, so this is a design task first.
+
+- A new `meta` key needs no version change if a missing row has a sensible
+  default (as `ui_prefs` and `settings` do).
+- Changing the `accounts` table needs `SCHEMA_VERSION` raised, migration code in
+  `Vault::open` (which currently rejects every other version), a transaction, and
+  a test that opens a version 1 vault. Data needing encryption can only be
+  migrated after unlock. Older builds will refuse the migrated file.
+
+Write a [plan](plans/README.md) for this kind of change.
+
+### Add a debug event
+
+1. A variant in `observe/event.rs` using only numbers, enums, `&'static str`,
+   `AccountRef` or `Blob`. Never `String` or `Vec<u8>`.
+2. Add it to `route`, and wording to `format.rs`.
+3. `observe::emit(|| Event::...)` at the call site.
+
+### Add a command-line option
+
+Add it in `ui/options.rs`, use it in `app::run`, and add it to the README table.
+Unknown arguments are currently ignored.
+
+### Use a new Win32 API
+
+Add the matching `Win32_*` feature to `windows-sys` in `Cargo.toml`.
+
+## Before you finish
+
+- [ ] `cargo fmt --check`, both `clippy` commands, `cargo test`
+- [ ] `cargo win`
+- [ ] Windows-only unit tests, if `src/ui` logic changed ([testing.md](testing.md))
+- [ ] `tests/e2e/run.sh`, if behaviour changed
+- [ ] Docs updated, following
+      [docs-maintenance](knowledge-base/docs-maintenance.md)

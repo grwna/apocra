@@ -1,0 +1,93 @@
+# Security model
+
+## What is protected, against whom
+
+| Situation | Protection |
+|---|---|
+| Vault file stolen or copied | Everything sensitive is encrypted; guessing the master password costs Argon2id each try |
+| File edited by someone else | Ciphertext tampering, or moving a ciphertext to another row, field or vault, is detected |
+| Someone at an unattended, unlocked machine | Auto-lock; saved passwords cannot be displayed |
+| Password lingering after use | Short plaintext cache, clipboard auto-clear, history and cloud-sync exclusion |
+| Secrets leaking through debug output | The event type has nowhere to put them |
+
+Explicitly **not** defended (see also the README's Limits section):
+
+- Malware running as the same user while unlocked: it can read memory, log keys
+  or watch the clipboard.
+- Anything reading the clipboard before it is cleared.
+- Rollback: restoring an older vault file or row, or deleting rows, is not
+  detected.
+- Guaranteed memory erasure. Wiping is best effort.
+- A forgotten master password. There is no recovery path, by design.
+
+## Cryptography
+
+| Purpose | Choice |
+|---|---|
+| Password to key | Argon2id v1.3, 64 MiB, 3 passes, 1 lane, 16-byte random salt |
+| Encryption | XChaCha20-Poly1305, random 24-byte nonce per encryption, 16-byte tag |
+| Randomness | Operating system, via `getrandom` |
+
+The master password derives a **wrapping key** that encrypts a random 256-bit
+**vault key**, which encrypts each field. Changing the master password therefore
+re-wraps one value and touches no account rows.
+
+Every ciphertext is bound by additional authenticated data (AAD) to a version
+tag, a field name, the vault id and the row id. The wrapped key's AAD also covers
+the salt and KDF costs, so editing them makes unlocking fail.
+
+KDF costs are read from the file before anything can be authenticated, so
+`KdfParams::validate` bounds them to stop a hostile file from exhausting memory or
+being trivially weak.
+
+Changing the master password does **not** rotate the vault key. Someone who holds
+an old copy of the file and the old password can still open that copy, and the key
+inside it also opens current data.
+
+## What is visible without the password
+
+The number of accounts, ciphertext lengths (and so password and name lengths),
+random ids, the KDF costs and salt, and the theme and X-button preferences.
+
+## Secret handling in code
+
+| Data | Held in | Wiped |
+|---|---|---|
+| Master password being typed | native edit control | `wipe_edit` after reading or when the page goes |
+| Master password read out | `SecretBuf` | on drop |
+| Wrapping and vault keys | `SecretBuf` | on drop; vault key on lock |
+| Decrypted password | `SecretBuf` (cache) | expiry, replacement, edit, delete, settings change, lock |
+| Account names and usernames | `Zeroizing<String>` | on drop |
+| Clipboard copy | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+
+Native edit controls, Windows' clipboard and strings handed to Win32 are outside
+the guarantee.
+
+Protections built into the types:
+
+- `Account` has no password field.
+- `Vault::with_password` hands out a borrowed slice for the duration of a callback.
+- `SecretBuf`'s `Debug` output is redacted.
+- `observe::Event` cannot carry a runtime string or byte buffer (one exception:
+  the vault file's path).
+
+## Changing security-relevant code
+
+Check these before merging any change to `vault`, `crypto`, `secret`,
+`clipboard` or `observe`. The full list with reasons is in
+[invariants.md](knowledge-base/invariants.md).
+
+- No secret in a `String`, `Vec` or log event that outlives its use.
+- Every new stored ciphertext has its own AAD field name.
+- No change to existing AAD strings or encodings without a migration.
+- New sensitive data is encrypted; anything stored in the clear is justified in a
+  comment, as `UiPrefs` is.
+- Damaged or forged input falls back to the **safe** behaviour, not an open one.
+- Add a test that looks for the secret in the file or log, following
+  `nothing_sensitive_reaches_the_file` and `tests/observe_no_secrets.rs`.
+
+## Known gaps
+
+- [Hidden windows keep typed secrets](gaps/hidden-windows-keep-typed-secrets.md)
+- [Malformed rows are skipped silently](gaps/malformed-rows-skipped-silently.md)
+- [Release binaries are not signed](gaps/unsigned-release-binaries.md)
