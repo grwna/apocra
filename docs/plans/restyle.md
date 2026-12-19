@@ -7,6 +7,9 @@ Status: agreed. Build after [platform split](platform-split.md), before
 > defined in the [design guide](../design-guide.md); this plan says how to get
 > there.
 
+The screenshots are kept locally and not tracked by git, so these links work only
+on the owner's machine. Without them, follow the design guide.
+
 References: [light](references/artcraft-menu-light.png),
 [dark](references/artcfrat-menu-dark.png),
 [settings](references/artcraft-settings-1.png),
