@@ -4,7 +4,7 @@
 
 You need Linux or WSL with:
 
-- Rust (the release build pins 1.100.1; the crate uses edition 2024)
+- Rust (the release build pins 1.100.1; the workspace uses edition 2024)
 - the Windows target: `rustup target add x86_64-pc-windows-gnu`
 - mingw-w64 (`gcc-mingw-w64-x86-64` on Debian and Ubuntu)
 
@@ -13,20 +13,20 @@ needed to regenerate icons.
 
 ```sh
 tools/check.sh fmt   # formatting only
-tools/check.sh all   # formatting, both clippy commands, core tests and the Windows build
+tools/check.sh all   # formatting, both clippy commands, core and app tests and the Windows build
 ```
 
 `tools/check.sh all` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D
-warnings`, `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D
-warnings`, `cargo test --locked` and `cargo win --locked`, stopping at the first
-failure. It fails with install instructions if the Windows target or mingw-w64 is
-missing.
+warnings` (default members: core and app), `cargo clippy --workspace --all-targets
+--target x86_64-pc-windows-gnu -- -D warnings`, `cargo test --locked` and `cargo
+win --locked`, stopping at the first failure. It fails with install instructions if
+the Windows target or mingw-w64 is missing.
 
 A `linker stderr: corrupt .drectve at end of def file` warning currently appears
 in Windows builds; the build still succeeds.
 
-A native `cargo test` or `cargo clippy` does **not** compile `src/ui`. Always
-build or lint the Windows target after UI changes.
+A native `cargo test` or `cargo clippy` does **not** compile `crates/win/src/ui`.
+Always build or lint the Windows target after UI changes.
 
 ## Hooks
 
@@ -37,15 +37,17 @@ git config core.hooksPath .githooks
 ```
 
 `pre-commit` runs `tools/check.sh fmt`; `pre-push` runs `tools/check.sh all`, then
-warns if the pushed commits change `src/` (or `crates/` later) without changing
-anything in `docs/`. Both check the working tree, not just the commits.
+warns if the pushed commits change `src/` or `crates/` without changing anything in
+`docs/`. Both check the working tree, not just the commits.
 `git commit --no-verify` and `git push --no-verify` skip them, but CI still runs
 the checks.
 
 ## Conventions
 
-- **Core stays portable.** No `windows-sys` outside `src/ui`, except the memory
-  calls in `secret.rs` behind `cfg(windows)`.
+- **Core and shared app stay portable.** No `windows-sys` outside
+  `crates/win/src/ui`, except the memory calls in `crates/core/src/secret.rs`
+  behind `cfg(windows)`. `crates/app` has no UI toolkit and no OS calls; it
+  reaches the OS only through `Platform`.
 - **Secrets** go in `SecretBuf` or `Zeroizing`. Read [security.md](security.md)
   first.
 - **Errors.** Return `latchkey::Result`. `Error::Invalid` messages are shown to
@@ -57,9 +59,10 @@ the checks.
   job.
 - **Dependencies** are few, with default features off where possible. Justify new
   ones, especially any that touch secrets.
-- **Borrowing.** `App` uses `RefCell`/`Cell`. Release a `vault` borrow before
+- **Borrowing.** `App` uses `RefCell`/`Cell`. Release a `ctrl` borrow before
   anything that can re-enter the window procedure (message boxes, `goto`, focus or
-  text changes), or it will panic.
+  text changes), or it will panic. `Platform` methods must never call back into
+  `Controller`.
 
 ## Recipes
 
@@ -68,8 +71,8 @@ Each lists every place to touch. Exhaustive `match`es on `Page`, `Event` and
 
 ### Add a vault operation
 
-1. Add a method to `Vault` in `src/vault.rs`. Start with `self.state()?` so it
-   fails when locked.
+1. Add a method to `Vault` in `crates/core/src/vault.rs`. Start with `self.state()?`
+   so it fails when locked.
 2. Encrypt with `seal_field` or `seal`, with a distinct AAD field name.
 3. Write to the database first, then update the in-memory `accounts`. Use a
    transaction if more than one statement must succeed together.
@@ -79,15 +82,17 @@ Each lists every place to touch. Exhaustive `match`es on `Page`, `Event` and
 
 ### Add an encrypted setting
 
-1. `src/settings.rs`: add the field to `Settings` and `Default`, and extend
-   `encode`/`decode`.
+1. `crates/core/src/settings.rs`: add the field to `Settings` and `Default`, and
+   extend `encode`/`decode`.
    - `decode` requires an exact length and format byte. To avoid silently
      resetting users' settings, bump `FORMAT` and keep decoding version 1, filling
      in the default for the new field. Add a test for that.
-2. `src/ui/pages.rs`: preset list, an `ID_*`, a label and `combo` in `build`,
-   slots in `layout`, and read it in `on_settings_changed`.
-3. `src/observe/format.rs`: include it in the `SettingsChanged` line.
-4. Act on it, usually in `app.rs` (`on_settings_applied` re-arms timers).
+2. `crates/app/src/presets.rs`: preset list (if shared); `crates/win/src/ui/pages.rs`:
+   an `ID_*`, a label and `combo` in `build`, slots in `layout`, and read it in
+   `on_settings_changed`.
+3. `crates/core/src/observe/format.rs`: include it in the `SettingsChanged` line.
+4. Act on it, usually in `crates/app/src/controller.rs` (`on_settings_applied`
+   re-arms timers).
 5. Update the control ids in `tests/e2e/e2e.ps1`.
 
 **The Settings page is short of space.** It does not scroll, and the end-to-end
@@ -106,21 +111,22 @@ Only for things that reveal nothing and are harmless if tampered with.
 
 ### Add a page
 
-1. `app.rs`: a `Page` variant and its `name`.
-2. `pages.rs`: arms in `build`, `default_focus` and `layout`; handle `ID_OK` and
-   `ID_BACK` in `on_click`, and `button_name` for `ID_OK`.
+1. `crates/app/src/page.rs`: a `Page` variant and its `name`, `ok_button_label`,
+   and `back` transition.
+2. `crates/win/src/ui/pages.rs`: arms in `build`, `default_focus` and `layout`;
+   handle `ID_OK` and `ID_BACK` in `on_click`.
 3. Add any new secret field id to `SECRET_FIELDS`.
 4. Decide whether the popup can reach it (it currently has unlock and list only).
 5. Add an end-to-end section.
 
 ### Add a button or control
 
-1. An unused `ID_*` in `pages.rs` (see [ui.md](knowledge-base/ui.md) for the
-   ranges).
+1. An unused `ID_*` in `crates/win/src/ui/pages.rs` (see [ui.md](knowledge-base/ui.md)
+   for the ranges).
 2. Create it in `build` with `self.button`, `field`, `combo` or `label`.
 3. Place it: a `Slot` in `layout`, or `layout_list`.
 4. Handle it in `on_click` and add a fixed label to `button_name`. Edit-control
-   notifications are handled under `WM_COMMAND` in `app.rs`.
+   notifications are handled under `WM_COMMAND` in `crates/win/src/ui/app.rs`.
 
 ### Add a column to accounts, or other schema change
 
@@ -137,24 +143,24 @@ Agree the design with the owner before writing this kind of change.
 
 ### Add a debug event
 
-1. A variant in `observe/event.rs` using only numbers, enums, `&'static str`,
-   `AccountRef` or `Blob`. Never `String` or `Vec<u8>`.
-2. Add it to `route`, and wording to `format.rs`.
+1. A variant in `crates/core/src/observe/event.rs` using only numbers, enums,
+   `&'static str`, `AccountRef` or `Blob`. Never `String` or `Vec<u8>`.
+2. Add it to `route`, and wording in `format.rs`.
 3. `observe::emit(|| Event::...)` at the call site.
 
 ### Add a command-line option
 
-Add it in `ui/options.rs`, use it in `app::run`, and add it to the README table.
-Unknown arguments are currently ignored.
+Add it in `crates/app/src/options.rs`, use it in `crates/win/src/ui/app.rs`
+(`run`), and add it to the README table. Unknown arguments are currently ignored.
 
 ### Use a new Win32 API
 
-Add the matching `Win32_*` feature to `windows-sys` in `Cargo.toml`.
+Add the matching `Win32_*` feature to `windows-sys` in `crates/win/Cargo.toml`.
 
 ## Before you finish
 
 - [ ] `tools/check.sh all`
-- [ ] Windows-only unit tests, if `src/ui` logic changed ([testing.md](testing.md))
+- [ ] Windows-only unit tests, if `crates/win/src/ui` logic changed ([testing.md](testing.md))
 - [ ] `tests/e2e/run.sh`, if behaviour changed
 - [ ] Docs updated, following
       [docs-maintenance](knowledge-base/docs-maintenance.md)

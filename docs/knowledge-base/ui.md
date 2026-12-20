@@ -9,8 +9,8 @@
 | Size (96 DPI) | 720×640, minimum 560×600 | 340×460, fixed |
 
 `Surface::goto(page)` wipes secret fields, destroys all children, then runs
-`build`, `layout`, list filtering and default focus. `Page::Edit(None)` is a new
-account.
+`build`, `layout`, list filtering and default focus. `Page` (and its `BackAction`
+rules) lives in `crates/app/src/page.rs`. `Page::Edit(None)` is a new account.
 
 ## Control ids (`pages.rs`, `list.rs`)
 
@@ -40,14 +40,14 @@ account.
 | activate (registered) | per vault | second launch |
 | `TaskbarCreated` | registered | re-add the icon after Explorer restarts |
 
-## Timers (all on the main window)
+## Timers (all on the main window, driven by `Controller` via `WinPlatform`)
 
-| Id | Timer |
-|---|---|
-| 1 | auto-lock |
-| 2 | plaintext cache expiry |
-| 3 | clipboard clear and retry |
-| 4 | "Copied" label reset (1500 ms) |
+| Id | `Timer` | Purpose |
+|---|---|---|
+| 1 | `AutoLock` | auto-lock |
+| 2 | `Cache` | plaintext cache expiry |
+| 3 | `Clipboard` | clipboard clear and retry |
+| 4 | `Feedback` | "Copied" label reset (1500 ms) |
 
 ## Input routing
 

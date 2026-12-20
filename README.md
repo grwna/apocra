@@ -41,12 +41,13 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release. The tests must pass
-first. Set the same version in `Cargo.toml` before tagging, or the run warns about it.
+first. Set the same version under `[workspace.package]` in the root `Cargo.toml`
+before tagging, or the run warns about it.
 
 ## Tests
 
 ```sh
-cargo test          # the core, on Linux
+cargo test          # the core and app crates, on Linux
 tests/e2e/run.sh    # builds the exe and drives the real app on Windows, from WSL
 ```
 
@@ -58,8 +59,10 @@ are lost.
 
 ## Design
 
-The code splits into a core with no UI (`src/*.rs`, builds anywhere) and a Win32
-front end (`src/ui`).
+The code is a workspace split into a portable core with no UI (`crates/core`,
+package `latchkey`), a shared app crate (`crates/app`, package `latchkey-app`,
+currently a scaffold), and a Win32 front end (`crates/win`, package
+`latchkey-win`, binary `latchkey`).
 
 | Choice | Why |
 |---|---|
@@ -111,11 +114,11 @@ id, and summaries of bytes already stored in the file. Account names and usernam
 are left out as well. The log does show password *lengths*, as the vault file already
 does.
 
-**How it's structured.** `src/observe` defines the events and a `Sink` trait.
+**How it's structured.** `crates/core/src/observe` defines the events and a `Sink` trait.
 
 - App code only calls `observe::emit(|| Event::...)`, and has no idea whether anything
   is listening. With no sink installed the closure never runs.
-- `src/ui/debug_console.rs` opens the terminal and installs a sink at startup. It is the
+- `crates/win/src/ui/debug_console.rs` opens the terminal and installs a sink at startup. It is the
   only code that knows the terminal exists, and it touches nothing else in the app.
 - Writing happens on a background thread, because selecting text in a console pauses
   whatever writes to it, which must not freeze the UI or delay auto-lock.

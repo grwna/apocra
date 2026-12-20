@@ -3,7 +3,7 @@
 **What.** A row whose `id` is not 16 bytes is left out of the account list with no
 message or log event. Rows with damaged names are shown as "(damaged entry)".
 
-**Where.** `Vault::load_accounts` in `src/vault.rs`.
+**Where.** `Vault::load_accounts` in `crates/core/src/vault.rs`.
 
 **Evidence.** Confirmed by reading the code. No test covers it.
 

@@ -91,5 +91,5 @@ your numbers will differ):
 ## Regenerate icons
 
 ```sh
-python3 tools/make_icons.py    # needs Pillow; commit assets/*.ico
+python3 tools/make_icons.py    # needs Pillow; commit crates/win/assets/*.ico
 ```

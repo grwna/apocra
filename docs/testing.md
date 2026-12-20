@@ -4,17 +4,18 @@
 
 | Layer | Where | Runs on | Command |
 |---|---|---|---|
-| Core unit tests | `#[cfg(test)]` in `src/*.rs`, `src/observe/` | Linux or Windows | `cargo test` |
-| Observability test | `tests/observe_no_secrets.rs` | Linux or Windows | `cargo test` |
-| UI unit tests | `#[cfg(test)]` in `src/ui/` | Windows only | see below |
+| Core unit tests | `#[cfg(test)]` in `crates/core/src/*.rs`, `crates/core/src/observe/` | Linux or Windows | `cargo test` |
+| Observability test | `crates/core/tests/observe_no_secrets.rs` | Linux or Windows | `cargo test` |
+| Shared app tests | `crates/app/tests/controller.rs` (fake `Platform`) | Linux or Windows | `cargo test` |
+| UI unit tests | `#[cfg(test)]` in `crates/win/src/ui/` | Windows only | see below |
 | End to end | `tests/e2e/` | Windows, driven from WSL | `tests/e2e/run.sh` |
-| Benchmark (not a test) | `examples/bench.rs` | either | `cargo run --release --example bench` |
+| Benchmark (not a test) | `crates/core/examples/bench.rs` | either | `cargo run --release --example bench` |
 
 ### UI unit tests
 
 `cargo test` on Linux does not compile them. CI runs them in its Windows job.
-Locally, build them, then run the `src/main.rs` test executable whose path is
-printed. WSL can launch it directly:
+Locally, build them, then run the `crates/win/src/main.rs` test executable whose
+path is printed. WSL can launch it directly:
 
 ```sh
 cargo win-test
@@ -24,6 +25,14 @@ cargo win-test
 
 To get testable UI code, separate the arithmetic from the Win32 calls, as
 `list::wheel_rows` does.
+
+## Shared app tests
+
+`crates/app/tests/controller.rs` drives `Controller` with a fake `Platform`
+(manual clock, recorded timers, stubbed clipboard) so auto-lock, sleep clock
+jumps, clipboard copy/feedback/clear/busy-retry, cache purging, lock teardown,
+search filtering, form validation, setting presets and CLI parsing are all
+tested on Linux without a desktop.
 
 ## Writing core tests
 
@@ -94,11 +103,12 @@ captures only the app's windows.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main`. The `linux`
-job runs `tools/check.sh all`, covering formatting, lint, core tests and the
-Windows build. The `windows` job runs
-`cargo test --locked --target x86_64-pc-windows-gnu`, which compiles and runs the
-`src/ui` tests. The Windows job has been configured and is pending its first
-remote CI run.
+job runs `tools/check.sh all`, covering formatting, lint, core and app tests and
+the Windows build. The `windows` job runs
+`cargo test --locked --workspace --target x86_64-pc-windows-gnu`, which compiles
+and runs the `crates/core`, `crates/app` and `crates/win` tests, including the
+`crates/win/src/ui` tests. The Windows job has been configured and is pending its
+first remote CI run.
 
 `release.yml` calls `ci.yml`, and its release job depends on it. Locally, the
 hooks in `.githooks/` run `tools/check.sh`; see

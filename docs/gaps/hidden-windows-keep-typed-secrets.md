@@ -2,7 +2,7 @@
 
 **What.** Hiding a window leaves whatever was typed in its secret fields.
 
-**Where.** `src/ui/app.rs`: `hide_popup` and the `WM_CLOSE` handler only hide.
+**Where.** `crates/win/src/ui/app.rs`: `hide_popup` and the `WM_CLOSE` handler only hide.
 Fields are wiped by `Surface::goto` and on shutdown. `App::lock` returns early
 when already locked.
 

@@ -5,7 +5,7 @@ Not a defect in today's single-device app; a prerequisite for any sync feature.
 **What.** Rows have no timestamp or revision, deletions leave no marker, and
 nothing detects that a file or row was rolled back.
 
-**Where.** The `accounts` table and `Vault` in `src/vault.rs`.
+**Where.** The `accounts` table and `Vault` in `crates/core/src/vault.rs`.
 
 **Evidence.** Confirmed by the schema.
 

@@ -4,7 +4,17 @@ use super::app::{Page, Surface, app};
 use super::kit::*;
 use super::list;
 use latchkey::observe::{self, AccountRef, Event};
-use latchkey::{CloseAction, Error, Settings, ThemeChoice, UiPrefs, Vault};
+use latchkey::{AccountId, Settings, UiPrefs};
+use latchkey_app::BackAction;
+use latchkey_app::filter::{
+    BTN_ADD, BTN_BACK, BTN_CHANGE_MASTER, BTN_LOCK, BTN_OPEN, BTN_QUIT, BTN_SETTINGS,
+    BTN_SHOW_HIDE, BTN_UNKNOWN, RowButton,
+};
+use latchkey_app::presets::{
+    CACHE_PRESETS, CLIP_PRESETS, CLOSE_PRESETS, LOCK_PRESETS, THEME_PRESETS, close_action_from_id,
+    close_action_to_id, custom_seconds_label, theme_from_id, theme_to_id,
+};
+use latchkey_app::text::{MSG_MASTER_CHANGED, delete_confirm_message};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
@@ -46,33 +56,6 @@ const ID_LABEL_BASE: i32 = 70;
 const SECRET_FIELDS: [i32; 4] = [ID_MASTER, ID_CONFIRM, ID_CURRENT, ID_PASS];
 
 const PASSWORD_MASK: usize = 0x25CF; // ●
-
-const CACHE_PRESETS: &[(u32, &str)] = &[
-    (0, "Off (decrypt on every press)"),
-    (2, "2 seconds"),
-    (5, "5 seconds"),
-    (10, "10 seconds"),
-    (30, "30 seconds"),
-    (60, "1 minute"),
-];
-const LOCK_PRESETS: &[(u32, &str)] = &[
-    (60, "1 minute"),
-    (300, "5 minutes"),
-    (900, "15 minutes"),
-    (1800, "30 minutes"),
-    (3600, "1 hour"),
-    (14400, "4 hours"),
-    (0, "Never"),
-];
-const THEME_PRESETS: &[(u32, &str)] = &[(0, "Same as Windows"), (1, "Light"), (2, "Dark")];
-const CLOSE_PRESETS: &[(u32, &str)] = &[(0, "Send it to the tray"), (1, "Close the app")];
-const CLIP_PRESETS: &[(u32, &str)] = &[
-    (10, "10 seconds"),
-    (30, "30 seconds"),
-    (60, "1 minute"),
-    (120, "2 minutes"),
-    (0, "Never"),
-];
 
 impl Surface {
     fn font(&self, style: Style) -> HFONT {
@@ -140,7 +123,7 @@ impl Surface {
                 selected = Some(at);
             }
         }
-        let selected = selected.unwrap_or_else(|| add(current, &format!("{current} seconds")));
+        let selected = selected.unwrap_or_else(|| add(current, &custom_seconds_label(current)));
         unsafe { SendMessageW(h, CB_SETCURSEL, selected as usize, 0) };
     }
 
@@ -227,8 +210,8 @@ impl Surface {
             }
             Page::Edit(id) => {
                 let existing = id.and_then(|id| {
-                    let vault = app().vault.borrow();
-                    let a = vault.as_ref()?.account(&id)?;
+                    let ctrl = app().ctrl.borrow();
+                    let a = ctrl.account(&id)?;
                     Some((a.name.clone(), a.username.clone()))
                 });
                 self.label(
@@ -275,12 +258,7 @@ impl Surface {
                 self.button(ID_BACK, "Cancel", Style::Secondary);
             }
             Page::Settings => {
-                let settings = app()
-                    .vault
-                    .borrow()
-                    .as_ref()
-                    .and_then(|v| v.settings().ok())
-                    .unwrap_or_default();
+                let settings = app().ctrl.borrow().settings().unwrap_or_default();
                 self.label(ID_TITLE, "Settings", Style::Title);
                 self.label(
                     ID_LABEL_BASE,
@@ -300,25 +278,15 @@ impl Surface {
                     Style::Body,
                 );
                 self.combo(ID_CLIPCLEAR, CLIP_PRESETS, settings.clipboard_clear_secs);
-                let prefs = app()
-                    .vault
-                    .borrow()
-                    .as_ref()
-                    .map(Vault::ui_prefs)
-                    .unwrap_or_default();
+                let prefs = app().ctrl.borrow().ui_prefs();
                 self.label(ID_LABEL_BASE + 3, "When I click the X button", Style::Body);
-                let close = match prefs.close_action {
-                    CloseAction::Tray => 0,
-                    CloseAction::Quit => 1,
-                };
-                self.combo(ID_CLOSE_ACTION, CLOSE_PRESETS, close);
+                self.combo(
+                    ID_CLOSE_ACTION,
+                    CLOSE_PRESETS,
+                    close_action_to_id(prefs.close_action),
+                );
                 self.label(ID_LABEL_BASE + 4, "Theme", Style::Body);
-                let theme = match prefs.theme {
-                    ThemeChoice::System => 0,
-                    ThemeChoice::Light => 1,
-                    ThemeChoice::Dark => 2,
-                };
-                self.combo(ID_THEME, THEME_PRESETS, theme);
+                self.combo(ID_THEME, THEME_PRESETS, theme_to_id(prefs.theme));
                 self.label(ID_ERROR, "", Style::Error);
                 self.button(ID_BACK, "Done", Style::Primary);
                 self.button(ID_CHANGE_MASTER, "Change master password", Style::Secondary);
@@ -679,15 +647,15 @@ pub fn on_click(s: &'static Surface, id: i32) {
             Page::ChangeMaster => change_master(s),
             Page::List | Page::Settings => {}
         },
-        ID_BACK => match s.page.get() {
-            Page::Edit(_) | Page::Settings => s.goto(Page::List),
-            Page::ChangeMaster => s.goto(Page::Settings),
-            _ if s.is_popup() => app().hide_popup(),
-            Page::List if !get_text(s.child(ID_SEARCH)).is_empty() => {
-                set_text(s.child(ID_SEARCH), "")
+        ID_BACK => {
+            let has_search = s.page.get() == Page::List && !get_text(s.child(ID_SEARCH)).is_empty();
+            match s.page.get().back(s.is_popup(), has_search) {
+                BackAction::Goto(page) => s.goto(page),
+                BackAction::HidePopup => app().hide_popup(),
+                BackAction::ClearSearch => set_text(s.child(ID_SEARCH), ""),
+                BackAction::None => {}
             }
-            _ => {}
-        },
+        }
         ID_ADD => s.goto(Page::Edit(None)),
         ID_SETTINGS => s.goto(Page::Settings),
         ID_LOCK => app().lock(),
@@ -718,7 +686,7 @@ fn click_focused_button(s: &Surface) -> bool {
     other_button
 }
 
-fn report_press(s: &Surface, button: &'static str, account: Option<&latchkey::AccountId>) {
+fn report_press(s: &Surface, button: &'static str, account: Option<&AccountId>) {
     observe::emit(|| Event::ButtonPressed {
         window: s.window(),
         button,
@@ -726,32 +694,19 @@ fn report_press(s: &Surface, button: &'static str, account: Option<&latchkey::Ac
     });
 }
 
-fn report_failure(during: &'static str, error: &Error) {
-    observe::emit(|| Event::Failed {
-        during,
-        error: error.kind(),
-    });
-}
-
 /// Fixed labels for the log, so it never depends on text read from a control.
 fn button_name(s: &Surface, id: i32) -> &'static str {
     match id {
-        ID_OK => match s.page.get() {
-            Page::Setup => "Create vault",
-            Page::Unlock => "Unlock",
-            Page::Edit(_) => "Save",
-            Page::ChangeMaster => "Change password",
-            Page::List | Page::Settings => "Enter",
-        },
-        ID_BACK => "Back",
-        ID_ADD => "Add account",
-        ID_SETTINGS => "Settings",
-        ID_LOCK => "Lock",
-        ID_OPEN => "Open window",
-        ID_QUIT => "Quit",
-        ID_CHANGE_MASTER => "Change master password",
-        ID_SHOW => "Show/Hide",
-        _ => "unknown button",
+        ID_OK => s.page.get().ok_button_label(),
+        ID_BACK => BTN_BACK,
+        ID_ADD => BTN_ADD,
+        ID_SETTINGS => BTN_SETTINGS,
+        ID_LOCK => BTN_LOCK,
+        ID_OPEN => BTN_OPEN,
+        ID_QUIT => BTN_QUIT,
+        ID_CHANGE_MASTER => BTN_CHANGE_MASTER,
+        ID_SHOW => BTN_SHOW_HIDE,
+        _ => BTN_UNKNOWN,
     }
 }
 
@@ -760,34 +715,29 @@ fn on_row_click(s: &'static Surface, id: i32) {
     let Some(account) = list::account_at(s, row) else {
         return;
     };
-    let button = match slot {
-        list::SLOT_COPY => "Get PW",
-        list::SLOT_EDIT => "Edit",
-        list::SLOT_DELETE => "Delete",
-        _ => "unknown button",
+    let row_button = match slot {
+        list::SLOT_COPY => Some(RowButton::Copy),
+        list::SLOT_EDIT => Some(RowButton::Edit),
+        list::SLOT_DELETE => Some(RowButton::Delete),
+        _ => None,
     };
+    let button = row_button.map_or(BTN_UNKNOWN, RowButton::label);
     report_press(s, button, Some(&account));
-    match slot {
-        list::SLOT_COPY => app().copy_password(s, account),
-        list::SLOT_EDIT => s.goto(Page::Edit(Some(account))),
-        list::SLOT_DELETE => delete_account(s, account),
-        _ => {}
+    match row_button {
+        Some(RowButton::Copy) => app().copy_password(s, account),
+        Some(RowButton::Edit) => s.goto(Page::Edit(Some(account))),
+        Some(RowButton::Delete) => delete_account(s, account),
+        None => {}
     }
 }
 
-fn delete_account(s: &Surface, account: latchkey::AccountId) {
+fn delete_account(s: &Surface, account: AccountId) {
     let name = {
-        let vault = app().vault.borrow();
-        vault
-            .as_ref()
-            .and_then(|v| v.account(&account))
-            .map(|a| a.name.clone())
+        let ctrl = app().ctrl.borrow();
+        ctrl.account(&account).map(|a| a.name.clone())
     };
     let Some(name) = name else { return };
-    let text = format!(
-        "Delete \"{}\"?\n\nIts password cannot be recovered.",
-        name.as_str()
-    );
+    let text = delete_confirm_message(name.as_str());
     let choice = unsafe {
         MessageBoxW(
             s.hwnd(),
@@ -800,18 +750,11 @@ fn delete_account(s: &Surface, account: latchkey::AccountId) {
         return;
     }
     // The vault may have auto-locked while the dialog was open.
-    let result = app()
-        .vault
-        .borrow_mut()
-        .as_mut()
-        .map(|v| v.delete_account(&account));
+    let result = app().ctrl.borrow_mut().delete_account(&account);
     match result {
-        Some(Ok(())) => app().refresh_lists(),
-        Some(Err(e)) => {
-            report_failure("deleting the account", &e);
-            s.set_status(&e.to_string(), true);
-        }
-        None => {}
+        Ok(true) => app().refresh_lists(),
+        Ok(false) => {}
+        Err(message) => s.set_status(&message, true),
     }
 }
 
@@ -824,88 +767,59 @@ fn with_wait_cursor<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// The new-password check shared by vault creation and password changes.
-fn matching_new_password(s: &Surface) -> Option<latchkey::SecretBuf> {
-    let new = get_secret(s.child(ID_MASTER));
-    let confirm = get_secret(s.child(ID_CONFIRM));
-    if new.as_slice() != confirm.as_slice() {
-        s.set_message("The passwords don't match.", true);
-        return None;
-    }
-    Some(new)
-}
-
 fn create_vault(s: &'static Surface) {
-    let Some(master) = matching_new_password(s) else {
-        return;
-    };
+    let master = get_secret(s.child(ID_MASTER));
+    let confirm = get_secret(s.child(ID_CONFIRM));
     let path = app().path.clone();
-    match with_wait_cursor(|| Vault::create(&path, master.as_slice())) {
-        Ok(vault) => {
-            *app().vault.borrow_mut() = Some(vault);
-            app().on_unlocked();
-        }
-        Err(e) => {
-            report_failure("creating the vault", &e);
-            s.set_message(&e.to_string(), true);
-        }
+    let result = with_wait_cursor(|| {
+        app()
+            .ctrl
+            .borrow_mut()
+            .create_vault(&path, master.as_slice(), confirm.as_slice())
+    });
+    match result {
+        Ok(()) => app().on_unlocked(),
+        Err(message) => s.set_message(&message, true),
     }
 }
 
 fn change_master(s: &'static Surface) {
     let current = get_secret(s.child(ID_CURRENT));
-    let Some(new) = matching_new_password(s) else {
-        return;
-    };
+    let new = get_secret(s.child(ID_MASTER));
+    let confirm = get_secret(s.child(ID_CONFIRM));
     let result = with_wait_cursor(|| {
-        app()
-            .vault
-            .borrow_mut()
-            .as_mut()
-            .map(|v| v.change_master(current.as_slice(), new.as_slice()))
+        app().ctrl.borrow_mut().change_master(
+            current.as_slice(),
+            new.as_slice(),
+            confirm.as_slice(),
+        )
     });
     match result {
-        Some(Ok(())) => {
+        Ok(true) => {
             s.goto(Page::Settings);
-            s.set_message("Master password changed.", false);
+            s.set_message(MSG_MASTER_CHANGED, false);
         }
-        Some(Err(Error::WrongPassword)) => {
-            s.set_message("The current master password is wrong.", true)
-        }
-        Some(Err(e)) => {
-            report_failure("changing the master password", &e);
-            s.set_message(&e.to_string(), true);
-        }
-        None => {}
+        Ok(false) => {}
+        Err(message) => s.set_message(&message, true),
     }
 }
 
-fn save_account(s: &'static Surface, account: Option<latchkey::AccountId>) {
+fn save_account(s: &'static Surface, account: Option<AccountId>) {
     let name = get_text(s.child(ID_NAME));
     let username = get_text(s.child(ID_USER));
     let password = get_secret(s.child(ID_PASS));
-    let result = {
-        let mut vault = app().vault.borrow_mut();
-        let Some(vault) = vault.as_mut() else { return };
-        match account {
-            None => vault
-                .add_account(&name, &username, password.as_slice())
-                .map(|_| ()),
-            Some(id) => {
-                let new_password = (!password.is_empty()).then_some(password.as_slice());
-                vault.update_account(&id, &name, &username, new_password)
-            }
-        }
-    };
+    let result =
+        app()
+            .ctrl
+            .borrow_mut()
+            .save_account(account, &name, &username, password.as_slice());
     match result {
-        Ok(()) => {
+        Ok(true) => {
             s.goto(Page::List);
             app().refresh_lists();
         }
-        Err(e) => {
-            report_failure("saving the account", &e);
-            s.set_message(&e.to_string(), true);
-        }
+        Ok(false) => {}
+        Err(message) => s.set_message(&message, true),
     }
 }
 
@@ -920,28 +834,17 @@ pub fn on_combo_changed(s: &Surface, id: i32) {
 
 fn on_ui_prefs_changed(s: &Surface) {
     let prefs = UiPrefs {
-        theme: match s.combo_value(ID_THEME) {
-            1 => ThemeChoice::Light,
-            2 => ThemeChoice::Dark,
-            _ => ThemeChoice::System,
-        },
-        close_action: match s.combo_value(ID_CLOSE_ACTION) {
-            1 => CloseAction::Quit,
-            _ => CloseAction::Tray,
-        },
+        theme: theme_from_id(s.combo_value(ID_THEME)),
+        close_action: close_action_from_id(s.combo_value(ID_CLOSE_ACTION)),
     };
-    let result = app()
-        .vault
-        .borrow_mut()
-        .as_mut()
-        .map(|v| v.set_ui_prefs(prefs));
+    let result = app().ctrl.borrow_mut().set_ui_prefs(prefs);
     match result {
-        Some(Ok(())) => {
+        Ok(true) => {
             s.set_message("", false);
             app().apply_theme();
         }
-        Some(Err(e)) => s.set_message(&e.to_string(), true),
-        None => {}
+        Ok(false) => {}
+        Err(message) => s.set_message(&message, true),
     }
 }
 
@@ -951,18 +854,12 @@ fn on_settings_changed(s: &Surface) {
         auto_lock_secs: s.combo_value(ID_AUTOLOCK),
         clipboard_clear_secs: s.combo_value(ID_CLIPCLEAR),
     };
-    let result = app()
-        .vault
-        .borrow_mut()
-        .as_mut()
-        .map(|v| v.set_settings(settings));
+    let p = app().platform();
+    let result = app().ctrl.borrow_mut().set_settings(settings, &p);
     match result {
-        Some(Ok(())) => {
-            s.set_message("", false);
-            app().on_settings_applied();
-        }
-        Some(Err(e)) => s.set_message(&e.to_string(), true),
-        None => {}
+        Ok(true) => s.set_message("", false),
+        Ok(false) => {}
+        Err(message) => s.set_message(&message, true),
     }
 }
 

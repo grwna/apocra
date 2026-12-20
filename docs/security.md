@@ -84,7 +84,7 @@ Check these before merging any change to `vault`, `crypto`, `secret`,
   comment, as `UiPrefs` is.
 - Damaged or forged input falls back to the **safe** behaviour, not an open one.
 - Add a test that looks for the secret in the file or log, following
-  `nothing_sensitive_reaches_the_file` and `tests/observe_no_secrets.rs`.
+  `nothing_sensitive_reaches_the_file` and `crates/core/tests/observe_no_secrets.rs`.
 
 ## Known gaps
 

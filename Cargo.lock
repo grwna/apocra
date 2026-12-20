@@ -258,9 +258,26 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
- "embed-resource",
  "getrandom",
  "rusqlite",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
+name = "latchkey-app"
+version = "0.1.0"
+dependencies = [
+ "latchkey",
+]
+
+[[package]]
+name = "latchkey-win"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "latchkey",
+ "latchkey-app",
  "windows-sys 0.101.0",
  "zeroize",
 ]

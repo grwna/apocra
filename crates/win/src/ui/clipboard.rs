@@ -2,6 +2,7 @@
 
 use super::kit::wide;
 use latchkey::observe::{self, Event};
+use latchkey_app::Cleared;
 use std::ptr::copy_nonoverlapping;
 use std::thread::sleep;
 use std::time::Duration;
@@ -113,16 +114,17 @@ pub fn copy_secret(owner: HWND, utf8: &[u8]) -> Result<(), &'static str> {
 /// exactly whether the contents are ours: something the user copied afterwards
 /// is never erased.
 ///
-/// Returns false if the clipboard was too busy to clear, so the caller can retry.
-pub fn clear_if_ours(owner: HWND) -> bool {
+/// Returns `Cleared::Busy` if the clipboard was too busy to clear, so the
+/// caller can retry.
+pub fn clear_if_ours(owner: HWND) -> Cleared {
     // SAFETY: no preconditions.
     if unsafe { GetClipboardOwner() } != owner {
         observe::emit(|| Event::ClipboardLeftAlone);
-        return true;
+        return Cleared::Done;
     }
     if !open(owner) {
         observe::emit(|| Event::ClipboardBusy);
-        return false;
+        return Cleared::Busy;
     }
     // SAFETY: opened above. Rechecked now that nobody else can write.
     unsafe {
@@ -132,5 +134,5 @@ pub fn clear_if_ours(owner: HWND) -> bool {
         }
         CloseClipboard();
     }
-    true
+    Cleared::Done
 }

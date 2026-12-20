@@ -39,5 +39,5 @@ Never add `String` or `Vec<u8>`. Passing a `&'static str` made from runtime data
 `format.rs`.
 
 Tests depend on the wording and order: `format.rs` unit tests,
-`tests/observe_no_secrets.rs`, and regexes in the "Debug mode" section of
+`crates/core/tests/observe_no_secrets.rs`, and regexes in the "Debug mode" section of
 `e2e.ps1`.

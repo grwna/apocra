@@ -1,0 +1,11 @@
+[package]
+name = "latchkey-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+latchkey = { path = "../core" }

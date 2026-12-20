@@ -3,7 +3,7 @@
 **What.** A vault can be opened only if its `user_version` equals the current
 `SCHEMA_VERSION`. There is no code to upgrade one.
 
-**Where.** `Vault::open` in `src/vault.rs`.
+**Where.** `Vault::open` in `crates/core/src/vault.rs`.
 
 **Evidence.** Confirmed by reading the code.
 

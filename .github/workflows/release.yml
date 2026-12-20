@@ -91,7 +91,7 @@ jobs:
           } > release-notes.md
 
           declared=$(cargo metadata --no-deps --locked --format-version 1 |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+            python3 -c 'import json, sys; packages = json.load(sys.stdin)["packages"]; print(next(p["version"] for p in packages if p["name"] == "latchkey-win"))')
           if [[ "${GITHUB_REF_NAME#v}" != "$declared" ]]; then
             echo "::warning::The tag $GITHUB_REF_NAME doesn't match version $declared in Cargo.toml"
           fi

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Regenerates assets/*.ico (requires Pillow). The outputs are committed, so
+"""Regenerates crates/win/assets/*.ico (requires Pillow). The outputs are committed, so
 this only needs running when the artwork changes."""
 from pathlib import Path
 from PIL import Image, ImageDraw
 
-ASSETS = Path(__file__).resolve().parent.parent / "assets"
+ASSETS = Path(__file__).resolve().parent.parent / "crates" / "win" / "assets"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
 
 

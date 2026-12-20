@@ -14,17 +14,18 @@ fix the document.
 
 | Task | Read | Then open |
 |---|---|---|
-| Storage, encryption, accounts | core-api, data-format, invariants | `src/vault.rs`, `src/crypto.rs` |
-| A setting or preference | development recipes, data-format | `src/settings.rs`, `src/ui/pages.rs` |
-| A screen or control | ui, gotchas | `src/ui/pages.rs`, `src/ui/app.rs` |
-| The account list | ui | `src/ui/list.rs` |
-| Copy, clipboard, timers | flows | `src/ui/app.rs`, `src/ui/clipboard.rs` |
-| Debug log | observability | `src/observe/` |
-| Tests | ../testing.md | `tests/`, test modules |
+| Storage, encryption, accounts | core-api, data-format, invariants | `crates/core/src/vault.rs`, `crates/core/src/crypto.rs` |
+| Shared app logic, timers, lock, copy | flows, invariants | `crates/app/src/controller.rs`, `crates/app/src/platform.rs` |
+| A setting or preference | development recipes, data-format | `crates/core/src/settings.rs`, `crates/app/src/presets.rs`, `crates/win/src/ui/pages.rs` |
+| A screen or control | ui, gotchas | `crates/app/src/page.rs`, `crates/win/src/ui/pages.rs`, `crates/win/src/ui/app.rs` |
+| The account list | ui | `crates/app/src/filter.rs`, `crates/win/src/ui/list.rs` |
+| Copy, clipboard, timers | flows | `crates/app/src/controller.rs`, `crates/win/src/ui/app.rs`, `crates/win/src/ui/clipboard.rs` |
+| Debug log | observability | `crates/core/src/observe/` |
+| Tests | ../testing.md | `crates/core/tests/`, test modules |
 | Build or release | ../runbook.md, ../releasing.md | `.cargo/config.toml`, `.github/workflows/release.yml` |
 
-`src/vault.rs` is over half tests: the code ends at `mod tests`. `tests/e2e/e2e.ps1`
-is long; search for the section's `Write-Output '...'` heading.
+`crates/core/src/vault.rs` is over half tests: the code ends at `mod tests`.
+`tests/e2e/e2e.ps1` is long; search for the section's `Write-Output '...'` heading.
 
 ## Verifying your work
 
@@ -36,8 +37,8 @@ tools/check.sh all
 `clippy` commands, `cargo test --locked` and `cargo win --locked`, stopping at the
 first failure.
 
-A native build does not compile `src/ui`, so passing `cargo test` says nothing
-about UI code. CI runs the Windows tests in its `windows` job. Locally,
+A native build does not compile `crates/win/src/ui`, so passing `cargo test` says
+nothing about UI code. CI runs the Windows tests in its `windows` job. Locally,
 Windows-only unit tests need `cargo win-test` and then running the printed
 executable.
 

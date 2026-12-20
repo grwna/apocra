@@ -3,7 +3,7 @@
 **What.** `delete_account` returns `Ok` for an id that does not exist and logs a
 `DELETE`. `update_account` returns `NotFound` in the same situation.
 
-**Where.** `Vault::delete_account` in `src/vault.rs`.
+**Where.** `Vault::delete_account` in `crates/core/src/vault.rs`.
 
 **Evidence.** Confirmed by reading the code.
 

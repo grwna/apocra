@@ -4,12 +4,15 @@ use super::clipboard;
 use super::debug_console;
 use super::kit::*;
 use super::list::{self, ListState};
-use super::options::Options;
+use super::options;
 use super::pages::{self, ID_MASTER, ID_OK, ID_SEARCH};
 use super::tray;
 use latchkey::observe::{self, Event, Window};
 use latchkey::vault::VaultKey;
-use latchkey::{AccountId, CloseAction, Error, Result, SecretBuf, UiPrefs, Vault};
+use latchkey::{AccountId, CloseAction, Result, SecretBuf, UiPrefs, Vault};
+pub use latchkey_app::Page;
+use latchkey_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
+use latchkey_app::{Cleared, Controller, CopyOutcome, Platform, Timer, TimerEffect};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -29,7 +32,6 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_UNLOCKED: u32 = WM_APP + 2;
 const WM_APP_CLICK: u32 = WM_APP + 3;
 const WM_APP_QUIT: u32 = WM_APP + 4;
-const SHUTDOWN_CLIPBOARD_ATTEMPTS: u32 = 8;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -38,8 +40,6 @@ const TIMER_AUTOLOCK: usize = 1;
 const TIMER_CACHE: usize = 2;
 const TIMER_CLIPBOARD: usize = 3;
 const TIMER_FEEDBACK: usize = 4;
-const FEEDBACK_MS: u32 = 1500;
-const CLIPBOARD_RETRY_MS: u64 = 500;
 
 const MENU_OPEN: u32 = 1;
 const MENU_LOCK: u32 = 2;
@@ -49,38 +49,53 @@ const WINDOW_CLASS: &str = "LatchkeyWindow";
 const POPUP_W: i32 = 340;
 const POPUP_H: i32 = 460;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Setup,
-    Unlock,
-    List,
-    /// `None` is a new account.
-    Edit(Option<AccountId>),
-    Settings,
-    ChangeMaster,
-}
-
-impl Page {
-    fn name(self) -> &'static str {
-        match self {
-            Page::Setup => "setup",
-            Page::Unlock => "unlock",
-            Page::List => "account list",
-            Page::Edit(None) => "new account",
-            Page::Edit(Some(_)) => "edit account",
-            Page::Settings => "settings",
-            Page::ChangeMaster => "change master password",
-        }
+fn timer_id(timer: Timer) -> usize {
+    match timer {
+        Timer::AutoLock => TIMER_AUTOLOCK,
+        Timer::Cache => TIMER_CACHE,
+        Timer::Clipboard => TIMER_CLIPBOARD,
+        Timer::Feedback => TIMER_FEEDBACK,
     }
 }
 
-fn timer_name(id: usize) -> &'static str {
+fn timer_from_id(id: usize) -> Option<Timer> {
     match id {
-        TIMER_AUTOLOCK => "auto-lock",
-        TIMER_CACHE => "plaintext cache expiry",
-        TIMER_CLIPBOARD => "clipboard clear",
-        TIMER_FEEDBACK => "button feedback reset",
-        _ => "unknown timer",
+        TIMER_AUTOLOCK => Some(Timer::AutoLock),
+        TIMER_CACHE => Some(Timer::Cache),
+        TIMER_CLIPBOARD => Some(Timer::Clipboard),
+        TIMER_FEEDBACK => Some(Timer::Feedback),
+        _ => None,
+    }
+}
+
+pub(super) struct WinPlatform {
+    hwnd: HWND,
+}
+
+impl Platform for WinPlatform {
+    fn now_ms(&self) -> u64 {
+        tick()
+    }
+
+    fn set_timer(&self, timer: Timer, after: Duration) {
+        let delay = (after.as_millis() as u64).clamp(1, u64::from(USER_TIMER_MAXIMUM)) as u32;
+        observe::emit(|| Event::TimerArmed {
+            timer: timer.name(),
+            after: Duration::from_millis(u64::from(delay)),
+        });
+        unsafe { SetTimer(self.hwnd, timer_id(timer), delay, None) };
+    }
+
+    fn cancel_timer(&self, timer: Timer) {
+        unsafe { KillTimer(self.hwnd, timer_id(timer)) };
+    }
+
+    fn copy_secret(&self, bytes: &[u8]) -> std::result::Result<(), &'static str> {
+        clipboard::copy_secret(self.hwnd, bytes)
+    }
+
+    fn clear_clipboard_if_ours(&self) -> Cleared {
+        clipboard::clear_if_ours(self.hwnd)
     }
 }
 
@@ -207,13 +222,10 @@ impl Surface {
 
 pub struct App {
     pub path: PathBuf,
-    pub vault: RefCell<Option<Vault>>,
+    pub ctrl: RefCell<Controller>,
     pub theme: RefCell<Theme>,
     pub main: Surface,
     pub popup: Surface,
-    last_activity: Cell<u64>,
-    /// A copied password may still be on the clipboard.
-    clip_pending: Cell<bool>,
     unlocking: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     hover: Cell<HWND>,
@@ -243,26 +255,20 @@ struct UnlockDone {
 }
 
 impl App {
+    pub(super) fn platform(&self) -> WinPlatform {
+        WinPlatform {
+            hwnd: self.main.hwnd(),
+        }
+    }
+
     fn is_locked(&self) -> bool {
-        self.vault.borrow().as_ref().is_none_or(Vault::is_locked)
+        self.ctrl.borrow().is_locked()
     }
 
     /// Counts as user activity for the auto-lock timer.
     fn touch(&self) {
-        self.last_activity.set(tick());
-    }
-
-    fn timer(&self, id: usize, delay_ms: u64) {
-        let delay = delay_ms.clamp(1, u64::from(USER_TIMER_MAXIMUM)) as u32;
-        observe::emit(|| Event::TimerArmed {
-            timer: timer_name(id),
-            after: Duration::from_millis(u64::from(delay)),
-        });
-        unsafe { SetTimer(self.main.hwnd(), id, delay, None) };
-    }
-
-    fn kill_timer(&self, id: usize) {
-        unsafe { KillTimer(self.main.hwnd(), id) };
+        let p = self.platform();
+        self.ctrl.borrow_mut().touch(&p);
     }
 
     pub fn show_main(&self) {
@@ -365,7 +371,8 @@ impl App {
             input: "left click",
         });
         self.touch();
-        if self.vault.borrow().is_none() {
+        let has_vault = self.ctrl.borrow().has_vault();
+        if !has_vault {
             self.show_main();
         } else if visible(self.popup.hwnd()) {
             self.hide_popup();
@@ -403,18 +410,18 @@ impl App {
         if self.unlocking.get() {
             return;
         }
-        let Some(request) = self.vault.borrow().as_ref().map(Vault::unlock_request) else {
+        let Some(request) = self.ctrl.borrow().unlock_request() else {
             return;
         };
         let password: SecretBuf = get_secret(s.child(ID_MASTER));
         if password.is_empty() {
-            s.set_message("Enter your master password.", true);
+            s.set_message(ERR_ENTER_MASTER, true);
             return;
         }
         wipe_edit(s.child(ID_MASTER));
         self.unlocking.set(true);
         unsafe { EnableWindow(s.child(ID_OK), 0) };
-        s.set_message("Unlocking...", false);
+        s.set_message(MSG_UNLOCKING, false);
 
         let target = self.main.hwnd() as isize;
         let surface_is_popup = s.is_popup();
@@ -437,15 +444,12 @@ impl App {
         } else {
             &self.main
         };
-        let result = done.result.and_then(|key| {
-            let mut vault = self.vault.borrow_mut();
-            vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(key)
-        });
+        let result = self.ctrl.borrow_mut().finish_unlock(done.result);
         match result {
             Ok(()) => self.on_unlocked(),
-            Err(e) => {
+            Err(message) => {
                 unsafe { EnableWindow(s.child(ID_OK), 1) };
-                s.set_message(&e.to_string(), true);
+                s.set_message(&message, true);
                 if s.is_active() {
                     pages::focus(s.child(ID_MASTER));
                 }
@@ -454,81 +458,19 @@ impl App {
     }
 
     pub fn on_unlocked(&self) {
-        self.touch();
+        let p = self.platform();
+        self.ctrl.borrow_mut().on_unlocked(&p);
         tray::set_locked(self.main.hwnd(), false);
         self.main.goto(Page::List);
         self.popup.goto(Page::List);
-        self.arm_auto_lock();
-    }
-
-    fn arm_auto_lock(&self) {
-        let deadline = {
-            let vault = self.vault.borrow();
-            vault
-                .as_ref()
-                .and_then(|v| v.settings().ok())
-                .and_then(|s| s.auto_lock_deadline(self.last_activity.get()))
-        };
-        match deadline {
-            Some(at) => self.timer(TIMER_AUTOLOCK, at.saturating_sub(tick())),
-            None => self.kill_timer(TIMER_AUTOLOCK),
-        }
-    }
-
-    /// Activity only moves a timestamp. The timer rechecks it when it fires and
-    /// goes back to sleep if needed, so nothing polls in the meantime.
-    fn on_auto_lock_timer(&self) {
-        let deadline = {
-            let vault = self.vault.borrow();
-            vault
-                .as_ref()
-                .and_then(|v| v.settings().ok())
-                .and_then(|s| s.auto_lock_deadline(self.last_activity.get()))
-        };
-        match deadline {
-            Some(at) if tick() >= at => self.lock(),
-            Some(at) => {
-                observe::emit(|| Event::AutoLockPostponed {
-                    remaining: Duration::from_millis(at.saturating_sub(tick())),
-                });
-                self.arm_auto_lock();
-            }
-            None => self.arm_auto_lock(),
-        }
-    }
-
-    pub fn on_settings_applied(&self) {
-        self.kill_timer(TIMER_CACHE);
-        self.touch();
-        self.arm_auto_lock();
-    }
-
-    /// If another program is holding the clipboard, keeps retrying rather than
-    /// leaving a password behind.
-    fn clear_clipboard(&self) {
-        self.kill_timer(TIMER_CLIPBOARD);
-        if !self.clip_pending.get() {
-            return;
-        }
-        if clipboard::clear_if_ours(self.main.hwnd()) {
-            self.clip_pending.set(false);
-        } else {
-            self.timer(TIMER_CLIPBOARD, CLIPBOARD_RETRY_MS);
-        }
     }
 
     /// Locks immediately: keys and plaintext are wiped, and everything showing
     /// account data is torn down.
     pub fn lock(&self) {
-        if self.is_locked() {
+        let p = self.platform();
+        if !self.ctrl.borrow_mut().lock(&p) {
             return;
-        }
-        self.clear_clipboard();
-        if let Some(vault) = self.vault.borrow_mut().as_mut() {
-            vault.lock();
-        }
-        for id in [TIMER_AUTOLOCK, TIMER_CACHE, TIMER_FEEDBACK] {
-            self.kill_timer(id);
         }
         tray::set_locked(self.main.hwnd(), true);
         for s in [&self.main, &self.popup] {
@@ -539,61 +481,20 @@ impl App {
     }
 
     pub fn copy_password(&self, s: &Surface, account: AccountId) {
-        let owner = self.main.hwnd();
-        let now = tick();
-        let outcome = {
-            let mut vault = self.vault.borrow_mut();
-            let Some(vault) = vault.as_mut() else { return };
-            vault.with_password(&account, now, |plain| clipboard::copy_secret(owner, plain))
-        };
+        let p = self.platform();
+        let outcome = self.ctrl.borrow_mut().copy_password(&p, &account);
         match outcome {
-            Ok(Ok(())) => self.clip_pending.set(true),
-            Ok(Err(message)) => {
-                observe::emit(|| Event::Failed {
-                    during: "copying to the clipboard",
-                    error: message,
-                });
-                return s.set_status(message, true);
-            }
-            Err(e) => {
-                observe::emit(|| Event::Failed {
-                    during: "reading the password",
-                    error: e.kind(),
-                });
-                return s.set_status(&e.to_string(), true);
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => {
+                s.set_status(&status, false);
+                for each in [&self.main, &self.popup] {
+                    each.list.copied.set(None);
+                }
+                s.list.copied.set(Some(account));
+                list::bind(s);
             }
         }
-
-        let (deadline, clear_secs) = {
-            let vault = self.vault.borrow();
-            let v = vault.as_ref();
-            (
-                v.and_then(Vault::cache_deadline),
-                v.and_then(|v| v.settings().ok())
-                    .map_or(0, |s| s.clipboard_clear_secs),
-            )
-        };
-        match deadline {
-            Some(at) => self.timer(TIMER_CACHE, at.saturating_sub(now)),
-            None => self.kill_timer(TIMER_CACHE),
-        }
-        if clear_secs > 0 {
-            self.timer(TIMER_CLIPBOARD, u64::from(clear_secs) * 1000);
-            s.set_status(
-                &format!("Password copied. Clipboard clears in {clear_secs} s."),
-                false,
-            );
-        } else {
-            self.kill_timer(TIMER_CLIPBOARD);
-            s.set_status("Password copied.", false);
-        }
-
-        for each in [&self.main, &self.popup] {
-            each.list.copied.set(None);
-        }
-        s.list.copied.set(Some(account));
-        list::bind(s);
-        self.timer(TIMER_FEEDBACK, u64::from(FEEDBACK_MS));
     }
 
     /// Re-reads account data into any visible list, keeping its search text.
@@ -607,54 +508,37 @@ impl App {
     }
 
     fn on_timer(&self, id: usize) {
-        observe::emit(|| Event::TimerFired {
-            timer: timer_name(id),
-        });
-        match id {
-            TIMER_AUTOLOCK => self.on_auto_lock_timer(),
-            TIMER_CACHE => {
-                self.kill_timer(TIMER_CACHE);
-                let now = tick();
-                let remaining = {
-                    let mut vault = self.vault.borrow_mut();
-                    vault.as_mut().and_then(|v| {
-                        if v.purge_cache(now) {
-                            v.cache_deadline()
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(at) = remaining {
-                    self.timer(TIMER_CACHE, at.saturating_sub(now));
+        let Some(timer) = timer_from_id(id) else {
+            return;
+        };
+        let p = self.platform();
+        let effect = self.ctrl.borrow_mut().on_timer(&p, timer);
+        match effect {
+            TimerEffect::None => {}
+            TimerEffect::Locked => {
+                tray::set_locked(self.main.hwnd(), true);
+                for s in [&self.main, &self.popup] {
+                    s.list.copied.set(None);
+                    s.list.ids.borrow_mut().clear();
+                    s.goto(Page::Unlock);
                 }
             }
-            TIMER_CLIPBOARD => {
-                self.clear_clipboard();
+            TimerEffect::ClipboardCleared => {
                 for s in [&self.main, &self.popup] {
                     s.set_status("", false);
                 }
             }
-            TIMER_FEEDBACK => {
-                self.kill_timer(TIMER_FEEDBACK);
-                let clear_pending = self.clip_pending.get()
-                    && self
-                        .vault
-                        .borrow()
-                        .as_ref()
-                        .and_then(|v| v.settings().ok())
-                        .is_some_and(|s| s.clipboard_clear_secs > 0);
+            TimerEffect::FeedbackExpired { keep_status } => {
                 for s in [&self.main, &self.popup] {
                     s.list.copied.set(None);
                     if s.page.get() == Page::List {
                         list::bind(s);
-                        if !clear_pending {
+                        if !keep_status {
                             s.set_status("", false);
                         }
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -665,17 +549,8 @@ impl App {
 
     /// Runs on quit and at Windows session end.
     fn shutdown(&self) {
-        // The retry timer won't outlive the app, so this is the last chance to
-        // take a password off the clipboard. Each attempt waits about 250 ms.
-        for _ in 0..SHUTDOWN_CLIPBOARD_ATTEMPTS {
-            self.clear_clipboard();
-            if !self.clip_pending.get() {
-                break;
-            }
-        }
-        if let Some(vault) = self.vault.borrow_mut().as_mut() {
-            vault.lock();
-        }
+        let p = self.platform();
+        self.ctrl.borrow_mut().shutdown(&p);
         self.main.wipe_secret_fields();
         self.popup.wipe_secret_fields();
         tray::remove(self.main.hwnd());
@@ -684,11 +559,7 @@ impl App {
     }
 
     fn ui_prefs(&self) -> UiPrefs {
-        self.vault
-            .borrow()
-            .as_ref()
-            .map(Vault::ui_prefs)
-            .unwrap_or_default()
+        self.ctrl.borrow().ui_prefs()
     }
 
     /// Re-applies the theme, after the setting or the system's own one changed.
@@ -1044,7 +915,7 @@ fn instance_tag(path: &std::path::Path) -> String {
 }
 
 pub fn run() {
-    let options = Options::from_args();
+    let options = options::from_args();
     let path = options.vault;
     let start_in_tray = options.start_in_tray;
     let tag = instance_tag(&path);
@@ -1102,12 +973,10 @@ pub fn run() {
 
     let state: &'static App = Box::leak(Box::new(App {
         path,
-        vault: RefCell::new(vault),
+        ctrl: RefCell::new(Controller::new(vault, tick())),
         theme: RefCell::new(Theme::new(theme_choice)),
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
-        last_activity: Cell::new(tick()),
-        clip_pending: Cell::new(false),
         unlocking: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
@@ -1144,9 +1013,7 @@ pub fn run() {
         );
     }
 
-    state
-        .main
-        .goto(if has_vault { Page::Unlock } else { Page::Setup });
+    state.main.goto(Page::initial(has_vault));
     state.popup.goto(Page::Unlock);
     tray::add(state.main.hwnd(), WM_APP_TRAY, true);
     MAIN_WINDOW.store(state.main.hwnd() as isize, Ordering::Release);

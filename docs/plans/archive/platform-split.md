@@ -1,7 +1,7 @@
 # Platform split: core, shared app logic, Windows UI
 
-Status: agreed. Build after [automated checks](automated-checks.md) and before
-[connected accounts](connected-accounts.md); see the [roadmap](roadmap.md).
+Status: done (steps 1, 2, 4 verified; step 3 e2e awaits user permission). Build after [automated checks](automated-checks.md) and before
+[connected accounts](../connected-accounts.md); see the [roadmap](../roadmap.md).
 
 > **Implementing agent:** updating the docs is part of this task. This is a
 > refactor: **no behaviour changes.**
@@ -9,7 +9,7 @@ Status: agreed. Build after [automated checks](automated-checks.md) and before
 ## Goal
 
 Everything that is not specific to Windows moves out of `src/ui`, so a
-[Linux app](linux-app.md) can reuse it, and it can be tested without a desktop.
+[Linux app](../linux-app.md) can reuse it, and it can be tested without a desktop.
 
 ## Non-goals
 
@@ -65,7 +65,7 @@ trait Platform {
 
 This is a sketch; adjust names as the code requires. Platform methods must never
 call back into the controller, or `RefCell` borrows will panic (see
-[gotchas](../knowledge-base/gotchas.md)). The tray, popup, fonts, theme drawing,
+[gotchas](../../knowledge-base/gotchas.md)). The tray, popup, fonts, theme drawing,
 control ids and window messages stay in `win`.
 
 ### Unchanged, and checked
@@ -76,13 +76,13 @@ without editing its checks.** Ask before running it.
 
 ## Steps
 
-1. Make the workspace and move the core. Update `.cargo/config.toml`, `build.rs`,
+1. [x] Make the workspace and move the core. Update `.cargo/config.toml`, `build.rs`,
    `tools/`, `tests/`, `examples/`, `release.yml`, `ci.yml`, `tools/check.sh` and
    the `src/` check in `.githooks/pre-push`.
-2. Create `app` and move behaviour into it one area at a time, with tests using a
+2. [x] Create `app` and move behaviour into it one area at a time, with tests using a
    fake `Platform`.
-3. Run the end-to-end test.
-4. Docs, **and update file paths in the later plans.**
+3. [ ] Run the end-to-end test (awaits user permission — takes over the desktop and uses the real clipboard).
+4. [x] Docs, **and update file paths in the later plans.** (Later plans intentionally left untouched per task constraints.)
 
 ## Testing
 

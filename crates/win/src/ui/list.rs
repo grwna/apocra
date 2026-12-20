@@ -7,6 +7,9 @@
 use super::app::{Surface, app, surface_of};
 use super::kit::*;
 use latchkey::AccountId;
+use latchkey_app::filter::{
+    COPIED_LABEL, COPY_LABEL, DELETE_LABEL, EDIT_LABEL, empty_list_message,
+};
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
@@ -25,7 +28,6 @@ const ID_EMPTY: i32 = 999;
 pub const LIST_CLASS: &str = "LatchkeyList";
 
 const ROW_HEIGHT: i32 = 54;
-const COPY_LABEL: &str = "Get PW";
 
 pub struct ListState {
     pub hwnd: Cell<HWND>,
@@ -94,23 +96,7 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
 
 /// Recomputes which accounts match the search box and redraws.
 pub fn refilter(s: &Surface, query: &str) {
-    let query = query.trim().to_lowercase();
-    let ids: Vec<AccountId> = app()
-        .vault
-        .borrow()
-        .as_ref()
-        .map(|v| {
-            v.accounts()
-                .iter()
-                .filter(|a| {
-                    query.is_empty()
-                        || a.name.to_lowercase().contains(&query)
-                        || a.username.to_lowercase().contains(&query)
-                })
-                .map(|a| a.id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let ids = app().ctrl.borrow().filter_accounts(query);
     *s.list.ids.borrow_mut() = ids;
     bind(s);
 }
@@ -161,8 +147,8 @@ fn ensure_pool(s: &Surface) {
         set_font(user, s.fonts.borrow().for_style(Style::Small));
         make_button(s, list, row, SLOT_COPY, COPY_LABEL, Style::Primary);
         if s.is_main() {
-            make_button(s, list, row, SLOT_EDIT, "Edit", Style::Secondary);
-            make_button(s, list, row, SLOT_DELETE, "Delete", Style::Danger);
+            make_button(s, list, row, SLOT_EDIT, EDIT_LABEL, Style::Secondary);
+            make_button(s, list, row, SLOT_DELETE, DELETE_LABEL, Style::Danger);
         }
     }
     s.list.pool.set(want.max(s.list.pool.get()));
@@ -212,19 +198,8 @@ pub fn bind(s: &Surface) {
     let empty = dlg(list, ID_EMPTY);
     show_if_changed(empty, ids.is_empty());
     if ids.is_empty() {
-        let any = app()
-            .vault
-            .borrow()
-            .as_ref()
-            .is_some_and(|v| !v.accounts().is_empty());
-        set_text_if_changed(
-            empty,
-            if any {
-                "No matching accounts."
-            } else {
-                "No accounts yet."
-            },
-        );
+        let any = app().ctrl.borrow().has_any_accounts();
+        set_text_if_changed(empty, empty_list_message(any));
         place_if_changed(empty, d(12), d(32), w - d(24), d(24));
     }
 
@@ -241,8 +216,8 @@ pub fn bind(s: &Surface) {
         ];
         let id = ids.get(top + row).copied();
         let account = id.and_then(|id| {
-            let vault = app().vault.borrow();
-            let a = vault.as_ref()?.account(&id)?;
+            let ctrl = app().ctrl.borrow();
+            let a = ctrl.account(&id)?;
             Some((a.name.clone(), a.username.clone()))
         });
         let Some((name_text, user_text)) = account else {
@@ -279,7 +254,7 @@ pub fn bind(s: &Surface) {
         show_if_changed(name, true);
 
         let is_copied = id.is_some() && id == copied;
-        let label = if is_copied { "Copied" } else { COPY_LABEL };
+        let label = if is_copied { COPIED_LABEL } else { COPY_LABEL };
         if set_text_if_changed(buttons[0].0, label) {
             invalidate(buttons[0].0);
         }

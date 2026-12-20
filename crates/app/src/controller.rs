@@ -1,0 +1,403 @@
+//! Platform-independent application controller owning the [`Vault`].
+
+use crate::filter::filter_accounts;
+use crate::platform::{
+    CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer,
+};
+use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_status};
+use latchkey::observe::{self, Event};
+use latchkey::vault::{UnlockRequest, VaultKey};
+use latchkey::{Account, AccountId, Error, Result as CoreResult, Settings, UiPrefs, Vault};
+use std::path::Path;
+use std::time::Duration;
+
+/// Result of attempting to copy an account's password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Copied { status: String },
+    Failed { message: String },
+    NoVault,
+}
+
+/// UI follow-up required after [`Controller::on_timer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerEffect {
+    None,
+    /// The vault locked because the auto-lock deadline expired.
+    Locked,
+    /// The clipboard-clear timer ran (cleared or rescheduled on busy).
+    ClipboardCleared,
+    /// The button feedback timer expired.
+    FeedbackExpired {
+        keep_status: bool,
+    },
+}
+
+fn report_failure(during: &'static str, error: &Error) {
+    observe::emit(|| Event::Failed {
+        during,
+        error: error.kind(),
+    });
+}
+
+/// Owns the vault and coordinates locking, timers, clipboard and form actions.
+pub struct Controller {
+    vault: Option<Vault>,
+    last_activity: u64,
+    /// A copied password may still be on the clipboard.
+    clip_pending: bool,
+}
+
+impl Controller {
+    pub fn new(vault: Option<Vault>, now_ms: u64) -> Self {
+        Self {
+            vault,
+            last_activity: now_ms,
+            clip_pending: false,
+        }
+    }
+
+    pub fn has_vault(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.vault.as_ref().is_none_or(Vault::is_locked)
+    }
+
+    pub fn is_clip_pending(&self) -> bool {
+        self.clip_pending
+    }
+
+    pub fn last_activity(&self) -> u64 {
+        self.last_activity
+    }
+
+    /// Counts as deliberate user activity for the auto-lock timer.
+    pub fn touch(&mut self, platform: &dyn Platform) {
+        self.last_activity = platform.now_ms();
+    }
+
+    pub fn settings(&self) -> Option<Settings> {
+        self.vault.as_ref().and_then(|v| v.settings().ok())
+    }
+
+    pub fn ui_prefs(&self) -> UiPrefs {
+        self.vault.as_ref().map(Vault::ui_prefs).unwrap_or_default()
+    }
+
+    pub fn account(&self, id: &AccountId) -> Option<&Account> {
+        self.vault.as_ref()?.account(id)
+    }
+
+    pub fn accounts(&self) -> &[Account] {
+        self.vault.as_ref().map_or(&[], Vault::accounts)
+    }
+
+    pub fn has_any_accounts(&self) -> bool {
+        !self.accounts().is_empty()
+    }
+
+    pub fn filter_accounts(&self, query: &str) -> Vec<AccountId> {
+        filter_accounts(self.accounts(), query)
+    }
+
+    pub fn unlock_request(&self) -> Option<UnlockRequest> {
+        self.vault.as_ref().map(Vault::unlock_request)
+    }
+
+    /// Completes an asynchronous unlock started from [`Self::unlock_request`].
+    pub fn finish_unlock(&mut self, key: CoreResult<VaultKey>) -> Result<(), String> {
+        key.and_then(|k| self.vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(k))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Records activity and arms auto-lock after unlocking or creating a vault.
+    pub fn on_unlocked(&mut self, platform: &dyn Platform) {
+        self.touch(platform);
+        self.arm_auto_lock(platform);
+    }
+
+    fn arm_timer(platform: &dyn Platform, timer: Timer, delay_ms: u64) {
+        platform.set_timer(timer, Duration::from_millis(delay_ms.max(1)));
+    }
+
+    fn auto_lock_deadline(&self) -> Option<u64> {
+        self.settings()
+            .and_then(|s| s.auto_lock_deadline(self.last_activity))
+    }
+
+    pub fn arm_auto_lock(&self, platform: &dyn Platform) {
+        match self.auto_lock_deadline() {
+            Some(at) => Self::arm_timer(
+                platform,
+                Timer::AutoLock,
+                at.saturating_sub(platform.now_ms()),
+            ),
+            None => platform.cancel_timer(Timer::AutoLock),
+        }
+    }
+
+    fn on_auto_lock_timer(&mut self, platform: &dyn Platform) -> TimerEffect {
+        let now = platform.now_ms();
+        match self.auto_lock_deadline() {
+            Some(at) if now >= at => {
+                self.lock(platform);
+                TimerEffect::Locked
+            }
+            Some(at) => {
+                let remaining = Duration::from_millis(at.saturating_sub(now));
+                observe::emit(|| Event::AutoLockPostponed { remaining });
+                Self::arm_timer(platform, Timer::AutoLock, remaining.as_millis() as u64);
+                TimerEffect::None
+            }
+            None => {
+                platform.cancel_timer(Timer::AutoLock);
+                TimerEffect::None
+            }
+        }
+    }
+
+    pub fn on_settings_applied(&mut self, platform: &dyn Platform) {
+        platform.cancel_timer(Timer::Cache);
+        self.touch(platform);
+        self.arm_auto_lock(platform);
+    }
+
+    /// If another program is holding the clipboard, keeps retrying rather than
+    /// leaving a password behind.
+    pub fn clear_clipboard(&mut self, platform: &dyn Platform) {
+        platform.cancel_timer(Timer::Clipboard);
+        if !self.clip_pending {
+            return;
+        }
+        match platform.clear_clipboard_if_ours() {
+            Cleared::Done => self.clip_pending = false,
+            Cleared::Busy => Self::arm_timer(platform, Timer::Clipboard, CLIPBOARD_RETRY_MS),
+        }
+    }
+
+    /// Locks immediately: keys and plaintext are wiped, clipboard is cleared if
+    /// ours, and active timers are cancelled. Returns `true` if a lock occurred.
+    pub fn lock(&mut self, platform: &dyn Platform) -> bool {
+        if self.is_locked() {
+            return false;
+        }
+        self.clear_clipboard(platform);
+        if let Some(vault) = self.vault.as_mut() {
+            vault.lock();
+        }
+        for timer in [Timer::AutoLock, Timer::Cache, Timer::Feedback] {
+            platform.cancel_timer(timer);
+        }
+        true
+    }
+
+    /// Decrypts (or hits cache) and copies the account's password, arming the
+    /// cache, clipboard-clear and button-feedback timers.
+    pub fn copy_password(&mut self, platform: &dyn Platform, account: &AccountId) -> CopyOutcome {
+        let now = platform.now_ms();
+        let outcome = {
+            let Some(vault) = self.vault.as_mut() else {
+                return CopyOutcome::NoVault;
+            };
+            vault.with_password(account, now, |plain| platform.copy_secret(plain))
+        };
+        match outcome {
+            Ok(Ok(())) => self.clip_pending = true,
+            Ok(Err(message)) => {
+                observe::emit(|| Event::Failed {
+                    during: "copying to the clipboard",
+                    error: message,
+                });
+                return CopyOutcome::Failed {
+                    message: message.to_owned(),
+                };
+            }
+            Err(e) => {
+                report_failure("reading the password", &e);
+                return CopyOutcome::Failed {
+                    message: e.to_string(),
+                };
+            }
+        }
+
+        let (deadline, clear_secs) = {
+            let v = self.vault.as_ref();
+            (
+                v.and_then(Vault::cache_deadline),
+                v.and_then(|v| v.settings().ok())
+                    .map_or(0, |s| s.clipboard_clear_secs),
+            )
+        };
+        match deadline {
+            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
+            None => platform.cancel_timer(Timer::Cache),
+        }
+        if clear_secs > 0 {
+            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
+        } else {
+            platform.cancel_timer(Timer::Clipboard);
+        }
+        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
+
+        CopyOutcome::Copied {
+            status: copied_status(clear_secs),
+        }
+    }
+
+    /// Handles a timer firing from the host event loop.
+    pub fn on_timer(&mut self, platform: &dyn Platform, timer: Timer) -> TimerEffect {
+        observe::emit(|| Event::TimerFired {
+            timer: timer.name(),
+        });
+        match timer {
+            Timer::AutoLock => self.on_auto_lock_timer(platform),
+            Timer::Cache => {
+                platform.cancel_timer(Timer::Cache);
+                let now = platform.now_ms();
+                let remaining = self.vault.as_mut().and_then(|v| {
+                    if v.purge_cache(now) {
+                        v.cache_deadline()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(at) = remaining {
+                    Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now));
+                }
+                TimerEffect::None
+            }
+            Timer::Clipboard => {
+                self.clear_clipboard(platform);
+                TimerEffect::ClipboardCleared
+            }
+            Timer::Feedback => {
+                platform.cancel_timer(Timer::Feedback);
+                let keep_status = self.clip_pending
+                    && self.settings().is_some_and(|s| s.clipboard_clear_secs > 0);
+                TimerEffect::FeedbackExpired { keep_status }
+            }
+        }
+    }
+
+    /// Best-effort clipboard clear and vault lock during quit or session end.
+    pub fn shutdown(&mut self, platform: &dyn Platform) {
+        // The retry timer won't outlive the app, so this is the last chance to
+        // take a password off the clipboard.
+        for _ in 0..SHUTDOWN_CLIPBOARD_ATTEMPTS {
+            self.clear_clipboard(platform);
+            if !self.clip_pending {
+                break;
+            }
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            vault.lock();
+        }
+    }
+
+    pub fn create_vault(
+        &mut self,
+        path: &Path,
+        master: &[u8],
+        confirm: &[u8],
+    ) -> Result<(), String> {
+        check_passwords_match(master, confirm).map_err(str::to_owned)?;
+        match Vault::create(path, master) {
+            Ok(vault) => {
+                self.vault = Some(vault);
+                Ok(())
+            }
+            Err(e) => {
+                report_failure("creating the vault", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn save_account(
+        &mut self,
+        account: Option<AccountId>,
+        name: &str,
+        username: &str,
+        password: &[u8],
+    ) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        let result = match account {
+            None => vault.add_account(name, username, password).map(|_| ()),
+            Some(id) => {
+                let new_password = (!password.is_empty()).then_some(password);
+                vault.update_account(&id, name, username, new_password)
+            }
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                report_failure("saving the account", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn delete_account(&mut self, account: &AccountId) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.delete_account(account) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                report_failure("deleting the account", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn change_master(
+        &mut self,
+        current: &[u8],
+        new: &[u8],
+        confirm: &[u8],
+    ) -> Result<bool, String> {
+        check_passwords_match(new, confirm).map_err(str::to_owned)?;
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.change_master(current, new) {
+            Ok(()) => Ok(true),
+            Err(Error::WrongPassword) => Err(ERR_WRONG_CURRENT_MASTER.to_owned()),
+            Err(e) => {
+                report_failure("changing the master password", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn set_settings(
+        &mut self,
+        settings: Settings,
+        platform: &dyn Platform,
+    ) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.set_settings(settings) {
+            Ok(()) => {
+                self.on_settings_applied(platform);
+                Ok(true)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn set_ui_prefs(&mut self, prefs: UiPrefs) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.set_ui_prefs(prefs) {
+            Ok(()) => Ok(true),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}

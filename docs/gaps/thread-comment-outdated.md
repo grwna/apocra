@@ -4,7 +4,7 @@
 unlock. Debug mode also has a log writer thread, and Windows calls the console
 handler on its own thread.
 
-**Where.** `src/ui/mod.rs`.
+**Where.** `crates/win/src/ui/mod.rs`.
 
 **Evidence.** Confirmed by reading the code.
 

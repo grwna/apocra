@@ -2,8 +2,8 @@
 
 **What.** The page is a single non-scrolling column.
 
-**Where.** `Page::Settings` in `Surface::layout` (`src/ui/pages.rs`); minimum
-window 560×600 in `WM_GETMINMAXINFO` (`src/ui/app.rs`).
+**Where.** `Page::Settings` in `Surface::layout` (`crates/win/src/ui/pages.rs`);
+minimum window 560×600 in `WM_GETMINMAXINFO` (`crates/win/src/ui/app.rs`).
 
 **Evidence.** Estimated from the layout constants, not measured on screen: the
 page needs about 473 px of roughly 560 px of client height at 96 DPI, and a row

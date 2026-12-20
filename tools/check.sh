@@ -62,7 +62,7 @@ case "$1" in
     require_windows_toolchain
     step cargo fmt --check
     step cargo clippy --all-targets -- -D warnings
-    step cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+    step cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
     step cargo test --locked
     step cargo win --locked
     ;;

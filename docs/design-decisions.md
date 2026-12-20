@@ -12,10 +12,14 @@ no idle CPU. Native password fields also refuse to give their text to other
 processes. **Cost:** Windows-only UI, `unsafe` FFI, and hand-written layout, theme
 and DPI handling.
 
-### Portable core, separate front end
+### Portable core and shared app logic, separate front end
 Everything that touches secrets builds and tests on Linux without a Windows
-machine. **Cost:** the boundary must be respected; UI concerns stay out of the
-core.
+machine. Platform-independent UI behaviour (`Controller`, timers, clipboard
+orchestration, navigation, filtering, presets, CLI parsing) lives in
+`crates/app` behind a narrow `Platform` trait so future front ends can reuse it
+and it can be tested with a fake clock and clipboard. **Cost:** the boundary
+must be respected; UI toolkit concerns stay out of `core` and `app`, and
+`Platform` methods must never call back into `Controller`.
 
 ### SQLite, bundled
 Crash-safe writes matter most in a password manager. `synchronous = FULL` for

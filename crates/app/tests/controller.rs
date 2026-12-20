@@ -1,0 +1,494 @@
+use latchkey::{CloseAction, Settings, ThemeChoice, UiPrefs, Vault};
+use latchkey_app::filter::{RowButton, empty_list_message, filter_accounts};
+use latchkey_app::presets::{
+    CACHE_PRESETS, CLIP_PRESETS, CLOSE_PRESETS, LOCK_PRESETS, THEME_PRESETS, close_action_from_id,
+    close_action_to_id, custom_seconds_label, theme_from_id, theme_to_id,
+};
+use latchkey_app::text::{ERR_PASSWORDS_MISMATCH, copied_status, delete_confirm_message};
+use latchkey_app::{
+    BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyOutcome, FEEDBACK_MS, Options, Page,
+    Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer, TimerEffect,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("latchkey-app-test-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn vault_path(&self) -> PathBuf {
+        self.0.join("vault.db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct FakePlatform {
+    now: Cell<u64>,
+    timers: RefCell<BTreeMap<Timer, Duration>>,
+    cancelled: RefCell<Vec<Timer>>,
+    copied: RefCell<Vec<Vec<u8>>>,
+    copy_result: Cell<Result<(), &'static str>>,
+    clear_result: Cell<Cleared>,
+    clear_calls: Cell<u32>,
+}
+
+impl FakePlatform {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            now: Cell::new(now_ms),
+            timers: RefCell::new(BTreeMap::new()),
+            cancelled: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+            copy_result: Cell::new(Ok(())),
+            clear_result: Cell::new(Cleared::Done),
+            clear_calls: Cell::new(0),
+        }
+    }
+
+    fn advance(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
+
+    fn timer(&self, t: Timer) -> Option<Duration> {
+        self.timers.borrow().get(&t).copied()
+    }
+
+    fn clear_log(&self) {
+        self.cancelled.borrow_mut().clear();
+    }
+}
+
+impl Platform for FakePlatform {
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+
+    fn set_timer(&self, timer: Timer, after: Duration) {
+        self.timers.borrow_mut().insert(timer, after);
+    }
+
+    fn cancel_timer(&self, timer: Timer) {
+        self.timers.borrow_mut().remove(&timer);
+        self.cancelled.borrow_mut().push(timer);
+    }
+
+    fn copy_secret(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        match self.copy_result.get() {
+            Ok(()) => {
+                self.copied.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn clear_clipboard_if_ours(&self) -> Cleared {
+        self.clear_calls.set(self.clear_calls.get() + 1);
+        self.clear_result.get()
+    }
+}
+
+fn make_controller(dir: &TempDir, p: &FakePlatform) -> Controller {
+    let mut ctrl = Controller::new(None, p.now_ms());
+    ctrl.create_vault(&dir.vault_path(), b"correct-horse", b"correct-horse")
+        .expect("create vault");
+    ctrl.on_unlocked(p);
+    ctrl
+}
+
+#[test]
+fn auto_lock_arms_postpones_and_locks_on_deadline() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+
+    assert_eq!(p.timer(Timer::AutoLock), Some(Duration::from_secs(300)));
+    assert!(!ctrl.is_locked());
+
+    // User interacts after 200 s; timer fires at original 300 s and postpones.
+    p.advance(200_000);
+    ctrl.touch(&p);
+    p.advance(100_000);
+    let effect = ctrl.on_timer(&p, Timer::AutoLock);
+    assert_eq!(effect, TimerEffect::None);
+    assert!(!ctrl.is_locked());
+    assert_eq!(p.timer(Timer::AutoLock), Some(Duration::from_secs(200)));
+
+    // Remaining 200 s passes with no activity.
+    p.advance(200_000);
+    let effect = ctrl.on_timer(&p, Timer::AutoLock);
+    assert_eq!(effect, TimerEffect::Locked);
+    assert!(ctrl.is_locked());
+    assert_eq!(p.timer(Timer::AutoLock), None);
+}
+
+#[test]
+fn auto_lock_fires_after_sleep_clock_jump() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(10_000);
+    let mut ctrl = make_controller(&dir, &p);
+
+    // Simulate machine sleep jumping well past the 5 minute deadline.
+    p.advance(3_600_000);
+    assert_eq!(ctrl.on_timer(&p, Timer::AutoLock), TimerEffect::Locked);
+    assert!(ctrl.is_locked());
+}
+
+#[test]
+fn auto_lock_never_cancels_timer() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+
+    let never = Settings {
+        auto_lock_secs: 0,
+        ..Settings::default()
+    };
+    assert_eq!(ctrl.set_settings(never, &p), Ok(true));
+    assert_eq!(p.timer(Timer::AutoLock), None);
+    assert_eq!(ctrl.on_timer(&p, Timer::AutoLock), TimerEffect::None);
+    assert!(!ctrl.is_locked());
+}
+
+#[test]
+fn copy_password_arms_timers_and_feedback_respects_pending_clear() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(5_000);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.save_account(None, "GitHub", "octocat", b"s3cr3t")
+        .expect("add account");
+    let id = ctrl.accounts()[0].id;
+
+    let outcome = ctrl.copy_password(&p, &id);
+    assert_eq!(
+        outcome,
+        CopyOutcome::Copied {
+            status: "Password copied. Clipboard clears in 30 s.".to_owned(),
+        }
+    );
+    assert_eq!(p.copied.borrow().as_slice(), &[b"s3cr3t".to_vec()]);
+    assert!(ctrl.is_clip_pending());
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+    assert_eq!(p.timer(Timer::Clipboard), Some(Duration::from_secs(30)));
+    assert_eq!(
+        p.timer(Timer::Feedback),
+        Some(Duration::from_millis(FEEDBACK_MS))
+    );
+
+    // Feedback expires while clipboard clear is still pending -> keep status.
+    assert_eq!(
+        ctrl.on_timer(&p, Timer::Feedback),
+        TimerEffect::FeedbackExpired { keep_status: true }
+    );
+
+    // Clipboard clear fires -> clears and drops clip_pending.
+    assert_eq!(
+        ctrl.on_timer(&p, Timer::Clipboard),
+        TimerEffect::ClipboardCleared
+    );
+    assert!(!ctrl.is_clip_pending());
+    assert_eq!(p.clear_calls.get(), 1);
+}
+
+#[test]
+fn copy_password_with_clear_never_drops_status_on_feedback_expiry() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.set_settings(
+        Settings {
+            plaintext_cache_secs: 0,
+            auto_lock_secs: 300,
+            clipboard_clear_secs: 0,
+        },
+        &p,
+    )
+    .expect("set settings");
+    ctrl.save_account(None, "Mail", "me@example.com", b"pw")
+        .expect("add");
+    let id = ctrl.accounts()[0].id;
+
+    assert_eq!(
+        ctrl.copy_password(&p, &id),
+        CopyOutcome::Copied {
+            status: "Password copied.".to_owned(),
+        }
+    );
+    assert_eq!(p.timer(Timer::Cache), None);
+    assert_eq!(p.timer(Timer::Clipboard), None);
+    assert_eq!(
+        ctrl.on_timer(&p, Timer::Feedback),
+        TimerEffect::FeedbackExpired { keep_status: false }
+    );
+}
+
+#[test]
+fn copy_password_failure_does_not_arm_timers_or_mark_pending() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.save_account(None, "Bank", "", b"pw").expect("add");
+    let id = ctrl.accounts()[0].id;
+
+    p.copy_result.set(Err("Clipboard busy"));
+    let outcome = ctrl.copy_password(&p, &id);
+    assert_eq!(
+        outcome,
+        CopyOutcome::Failed {
+            message: "Clipboard busy".to_owned(),
+        }
+    );
+    assert!(!ctrl.is_clip_pending());
+    assert_eq!(p.timer(Timer::Clipboard), None);
+    assert_eq!(p.timer(Timer::Feedback), None);
+}
+
+#[test]
+fn clipboard_busy_retries_and_shutdown_bounds_attempts() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.save_account(None, "Site", "", b"pw").expect("add");
+    let id = ctrl.accounts()[0].id;
+    ctrl.copy_password(&p, &id);
+
+    p.clear_result.set(Cleared::Busy);
+    assert_eq!(
+        ctrl.on_timer(&p, Timer::Clipboard),
+        TimerEffect::ClipboardCleared
+    );
+    assert!(ctrl.is_clip_pending());
+    assert_eq!(
+        p.timer(Timer::Clipboard),
+        Some(Duration::from_millis(CLIPBOARD_RETRY_MS))
+    );
+
+    // Shutdown retries up to SHUTDOWN_CLIPBOARD_ATTEMPTS and still locks.
+    p.clear_calls.set(0);
+    ctrl.shutdown(&p);
+    assert_eq!(p.clear_calls.get(), SHUTDOWN_CLIPBOARD_ATTEMPTS);
+    assert!(ctrl.is_locked());
+}
+
+#[test]
+fn cache_timer_purges_and_rearms_when_not_yet_expired() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.save_account(None, "Site", "", b"pw").expect("add");
+    let id = ctrl.accounts()[0].id;
+    ctrl.copy_password(&p, &id);
+
+    // Fire early (3 s into a 5 s cache TTL) -> re-arms for 2 s.
+    p.advance(3_000);
+    assert_eq!(ctrl.on_timer(&p, Timer::Cache), TimerEffect::None);
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(2)));
+
+    // Fire after expiry -> cancels timer and does not re-arm.
+    p.advance(2_000);
+    assert_eq!(ctrl.on_timer(&p, Timer::Cache), TimerEffect::None);
+    assert_eq!(p.timer(Timer::Cache), None);
+}
+
+#[test]
+fn lock_tears_down_timers_clipboard_and_is_idempotent() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.save_account(None, "Site", "", b"pw").expect("add");
+    let id = ctrl.accounts()[0].id;
+    ctrl.copy_password(&p, &id);
+    p.clear_log();
+
+    assert!(ctrl.lock(&p));
+    assert!(ctrl.is_locked());
+    assert!(!ctrl.is_clip_pending());
+    assert_eq!(p.clear_calls.get(), 1);
+    assert_eq!(p.timer(Timer::AutoLock), None);
+    assert_eq!(p.timer(Timer::Cache), None);
+    assert_eq!(p.timer(Timer::Clipboard), None);
+    assert_eq!(p.timer(Timer::Feedback), None);
+
+    // Repeating lock is a no-op.
+    assert!(!ctrl.lock(&p));
+    assert_eq!(p.clear_calls.get(), 1);
+}
+
+#[test]
+fn search_filtering_matches_name_and_username_case_insensitively() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.save_account(None, "GitHub", "Alice@Example.com", b"pw1")
+        .expect("add 1");
+    ctrl.save_account(None, "GitLab", "bob", b"pw2")
+        .expect("add 2");
+    ctrl.save_account(None, "Notes", "", b"pw3").expect("add 3");
+
+    let all = ctrl.accounts();
+    assert_eq!(filter_accounts(all, "").len(), 3);
+    assert_eq!(filter_accounts(all, "  git  ").len(), 2);
+    assert_eq!(filter_accounts(all, "ALICE").len(), 1);
+    assert_eq!(filter_accounts(all, "notes").len(), 1);
+    assert_eq!(filter_accounts(all, "missing").len(), 0);
+    assert_eq!(empty_list_message(false), "No accounts yet.");
+    assert_eq!(empty_list_message(true), "No matching accounts.");
+}
+
+#[test]
+fn form_validation_and_actions_match_expected_messages() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = Controller::new(None, p.now_ms());
+
+    assert_eq!(
+        ctrl.create_vault(&dir.vault_path(), b"one-two-3", b"different"),
+        Err(ERR_PASSWORDS_MISMATCH.to_owned())
+    );
+    assert!(!ctrl.has_vault());
+
+    ctrl.create_vault(&dir.vault_path(), b"master-pass", b"master-pass")
+        .expect("create");
+    assert!(ctrl.has_vault());
+    assert!(!ctrl.is_locked());
+
+    assert_eq!(ctrl.save_account(None, "Acme", "user", b"pw1"), Ok(true));
+    let id = ctrl.accounts()[0].id;
+
+    // Blank password on edit keeps the existing password.
+    assert_eq!(
+        ctrl.save_account(Some(id), "Acme Renamed", "user2", b""),
+        Ok(true)
+    );
+    assert_eq!(ctrl.account(&id).unwrap().name.as_str(), "Acme Renamed");
+    assert_eq!(ctrl.account(&id).unwrap().username.as_str(), "user2");
+    let copied = ctrl.copy_password(&p, &id);
+    assert!(matches!(copied, CopyOutcome::Copied { .. }));
+    assert_eq!(
+        p.copied.borrow().last().map(Vec::as_slice),
+        Some(b"pw1".as_slice())
+    );
+
+    assert_eq!(ctrl.delete_account(&id), Ok(true));
+    assert!(ctrl.accounts().is_empty());
+
+    // Change master mismatch check before invoking KDF.
+    assert_eq!(
+        ctrl.change_master(b"master-pass", b"new-pass-1", b"new-pass-2"),
+        Err(ERR_PASSWORDS_MISMATCH.to_owned())
+    );
+
+    // UI prefs persist and reopen cleanly.
+    let prefs = UiPrefs {
+        theme: ThemeChoice::Dark,
+        close_action: CloseAction::Quit,
+    };
+    assert_eq!(ctrl.set_ui_prefs(prefs), Ok(true));
+    assert_eq!(ctrl.ui_prefs(), prefs);
+    drop(ctrl);
+    let reopened = Vault::open(&dir.vault_path()).expect("reopen");
+    assert_eq!(reopened.ui_prefs(), prefs);
+}
+
+#[test]
+fn page_navigation_and_labels() {
+    assert_eq!(Page::initial(false), Page::Setup);
+    assert_eq!(Page::initial(true), Page::Unlock);
+    assert_eq!(
+        Page::Edit(None).back(false, false),
+        BackAction::Goto(Page::List)
+    );
+    assert_eq!(
+        Page::Settings.back(false, false),
+        BackAction::Goto(Page::List)
+    );
+    assert_eq!(
+        Page::ChangeMaster.back(false, false),
+        BackAction::Goto(Page::Settings)
+    );
+    assert_eq!(Page::Unlock.back(true, false), BackAction::HidePopup);
+    assert_eq!(Page::List.back(true, true), BackAction::HidePopup);
+    assert_eq!(Page::List.back(false, true), BackAction::ClearSearch);
+    assert_eq!(Page::List.back(false, false), BackAction::None);
+
+    assert_eq!(Page::Setup.ok_button_label(), "Create vault");
+    assert_eq!(Page::Unlock.ok_button_label(), "Unlock");
+    assert_eq!(Page::Edit(None).ok_button_label(), "Save");
+    assert_eq!(Page::ChangeMaster.ok_button_label(), "Change password");
+    assert_eq!(Page::List.ok_button_label(), "Enter");
+    assert_eq!(RowButton::Copy.label(), "Get PW");
+    assert_eq!(RowButton::Edit.label(), "Edit");
+    assert_eq!(RowButton::Delete.label(), "Delete");
+}
+
+#[test]
+fn presets_and_text_helpers() {
+    assert!(!CACHE_PRESETS.is_empty());
+    assert!(!LOCK_PRESETS.is_empty());
+    assert!(!CLIP_PRESETS.is_empty());
+    assert_eq!(THEME_PRESETS.len(), 3);
+    assert_eq!(CLOSE_PRESETS.len(), 2);
+
+    for t in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+        assert_eq!(theme_from_id(theme_to_id(t)), t);
+    }
+    for c in [CloseAction::Tray, CloseAction::Quit] {
+        assert_eq!(close_action_from_id(close_action_to_id(c)), c);
+    }
+    assert_eq!(theme_from_id(99), ThemeChoice::System);
+    assert_eq!(close_action_from_id(99), CloseAction::Tray);
+    assert_eq!(custom_seconds_label(45), "45 seconds");
+    assert_eq!(copied_status(0), "Password copied.");
+    assert_eq!(
+        copied_status(10),
+        "Password copied. Clipboard clears in 10 s."
+    );
+    assert_eq!(
+        delete_confirm_message("GitHub"),
+        "Delete \"GitHub\"?\n\nIts password cannot be recovered."
+    );
+}
+
+#[test]
+fn options_parsing_handles_flags_and_defaults() {
+    let default = || PathBuf::from("/default/vault.db");
+
+    let empty = Options::parse(Vec::<OsString>::new(), default);
+    assert_eq!(empty.vault, PathBuf::from("/default/vault.db"));
+    assert!(!empty.start_in_tray);
+    assert!(!empty.debug);
+    assert_eq!(empty.log_file, None);
+
+    let args = vec![
+        OsString::from("--tray"),
+        OsString::from("--vault"),
+        OsString::from("my.db"),
+        OsString::from("--log-file"),
+        OsString::from("out.log"),
+    ];
+    let parsed = Options::parse(args, default);
+    assert!(parsed.start_in_tray);
+    assert!(parsed.debug);
+    assert!(parsed.vault.ends_with("my.db"));
+    assert!(parsed.vault.is_absolute());
+    assert!(parsed.log_file.as_ref().unwrap().ends_with("out.log"));
+    assert!(parsed.log_file.as_ref().unwrap().is_absolute());
+}

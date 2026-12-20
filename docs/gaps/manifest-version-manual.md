@@ -1,11 +1,12 @@
 # The manifest version is updated by hand
 
-**What.** The version appears in both `Cargo.toml` and `assets/app.manifest`.
+**What.** The version appears in both the root `Cargo.toml` (`[workspace.package]`)
+and `crates/win/assets/app.manifest`.
 
-**Where.** `assets/app.manifest`, `assemblyIdentity`.
+**Where.** `crates/win/assets/app.manifest`, `assemblyIdentity`.
 
-**Evidence.** Confirmed. The release workflow compares the tag with `Cargo.toml`
-only, and only warns.
+**Evidence.** Confirmed. The release workflow compares the tag with the root
+`Cargo.toml` only, and only warns.
 
 **Impact.** The two can drift. The effect on users is negligible.
 

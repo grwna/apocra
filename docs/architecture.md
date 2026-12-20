@@ -2,33 +2,44 @@
 
 ## Overview
 
-One crate, `latchkey`, with two halves:
+A Cargo workspace with three crates:
 
-- **Core** (`src/lib.rs` and `src/*.rs`, `src/observe/`): everything that touches
-  secrets or the file. No UI. Builds and tests on any platform.
-- **Front end** (`src/ui/`): Win32 windows, clipboard and tray. Compiled only for
-  Windows, as part of the binary target (`src/main.rs`).
+- **Core** (`crates/core`, package `latchkey`, `src/lib.rs`, `src/*.rs`,
+  `src/observe/`): everything that touches secrets or the file. No UI. Builds and
+  tests on any platform.
+- **Shared app** (`crates/app`, package `latchkey-app`): platform-independent
+  behaviour shared by front ends (`Controller`, `Platform` trait, `Page`,
+  `Options`, presets, search filtering, validation and status texts), with no
+  UI toolkit and no OS calls.
+- **Windows front end** (`crates/win`, package `latchkey-win`, binary `latchkey`,
+  `src/main.rs` and `src/ui/`): Win32 windows, clipboard and tray. Compiled only
+  for Windows.
 
 ```
-                 ┌───────────────────── src/ui (Windows) ─────────────────────┐
+          ┌─────────────────── crates/win: ui (Windows) ────────────────────┐
   user ──input──▶│ app ── pages ── list ── kit      tray   clipboard   options │
-                 │  │                                        ▲                 │
-                 └──┼────────────────────────────────────────┼─────────────────┘
-                    │ Vault API            password bytes,   │
-                    ▼                      via a callback ───┘
-                 ┌───────────────────── core (portable) ──────────────────────┐
-                 │ vault ──▶ crypto ──▶ secret (locked, wiped buffers)         │
-                 │   │  └──▶ settings                                          │
-                 │   ▼                                                         │
-                 │ SQLite file (vault.db)                                      │
-                 │                                                             │
-                 │ observe::emit ──▶ Sink (only if --debug)                    │
-                 └─────────────────────────────────────────────────────────────┘
+          │  │     WinPlatform (implements Platform)  ▲                 │
+          └──┼────────────────────────────────────────┼─────────────────┘
+             │ Controller calls                       │ copy_secret /
+             ▼                                        │ clear_clipboard
+          ┌─────────────── crates/app: latchkey-app (portable) ─────────────┐
+          │ controller ── page   platform   presets   filter   text options │
+          └──────────────────────────────┬──────────────────────────────────┘
+                                         │ Vault API
+                                         ▼
+          ┌─────────────────── crates/core: latchkey (portable) ────────────┐
+          │ vault ──▶ crypto ──▶ secret (locked, wiped buffers)             │
+          │   │  └──▶ settings                                              │
+          │   ▼                                                             │
+          │ SQLite file (vault.db)                                          │
+          │                                                                 │
+          │ observe::emit ──▶ Sink (only if --debug)                        │
+          └─────────────────────────────────────────────────────────────────┘
 ```
 
-Dependencies point one way: the UI uses the core, and the core knows nothing
-about the UI. Keep it that way. It is what lets the security-relevant code be
-tested on Linux.
+Dependencies point one way: `win` → `app` → `core`. The UI uses the core, and the
+core knows nothing about the UI. Keep it that way. It is what lets the
+security-relevant code be tested on Linux.
 
 ## Core modules
 
@@ -41,24 +52,36 @@ tested on Linux.
 | `error` | One `Error` enum for the crate. `Display` is for users, `kind()` for logs. |
 | `observe` | Event vocabulary and `Sink` trait for the debug log, built so secrets cannot be expressed in it. |
 
-## Front end modules
+## Shared app modules (`crates/app`)
 
 | Module | Responsibility |
 |---|---|
-| `app` | Process startup, global `App` state, the two windows (`Surface`), window procedure, message loop, timers, lock/unlock/copy. |
-| `pages` | What each page contains, its layout, and what its controls do. |
+| `controller` | `Controller`: owns `Option<Vault>`, unlock state, lock teardown, auto-lock, cache/clipboard/feedback timers, copy, and form actions. |
+| `platform` | `Platform` trait (`now_ms`, `set_timer`, `cancel_timer`, `copy_secret`, `clear_clipboard_if_ours`), `Timer`, `Cleared`, timing constants. |
+| `page` | `Page` enum, log names, primary button labels, `BackAction` navigation rules, initial page selection. |
+| `options` | Command-line flag parsing (`--vault`, `--tray`, `--debug`, `--log-file`); default vault path stays per platform. |
+| `presets` | Setting combo presets and `ThemeChoice`/`CloseAction` id conversions. |
+| `filter` | Case-insensitive account filtering, empty-list text, and fixed button labels for the log. |
+| `text` | Shared validation helper and user-facing status/confirmation messages. |
+
+## Front end modules (`crates/win`)
+
+| Module | Responsibility |
+|---|---|
+| `app` | Process startup, global `App` state (`RefCell<Controller>`), `WinPlatform`, the two windows (`Surface`), window procedure, message loop, timer dispatch. |
+| `pages` | What each page contains, its layout, and wiring controls to `Controller`. |
 | `list` | The virtualised account list: a small pool of real controls rebound on scroll. |
 | `kit` | Safe wrappers over Win32, theme, fonts, DPI scaling, owner-drawn buttons. |
-| `clipboard` | Writing a password with history/cloud exclusion markers, and clearing it. |
+| `clipboard` | Writing a password with history/cloud exclusion markers, and clearing it (`Cleared`). |
 | `tray` | Notification-area icon and its menu. |
-| `options` | Command-line parsing. |
+| `options` | Supplies Windows' `%APPDATA%\Latchkey\vault.db` default to `latchkey_app::Options`. |
 | `debug_console` | Opens the debug terminal and installs the log sink. |
 
 ## Runtime model
 
 **State.** `App` is created once, leaked to `&'static`, and stored in a
-thread-local reached through `app()`. It owns `Option<Vault>` (`None` until a
-vault exists), the theme, and two `Surface`s:
+thread-local reached through `app()`. It owns `RefCell<Controller>` (which owns
+`Option<Vault>`, `None` until a vault exists), the theme, and two `Surface`s:
 
 - the **main window**, with every page;
 - the **tray popup**, a small topmost window with unlock and the account list.

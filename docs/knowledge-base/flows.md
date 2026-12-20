@@ -2,12 +2,15 @@
 
 ## Startup (`app::run`)
 
-1. Parse options; make the instance tag from the vault path.
+1. Parse options (`options::from_args` → `latchkey_app::Options`); make the
+   instance tag from the vault path.
 2. Create the named mutex. If it exists, broadcast the activate message and exit.
 3. Init common controls; in debug mode open the console and install the sink.
 4. If the file exists, `Vault::open` (on error: message box, exit).
-5. Build `App`, register window classes, create main window and popup.
-6. Main shows Setup (no vault) or Unlock; popup shows Unlock. Add the tray icon.
+5. Build `App` (with `Controller::new(vault, tick())`), register window classes,
+   create main window and popup.
+6. Main shows `Page::initial(has_vault)` (Setup or Unlock); popup shows Unlock.
+   Add the tray icon.
 7. Show the main window unless `--tray` and a vault exists. Run the message loop.
 
 ## First run
@@ -55,10 +58,11 @@ Keys, mouse buttons, wheel, button clicks and combo changes move a timestamp.
 The timer set at unlock fires, compares, and either locks or re-arms for the
 remainder. Focus changes do not count.
 
-## Lock (`App::lock`)
+## Lock (`App::lock` → `Controller::lock`)
 
 Triggers: Lock button, tray menu, auto-lock. Clear clipboard → `Vault::lock` →
-kill auto-lock, cache and feedback timers → tray icon → both surfaces to Unlock.
+cancel `AutoLock`, `Cache` and `Feedback` timers → tray icon → both surfaces to
+Unlock.
 
 ## Closing and quitting
 

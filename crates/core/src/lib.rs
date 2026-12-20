@@ -1,7 +1,7 @@
 //! Latchkey core: everything that touches secrets, with no UI in it.
 //!
 //! This crate builds and is tested on any platform. The Win32 front end in
-//! `src/ui` (Windows only) talks to it through [`vault::Vault`].
+//! `crates/win/src/ui` (Windows only) talks to it through [`vault::Vault`].
 
 pub mod crypto;
 pub mod error;
