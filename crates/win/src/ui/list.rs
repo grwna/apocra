@@ -6,15 +6,16 @@
 
 use super::app::{Surface, app, surface_of};
 use super::kit::*;
-use latchkey::AccountId;
-use latchkey_app::filter::{
-    COPIED_LABEL, COPY_LABEL, DELETE_LABEL, EDIT_LABEL, empty_list_message,
-};
+use apocra::AccountId;
+use apocra_app::filter::{COPIED_LABEL, COPY_LABEL, DELETE_LABEL, EDIT_LABEL, empty_list_message};
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const ROW_BASE: i32 = 1000;
@@ -25,9 +26,9 @@ pub const SLOT_COPY: i32 = 2;
 pub const SLOT_EDIT: i32 = 3;
 pub const SLOT_DELETE: i32 = 4;
 const ID_EMPTY: i32 = 999;
-pub const LIST_CLASS: &str = "LatchkeyList";
+pub const LIST_CLASS: &str = "ApocraList";
 
-const ROW_HEIGHT: i32 = 54;
+pub const ROW_HEIGHT: i32 = 56;
 
 pub struct ListState {
     pub hwnd: Cell<HWND>,
@@ -37,6 +38,8 @@ pub struct ListState {
     pub pool: Cell<usize>,
     /// The account whose button currently reads "Copied".
     pub copied: Cell<Option<AccountId>>,
+    /// Currently hovered pool row index, if any.
+    pub hovered_row: Cell<Option<usize>>,
     /// Wheel movement not yet worth a whole row. Trackpads send many tiny deltas.
     wheel_remainder: Cell<i32>,
     /// What the separators were last painted for: width, height, row height and
@@ -52,6 +55,7 @@ impl ListState {
             top: Cell::new(0),
             pool: Cell::new(0),
             copied: Cell::new(None),
+            hovered_row: Cell::new(None),
             wheel_remainder: Cell::new(0),
             painted: Cell::new((0, 0, 0, 0)),
         }
@@ -82,6 +86,7 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
     s.list.hwnd.set(list);
     s.list.pool.set(0);
     s.list.top.set(0);
+    s.list.hovered_row.set(None);
     s.list.wheel_remainder.set(0);
     s.list.painted.set((0, 0, 0, 0));
     app()
@@ -89,8 +94,8 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
         .borrow()
         .style_control(list, "DarkMode_Explorer");
     let empty = make(list, "STATIC", "", SS_CENTER | SS_NOPREFIX, 0, ID_EMPTY);
-    Style::Muted.apply(empty);
-    set_font(empty, s.fonts.borrow().for_style(Style::Muted));
+    Style::PanelMuted.apply(empty);
+    set_font(empty, s.fonts.borrow().for_style(Style::PanelMuted));
     list
 }
 
@@ -133,8 +138,8 @@ fn ensure_pool(s: &Surface) {
             0,
             row_id(row, SLOT_NAME),
         );
-        Style::Strong.apply(name);
-        set_font(name, s.fonts.borrow().for_style(Style::Strong));
+        Style::PanelStrong.apply(name);
+        set_font(name, s.fonts.borrow().for_style(Style::PanelStrong));
         let user = make(
             list,
             "STATIC",
@@ -143,11 +148,11 @@ fn ensure_pool(s: &Surface) {
             0,
             row_id(row, SLOT_USER),
         );
-        Style::Small.apply(user);
-        set_font(user, s.fonts.borrow().for_style(Style::Small));
+        Style::PanelSmall.apply(user);
+        set_font(user, s.fonts.borrow().for_style(Style::PanelSmall));
         make_button(s, list, row, SLOT_COPY, COPY_LABEL, Style::Primary);
         if s.is_main() {
-            make_button(s, list, row, SLOT_EDIT, EDIT_LABEL, Style::Secondary);
+            make_button(s, list, row, SLOT_EDIT, EDIT_LABEL, Style::Outline);
             make_button(s, list, row, SLOT_DELETE, DELETE_LABEL, Style::Danger);
         }
     }
@@ -200,11 +205,11 @@ pub fn bind(s: &Surface) {
     if ids.is_empty() {
         let any = app().ctrl.borrow().has_any_accounts();
         set_text_if_changed(empty, empty_list_message(any));
-        place_if_changed(empty, d(12), d(32), w - d(24), d(24));
+        place_if_changed(empty, d(16), d(36), w - d(32), d(24));
     }
 
     let copied = s.list.copied.get();
-    let pad = d(14);
+    let pad = d(16);
     let btn_h = d(32);
     for row in 0..s.list.pool.get() {
         let name = dlg(list, row_id(row, SLOT_NAME));
@@ -238,15 +243,15 @@ pub fn bind(s: &Surface) {
             right -= bw;
             place_if_changed(*b, right, y + (rh - btn_h) / 2, *bw, btn_h);
             show_if_changed(*b, true);
-            right -= d(6);
+            right -= d(8);
         }
-        let label_w = right - pad - d(4);
+        let label_w = (right - pad - d(4)).max(0);
         if user_text.is_empty() {
             place_if_changed(name, pad, y + (rh - d(20)) / 2, label_w, d(20));
             show_if_changed(user, false);
         } else {
-            place_if_changed(name, pad, y + d(8), label_w, d(20));
-            place_if_changed(user, pad, y + d(28), label_w, d(18));
+            place_if_changed(name, pad, y + d(9), label_w, d(20));
+            place_if_changed(user, pad, y + d(30), label_w, d(18));
             set_text_if_changed(user, &user_text);
             show_if_changed(user, true);
         }
@@ -321,29 +326,77 @@ fn wheel_rows(remainder: i32, delta: i32, lines: i32) -> (i32, i32) {
     (total / WHEEL_DELTA as i32, total % WHEEL_DELTA as i32)
 }
 
-fn paint_separators(s: &Surface, hwnd: HWND) {
+fn set_hovered_row(s: &Surface, hwnd: HWND, next: Option<usize>) {
+    let prev = s.list.hovered_row.replace(next);
+    if prev != next {
+        let rh = row_h(s);
+        let (w, _) = client_size(hwnd);
+        for row in [prev, next].into_iter().flatten() {
+            let y = row as i32 * rh;
+            let rc = RECT {
+                left: 1,
+                top: y,
+                right: (w - 1).max(1),
+                bottom: y + rh,
+            };
+            unsafe { InvalidateRect(hwnd, &rc, 1) };
+            for slot in [SLOT_NAME, SLOT_USER] {
+                let c = dlg(hwnd, row_id(row, slot));
+                if !c.is_null() {
+                    invalidate(c);
+                }
+            }
+        }
+    }
+}
+
+fn paint_rows(s: &Surface, hwnd: HWND) {
     let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
     let dc = unsafe { BeginPaint(hwnd, &mut ps) };
     let (w, h) = client_size(hwnd);
     let rh = row_h(s);
     let count = s.list.ids.borrow().len().saturating_sub(s.list.top.get());
+    let hovered = s.list.hovered_row.get();
     let theme = app().theme.borrow();
+    let inset = scale(20, s.dpi.get());
+
     unsafe {
-        let brush = CreateSolidBrush(theme.border);
-        for row in 1..=count {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        FillRect(dc, &full, theme.panel_brush());
+
+        if let Some(row) = hovered
+            && row < count
+        {
+            let y = row as i32 * rh;
+            let rc = RECT {
+                left: 1,
+                top: y.max(1),
+                right: (w - 1).max(1),
+                bottom: (y + rh).min(h - 1),
+            };
+            FillRect(dc, &rc, theme.control_hover_brush());
+        }
+
+        for row in 1..count {
             let y = row as i32 * rh - 1;
-            if y >= h {
+            if y >= h - 1 {
                 break;
             }
             let line = RECT {
-                left: scale(14, s.dpi.get()),
+                left: inset,
                 top: y,
-                right: w - scale(14, s.dpi.get()),
+                right: (w - inset).max(inset),
                 bottom: y + 1,
             };
-            FillRect(dc, &line, brush);
+            FillRect(dc, &line, theme.divider_brush());
         }
-        DeleteObject(brush);
+
+        frame_rect_pen(dc, &full, theme.border_pen());
         EndPaint(hwnd, &ps);
     }
 }
@@ -352,7 +405,35 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     let top_level = unsafe { GetParent(hwnd) };
     let surface = surface_of(top_level);
     match (msg, surface) {
-        (WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN, _) => unsafe {
+        (WM_CTLCOLORSTATIC, Some(s)) => {
+            let control = l as HWND;
+            let dc = w as HDC;
+            let theme = app().theme.borrow();
+            let style = Style::of(control);
+            let id = unsafe { GetDlgCtrlID(control) };
+            let is_hovered = id >= ROW_BASE && {
+                let (row, _) = split_row_id(id);
+                s.list.hovered_row.get() == Some(row)
+            };
+            unsafe {
+                SetTextColor(
+                    dc,
+                    if style.is_muted_text() {
+                        theme.muted
+                    } else {
+                        theme.text
+                    },
+                );
+                if is_hovered {
+                    SetBkColor(dc, theme.control_hover);
+                    theme.control_hover_brush() as LRESULT
+                } else {
+                    SetBkColor(dc, theme.panel);
+                    theme.panel_brush() as LRESULT
+                }
+            }
+        }
+        (WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORBTN, _) => unsafe {
             SendMessageW(top_level, msg, w, l)
         },
         (WM_ERASEBKGND, _) => {
@@ -364,16 +445,35 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             };
             unsafe {
                 GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app().theme.borrow().bg_brush());
+                FillRect(w as HDC, &rc, app().theme.borrow().panel_brush());
             }
             1
         }
         (WM_PAINT, Some(s)) => {
-            paint_separators(s, hwnd);
+            paint_rows(s, hwnd);
             0
         }
         (WM_SIZE, Some(s)) => {
             bind(s);
+            0
+        }
+        (WM_MOUSEMOVE, Some(s)) => {
+            let y = hiword(l as usize) as u16 as i16 as i32;
+            let rh = row_h(s).max(1);
+            let row = (y / rh) as usize;
+            let count = s.list.ids.borrow().len().saturating_sub(s.list.top.get());
+            set_hovered_row(s, hwnd, (y >= 0 && row < count).then_some(row));
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut track) };
+            0
+        }
+        (WM_MOUSELEAVE, Some(s)) => {
+            set_hovered_row(s, hwnd, None);
             0
         }
         (WM_MOUSEWHEEL, Some(s)) => {

@@ -1,13 +1,14 @@
-use latchkey::{CloseAction, Settings, ThemeChoice, UiPrefs, Vault};
-use latchkey_app::filter::{RowButton, empty_list_message, filter_accounts};
-use latchkey_app::presets::{
+use apocra::{CloseAction, Settings, ThemeChoice, UiPrefs, Vault};
+use apocra_app::filter::{RowButton, empty_list_message, filter_accounts};
+use apocra_app::presets::{
     CACHE_PRESETS, CLIP_PRESETS, CLOSE_PRESETS, LOCK_PRESETS, THEME_PRESETS, close_action_from_id,
     close_action_to_id, custom_seconds_label, theme_from_id, theme_to_id,
 };
-use latchkey_app::text::{ERR_PASSWORDS_MISMATCH, copied_status, delete_confirm_message};
-use latchkey_app::{
+use apocra_app::text::{ERR_PASSWORDS_MISMATCH, copied_status, delete_confirm_message};
+use apocra_app::{
     BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyOutcome, FEEDBACK_MS, Options, Page,
-    Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer, TimerEffect,
+    Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange, SettingsSection, Timer, TimerEffect,
+    UiPrefChange,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -23,8 +24,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("latchkey-app-test-{}-{id}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("apocra-app-test-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -417,12 +417,20 @@ fn page_navigation_and_labels() {
         BackAction::Goto(Page::List)
     );
     assert_eq!(
-        Page::Settings.back(false, false),
+        Page::Settings(SettingsSection::General).back(false, false),
+        BackAction::Goto(Page::List)
+    );
+    assert_eq!(
+        Page::Settings(SettingsSection::Security).back(false, false),
+        BackAction::Goto(Page::List)
+    );
+    assert_eq!(
+        Page::Settings(SettingsSection::Appearance).back(false, false),
         BackAction::Goto(Page::List)
     );
     assert_eq!(
         Page::ChangeMaster.back(false, false),
-        BackAction::Goto(Page::Settings)
+        BackAction::Goto(Page::Settings(SettingsSection::Security))
     );
     assert_eq!(Page::Unlock.back(true, false), BackAction::HidePopup);
     assert_eq!(Page::List.back(true, true), BackAction::HidePopup);
@@ -434,7 +442,7 @@ fn page_navigation_and_labels() {
     assert_eq!(Page::Edit(None).ok_button_label(), "Save");
     assert_eq!(Page::ChangeMaster.ok_button_label(), "Change password");
     assert_eq!(Page::List.ok_button_label(), "Enter");
-    assert_eq!(RowButton::Copy.label(), "Get PW");
+    assert_eq!(RowButton::Copy.label(), "Copy");
     assert_eq!(RowButton::Edit.label(), "Edit");
     assert_eq!(RowButton::Delete.label(), "Delete");
 }
@@ -463,7 +471,84 @@ fn presets_and_text_helpers() {
     );
     assert_eq!(
         delete_confirm_message("GitHub"),
-        "Delete \"GitHub\"?\n\nIts password cannot be recovered."
+        "Delete \"GitHub\"? Its password cannot be recovered."
+    );
+}
+
+#[test]
+fn single_setting_and_ui_pref_updates_preserve_other_fields() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+
+    let initial = Settings {
+        auto_lock_secs: 900,
+        plaintext_cache_secs: 30,
+        clipboard_clear_secs: 60,
+    };
+    assert_eq!(ctrl.set_settings(initial, &p), Ok(true));
+
+    assert_eq!(
+        ctrl.update_setting(SettingChange::AutoLockSecs(1800), &p),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.settings(),
+        Some(Settings {
+            auto_lock_secs: 1800,
+            plaintext_cache_secs: 30,
+            clipboard_clear_secs: 60,
+        })
+    );
+
+    assert_eq!(
+        ctrl.update_setting(SettingChange::PlaintextCacheSecs(10), &p),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.settings(),
+        Some(Settings {
+            auto_lock_secs: 1800,
+            plaintext_cache_secs: 10,
+            clipboard_clear_secs: 60,
+        })
+    );
+
+    assert_eq!(
+        ctrl.update_setting(SettingChange::ClipboardClearSecs(120), &p),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.settings(),
+        Some(Settings {
+            auto_lock_secs: 1800,
+            plaintext_cache_secs: 10,
+            clipboard_clear_secs: 120,
+        })
+    );
+
+    assert_eq!(
+        ctrl.update_ui_pref(UiPrefChange::CloseAction(CloseAction::Quit)),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.ui_prefs(),
+        UiPrefs {
+            theme: ThemeChoice::System,
+            close_action: CloseAction::Quit,
+        }
+    );
+
+    assert_eq!(
+        ctrl.update_ui_pref(UiPrefChange::Theme(ThemeChoice::Dark)),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.ui_prefs(),
+        UiPrefs {
+            theme: ThemeChoice::Dark,
+            close_action: CloseAction::Quit,
+        }
     );
 }
 

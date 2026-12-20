@@ -3,7 +3,7 @@
 //! starts it once, and from then on the two are connected only by
 //! `observe::emit`.
 
-use latchkey::observe::{self, BackgroundWriter, Output};
+use apocra::observe::{self, BackgroundWriter, Output};
 use std::fs::{File, OpenOptions};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -19,13 +19,13 @@ use windows_sys::core::BOOL;
 use super::kit::wide;
 
 const BANNER: &str = "\
-Latchkey debug log
+Apocra debug log
 
 Shows what the app does and what moves between its parts. Passwords, the master
 password, keys, account names and usernames are never shown. Accounts appear as
 short ids, and stored data only as sizes and its outer ciphertext bytes.
 
-Closing this terminal or pressing Ctrl+C quits Latchkey.
+Closing this terminal or pressing Ctrl+C quits Apocra.
 
   time (s)      from   to         what
 ";
@@ -56,7 +56,7 @@ fn open_console() -> std::io::Result<File> {
         if AllocConsole() == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        SetConsoleTitleW(wide("Latchkey debug log").as_ptr());
+        SetConsoleTitleW(wide("Apocra debug log").as_ptr());
         SetConsoleOutputCP(CP_UTF8);
         SetConsoleCtrlHandler(Some(on_console_event), 1);
     }

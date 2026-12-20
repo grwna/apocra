@@ -1,8 +1,8 @@
 //! Account list filtering and fixed UI/log labels.
 
-use latchkey::{Account, AccountId};
+use apocra::{Account, AccountId};
 
-pub const COPY_LABEL: &str = "Get PW";
+pub const COPY_LABEL: &str = "Copy";
 pub const COPIED_LABEL: &str = "Copied";
 pub const EDIT_LABEL: &str = "Edit";
 pub const DELETE_LABEL: &str = "Delete";

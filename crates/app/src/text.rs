@@ -26,5 +26,5 @@ pub fn copied_status(clipboard_clear_secs: u32) -> String {
 
 /// Confirmation prompt shown before deleting an account.
 pub fn delete_confirm_message(account_name: &str) -> String {
-    format!("Delete \"{account_name}\"?\n\nIts password cannot be recovered.")
+    format!("Delete \"{account_name}\"? Its password cannot be recovered.")
 }

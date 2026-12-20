@@ -5,9 +5,12 @@ use crate::platform::{
     CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer,
 };
 use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_status};
-use latchkey::observe::{self, Event};
-use latchkey::vault::{UnlockRequest, VaultKey};
-use latchkey::{Account, AccountId, Error, Result as CoreResult, Settings, UiPrefs, Vault};
+use apocra::observe::{self, Event};
+use apocra::vault::{UnlockRequest, VaultKey};
+use apocra::{
+    Account, AccountId, CloseAction, Error, Result as CoreResult, Settings, ThemeChoice, UiPrefs,
+    Vault,
+};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,6 +20,21 @@ pub enum CopyOutcome {
     Copied { status: String },
     Failed { message: String },
     NoVault,
+}
+
+/// A single field update for [`Settings`], preserving every other field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingChange {
+    AutoLockSecs(u32),
+    PlaintextCacheSecs(u32),
+    ClipboardClearSecs(u32),
+}
+
+/// A single field update for [`UiPrefs`], preserving every other field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiPrefChange {
+    Theme(ThemeChoice),
+    CloseAction(CloseAction),
 }
 
 /// UI follow-up required after [`Controller::on_timer`].
@@ -391,6 +409,22 @@ impl Controller {
         }
     }
 
+    pub fn update_setting(
+        &mut self,
+        change: SettingChange,
+        platform: &dyn Platform,
+    ) -> Result<bool, String> {
+        let Some(mut settings) = self.settings() else {
+            return Ok(false);
+        };
+        match change {
+            SettingChange::AutoLockSecs(v) => settings.auto_lock_secs = v,
+            SettingChange::PlaintextCacheSecs(v) => settings.plaintext_cache_secs = v,
+            SettingChange::ClipboardClearSecs(v) => settings.clipboard_clear_secs = v,
+        }
+        self.set_settings(settings, platform)
+    }
+
     pub fn set_ui_prefs(&mut self, prefs: UiPrefs) -> Result<bool, String> {
         let Some(vault) = self.vault.as_mut() else {
             return Ok(false);
@@ -399,5 +433,17 @@ impl Controller {
             Ok(()) => Ok(true),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    pub fn update_ui_pref(&mut self, change: UiPrefChange) -> Result<bool, String> {
+        if self.vault.is_none() {
+            return Ok(false);
+        }
+        let mut prefs = self.ui_prefs();
+        match change {
+            UiPrefChange::Theme(t) => prefs.theme = t,
+            UiPrefChange::CloseAction(a) => prefs.close_action = a,
+        }
+        self.set_ui_prefs(prefs)
     }
 }

@@ -4,7 +4,7 @@
 
 ```sh
 cargo win
-# target/x86_64-pc-windows-gnu/release/latchkey.exe
+# target/x86_64-pc-windows-gnu/release/apocra.exe
 ```
 
 The result is self-contained. Copy it to the Windows side before running; running
@@ -15,14 +15,14 @@ from a `\\wsl$` path is not recommended.
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the tray (ignored if no vault exists yet) |
-| `--vault <path>` | Use another vault file (default `%APPDATA%\Latchkey\vault.db`) |
+| `--vault <path>` | Use another vault file (default `%APPDATA%\Apocra\vault.db`; falls back to legacy `%APPDATA%\Latchkey\vault.db` if only that exists) |
 | `--debug` | Show a live log in a terminal |
 | `--log-file <path>` | Also write the log to a file; implies `--debug` |
 
 For development, use a throwaway vault so your real one is never at risk:
 
 ```powershell
-.\latchkey.exe --vault $env:TEMP\dev-vault.db --debug
+.\apocra.exe --vault $env:TEMP\dev-vault.db --debug
 ```
 
 One process runs per vault path. Launching again just brings the first forward, so
@@ -50,10 +50,10 @@ contains the Windows user name) and data sizes.
 
 | Symptom | Likely cause and action |
 |---|---|
-| "Could not open the vault at …" at startup | Read the message below it. "not a supported vault": not a Latchkey file, damaged header, or a different schema version. Otherwise a database or file error such as a lock or permissions. |
+| "Could not open the vault at …" at startup | Read the message below it. "not a supported vault": not an Apocra file, damaged header, or a different schema version. Otherwise a database or file error such as a lock or permissions. |
 | "Wrong master password." with the right one | Keyboard layout or Caps Lock; or the salt, KDF costs or wrapped key were altered. These cannot be told apart. Restore a backup. |
 | An account shows "(damaged entry)" | Its name or username failed authentication. Edit, retype them and save; a blank password keeps the stored one. |
-| "This entry is damaged…" on Get PW | The password failed authentication. Edit and enter it again. |
+| "This entry is damaged…" on Copy | The password failed authentication. Edit and enter it again. |
 | "The clipboard is in use by another program." | Another program holds it. Retry; clipboard managers are a common cause. |
 | Nothing happens on launch | An instance for this vault is already running, or check the tray overflow area. |
 | Settings reverted to defaults | The stored settings failed authentication or decoding. |
@@ -65,8 +65,8 @@ contains the Windows user name) and data sizes.
 The vault is one file. There is no recovery for a forgotten master password, and
 no built-in export.
 
-- **Back up:** quit Latchkey, then copy `%APPDATA%\Latchkey\vault.db`.
-- **Restore:** quit Latchkey, put the copy back. It opens with the master password
+- **Back up:** quit Apocra, then copy `%APPDATA%\Apocra\vault.db` (or legacy `%APPDATA%\Latchkey\vault.db`).
+- **Restore:** quit Apocra, put the copy back. It opens with the master password
   in use when the copy was made.
 - **Move to another PC:** copy the file; it is not tied to the machine.
 - **Start over:** quit, then rename or delete the file. The next launch shows

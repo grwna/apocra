@@ -50,7 +50,7 @@ the checks.
   reaches the OS only through `Platform`.
 - **Secrets** go in `SecretBuf` or `Zeroizing`. Read [security.md](security.md)
   first.
-- **Errors.** Return `latchkey::Result`. `Error::Invalid` messages are shown to
+- **Errors.** Return `apocra::Result`. `Error::Invalid` messages are shown to
   users as written. Log `error.kind()`, never the `Display` text.
 - **`unsafe`** carries a `SAFETY:` comment (`kit.rs` has one for the module).
   Prefer adding a safe wrapper in `kit` to calling Win32 from `pages`.
@@ -88,16 +88,12 @@ Each lists every place to touch. Exhaustive `match`es on `Page`, `Event` and
      resetting users' settings, bump `FORMAT` and keep decoding version 1, filling
      in the default for the new field. Add a test for that.
 2. `crates/app/src/presets.rs`: preset list (if shared); `crates/win/src/ui/pages.rs`:
-   an `ID_*`, a label and `combo` in `build`, slots in `layout`, and read it in
-   `on_settings_changed`.
+   an `ID_*`, a label and `combo` in the right Settings section, and route it via
+   `Controller::update_setting` (never rebuild `Settings` from unmounted controls).
 3. `crates/core/src/observe/format.rs`: include it in the `SettingsChanged` line.
 4. Act on it, usually in `crates/app/src/controller.rs` (`on_settings_applied`
    re-arms timers).
 5. Update the control ids in `tests/e2e/e2e.ps1`.
-
-**The Settings page is short of space.** It does not scroll, and the end-to-end
-test checks that it fits the minimum window (560×600). See
-[settings-page-space](gaps/settings-page-space.md).
 
 ### Add a UI preference (readable while locked)
 
@@ -105,8 +101,8 @@ Only for things that reveal nothing and are harmless if tampered with.
 
 1. Add to `UiPrefs`. Append a byte in `encode`; make `decode` treat a missing byte
    as the default, so existing 2-byte values still load.
-2. Handle it in `on_ui_prefs_changed`, `on_combo_changed` (which routes by id) and
-   the Settings page.
+2. Handle it in `Controller::update_ui_pref`, the Settings section controls, and
+   `crates/win/src/ui/pages.rs`.
 3. Update the `VaultOpened` and `PrefsChanged` log lines.
 
 ### Add a page

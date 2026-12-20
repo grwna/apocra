@@ -1,10 +1,11 @@
-//! Thin safe wrappers over Win32, plus the theme and custom-drawn buttons.
+//! Thin safe wrappers over Win32, plus the Apocra theme, fonts, and
+//! custom-drawn controls.
 //!
 //! SAFETY (whole module): Win32 validates window and GDI handles, so a stale or
 //! null handle makes a call fail harmlessly rather than touch invalid memory.
 //! Pointers passed are to locals or NUL-terminated buffers that outlive the call.
 
-use latchkey::{SecretBuf, ThemeChoice};
+use apocra::{SecretBuf, ThemeChoice};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -14,6 +15,8 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -73,7 +76,7 @@ pub fn get_text(hwnd: HWND) -> Zeroizing<String> {
     text
 }
 
-fn read_units(hwnd: HWND) -> Vec<u16> {
+pub fn read_units(hwnd: HWND) -> Vec<u16> {
     unsafe {
         let len = GetWindowTextLengthW(hwnd).max(0) as usize;
         let mut buf = vec![0u16; len + 1];
@@ -201,22 +204,19 @@ pub fn scale(v: i32, dpi: i32) -> i32 {
     (v * dpi + 48) / 96
 }
 
-/// Colours and brushes for the light or dark theme.
-pub struct Theme {
-    pub dark: bool,
-    pub bg: u32,
-    pub surface: u32,
-    pub raised: u32,
-    pub raised_hover: u32,
-    pub border: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub accent: u32,
-    pub accent_hover: u32,
-    pub on_accent: u32,
-    pub danger: u32,
-    bg_brush: HBRUSH,
-    surface_brush: HBRUSH,
+/// Loads an embedded icon at a square pixel size. Caller owns the handle and
+/// must call `DestroyIcon` when done.
+pub fn load_icon_sized(id: u16, size: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            hinstance(),
+            wide_id(id),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        ) as HICON
+    }
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -239,74 +239,265 @@ fn system_uses_dark_mode() -> bool {
     status == ERROR_SUCCESS && value == 0
 }
 
+const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+
+#[repr(C)]
+struct HighContrastW {
+    cb_size: u32,
+    dw_flags: u32,
+    lpsz_default_scheme: *mut u16,
+}
+
+fn high_contrast_enabled() -> bool {
+    let mut hc = HighContrastW {
+        cb_size: size_of::<HighContrastW>() as u32,
+        dw_flags: 0,
+        lpsz_default_scheme: null_mut(),
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            size_of::<HighContrastW>() as u32,
+            (&raw mut hc).cast(),
+            0,
+        )
+    };
+    ok != 0 && (hc.dw_flags & HCF_HIGHCONTRASTON) != 0
+}
+
+/// Colours, cached GDI brushes, and cached pens for the active theme.
+pub struct Theme {
+    pub dark: bool,
+    pub high_contrast: bool,
+    pub page: u32,
+    pub panel: u32,
+    pub input: u32,
+    pub control_hover: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent_ink: u32,
+    pub danger: u32,
+    pub danger_ink: u32,
+    page_brush: HBRUSH,
+    bar_brush: HBRUSH,
+    panel_brush: HBRUSH,
+    input_brush: HBRUSH,
+    control_hover_brush: HBRUSH,
+    selected_brush: HBRUSH,
+    divider_brush: HBRUSH,
+    border_strong_brush: HBRUSH,
+    accent_brush: HBRUSH,
+    accent_hover_brush: HBRUSH,
+    accent_pressed_brush: HBRUSH,
+    danger_brush: HBRUSH,
+    danger_hover_brush: HBRUSH,
+    danger_pressed_brush: HBRUSH,
+    white_brush: HBRUSH,
+    border_pen: HPEN,
+    border_strong_pen: HPEN,
+    accent_pen: HPEN,
+    danger_pen: HPEN,
+}
+
 impl Theme {
     pub fn new(choice: ThemeChoice) -> Self {
+        let high_contrast = high_contrast_enabled();
         let dark = match choice {
             ThemeChoice::System => system_uses_dark_mode(),
             ThemeChoice::Light => false,
             ThemeChoice::Dark => true,
         };
-        let (bg, surface, raised, raised_hover, border, text, muted, danger) = if dark {
+
+        let (
+            page,
+            bar,
+            panel,
+            input,
+            _control,
+            control_hover,
+            selected,
+            divider,
+            border,
+            border_strong,
+            text,
+            muted,
+            accent,
+            accent_fill,
+            accent_ink,
+            accent_hover,
+            accent_pressed,
+            danger,
+            danger_hover,
+            danger_pressed,
+            danger_ink,
+        ) = if high_contrast {
+            unsafe {
+                let win = GetSysColor(COLOR_WINDOW);
+                let win_text = GetSysColor(COLOR_WINDOWTEXT);
+                let hi = GetSysColor(COLOR_HIGHLIGHT);
+                let hi_text = GetSysColor(COLOR_HIGHLIGHTTEXT);
+                let btn_text = GetSysColor(COLOR_BTNTEXT);
+                let gray = GetSysColor(COLOR_GRAYTEXT);
+                (
+                    win, win, win, win, win, hi, hi, btn_text, btn_text, btn_text, win_text, gray,
+                    hi, hi, hi_text, hi, hi, hi, hi, hi, hi_text,
+                )
+            }
+        } else if dark {
             (
-                rgb(0x1F, 0x20, 0x24),
-                rgb(0x2A, 0x2C, 0x31),
-                rgb(0x33, 0x36, 0x3C),
-                rgb(0x3E, 0x41, 0x48),
-                rgb(0x47, 0x4A, 0x52),
-                rgb(0xEC, 0xED, 0xEF),
-                rgb(0xA3, 0xA7, 0xAF),
-                rgb(0xF0, 0x71, 0x6B),
+                rgb(0x14, 0x17, 0x1D), // page
+                rgb(0x14, 0x17, 0x1D), // bar
+                rgb(0x1E, 0x22, 0x2B), // panel
+                rgb(0x1E, 0x22, 0x2B), // input
+                rgb(0x1E, 0x22, 0x2B), // control
+                rgb(0x28, 0x2D, 0x38), // control_hover
+                rgb(0x1D, 0x2C, 0x28), // selected (dark-sage tint)
+                rgb(0x2E, 0x34, 0x40), // divider
+                rgb(0x2E, 0x34, 0x40), // border
+                rgb(0x40, 0x49, 0x57), // border_strong
+                rgb(0xE5, 0xE9, 0xF0), // text
+                rgb(0x8A, 0x94, 0xA6), // muted
+                rgb(0x6C, 0xC4, 0x9B), // accent
+                rgb(0x6C, 0xC4, 0x9B), // accent_fill
+                rgb(0x14, 0x17, 0x1D), // accent_ink
+                rgb(0x7E, 0xD0, 0xAA), // accent_hover
+                rgb(0x58, 0xB0, 0x88), // accent_pressed
+                rgb(0xF0, 0x71, 0x6B), // danger
+                rgb(0xF4, 0x85, 0x80), // danger_hover
+                rgb(0xD8, 0x5B, 0x55), // danger_pressed
+                rgb(0x14, 0x17, 0x1D), // danger_ink
             )
         } else {
             (
-                rgb(0xF6, 0xF7, 0xF9),
-                rgb(0xFF, 0xFF, 0xFF),
-                rgb(0xFF, 0xFF, 0xFF),
-                rgb(0xEC, 0xEE, 0xF1),
-                rgb(0xD0, 0xD4, 0xDA),
-                rgb(0x1C, 0x1E, 0x22),
-                rgb(0x5F, 0x65, 0x6E),
-                rgb(0xC6, 0x2F, 0x2A),
+                rgb(0xF4, 0xF6, 0xF8), // page
+                rgb(0xFF, 0xFF, 0xFF), // bar
+                rgb(0xFF, 0xFF, 0xFF), // panel
+                rgb(0xFF, 0xFF, 0xFF), // input
+                rgb(0xFF, 0xFF, 0xFF), // control
+                rgb(0xEB, 0xEE, 0xF2), // control_hover
+                rgb(0xE6, 0xF4, 0xED), // selected (light-sage tint)
+                rgb(0xD0, 0xD7, 0xDE), // divider
+                rgb(0xD0, 0xD7, 0xDE), // border
+                rgb(0xC9, 0xD0, 0xDD), // border_strong
+                rgb(0x1F, 0x23, 0x28), // text
+                rgb(0x57, 0x60, 0x6A), // muted
+                rgb(0x6C, 0xC4, 0x9B), // accent
+                rgb(0x6C, 0xC4, 0x9B), // accent_fill
+                rgb(0x14, 0x17, 0x1D), // accent_ink
+                rgb(0x7E, 0xD0, 0xAA), // accent_hover
+                rgb(0x58, 0xB0, 0x88), // accent_pressed
+                rgb(0xC6, 0x2F, 0x2A), // danger
+                rgb(0xB3, 0x25, 0x20), // danger_hover
+                rgb(0x9A, 0x1E, 0x1A), // danger_pressed
+                rgb(0xFF, 0xFF, 0xFF), // danger_ink
             )
         };
-        Self {
-            dark,
-            bg,
-            surface,
-            raised,
-            raised_hover,
-            border,
-            text,
-            muted,
-            accent: rgb(0x2F, 0x6F, 0xEB),
-            accent_hover: rgb(0x48, 0x82, 0xF2),
-            on_accent: rgb(0xFF, 0xFF, 0xFF),
-            danger,
-            bg_brush: unsafe { CreateSolidBrush(bg) },
-            surface_brush: unsafe { CreateSolidBrush(surface) },
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        unsafe {
+            Self {
+                dark,
+                high_contrast,
+                page,
+                panel,
+                input,
+                control_hover,
+                text,
+                muted,
+                accent_ink,
+                danger,
+                danger_ink,
+                page_brush: CreateSolidBrush(page),
+                bar_brush: CreateSolidBrush(bar),
+                panel_brush: CreateSolidBrush(panel),
+                input_brush: CreateSolidBrush(input),
+                control_hover_brush: CreateSolidBrush(control_hover),
+                selected_brush: CreateSolidBrush(selected),
+                divider_brush: CreateSolidBrush(divider),
+                border_strong_brush: CreateSolidBrush(border_strong),
+                accent_brush: CreateSolidBrush(accent_fill),
+                accent_hover_brush: CreateSolidBrush(accent_hover),
+                accent_pressed_brush: CreateSolidBrush(accent_pressed),
+                danger_brush: CreateSolidBrush(danger),
+                danger_hover_brush: CreateSolidBrush(danger_hover),
+                danger_pressed_brush: CreateSolidBrush(danger_pressed),
+                white_brush: CreateSolidBrush(white),
+                border_pen: CreatePen(PS_SOLID, 1, border),
+                border_strong_pen: CreatePen(PS_SOLID, 1, border_strong),
+                accent_pen: CreatePen(PS_SOLID, 1, accent),
+                danger_pen: CreatePen(PS_SOLID, 1, danger),
+            }
         }
     }
 
-    pub fn bg_brush(&self) -> HBRUSH {
-        self.bg_brush
+    pub fn page_brush(&self) -> HBRUSH {
+        self.page_brush
     }
 
-    pub fn surface_brush(&self) -> HBRUSH {
-        self.surface_brush
+    pub fn bar_brush(&self) -> HBRUSH {
+        self.bar_brush
+    }
+
+    pub fn panel_brush(&self) -> HBRUSH {
+        self.panel_brush
+    }
+
+    pub fn input_brush(&self) -> HBRUSH {
+        self.input_brush
+    }
+
+    pub fn control_hover_brush(&self) -> HBRUSH {
+        self.control_hover_brush
+    }
+
+    pub fn selected_brush(&self) -> HBRUSH {
+        self.selected_brush
+    }
+
+    pub fn divider_brush(&self) -> HBRUSH {
+        self.divider_brush
+    }
+
+    pub fn border_strong_brush(&self) -> HBRUSH {
+        self.border_strong_brush
+    }
+
+    pub fn accent_brush(&self) -> HBRUSH {
+        self.accent_brush
+    }
+
+    pub fn danger_brush(&self) -> HBRUSH {
+        self.danger_brush
+    }
+
+    pub fn border_pen(&self) -> HPEN {
+        self.border_pen
+    }
+
+    pub fn border_strong_pen(&self) -> HPEN {
+        self.border_strong_pen
+    }
+
+    pub fn accent_pen(&self) -> HPEN {
+        self.accent_pen
+    }
+
+    pub fn danger_pen(&self) -> HPEN {
+        self.danger_pen
     }
 
     /// Applies the matching system chrome to a control or window.
     pub fn style_control(&self, hwnd: HWND, class_theme: &str) {
-        let name = if self.dark {
+        let use_dark = self.dark && !self.high_contrast;
+        let name = if use_dark {
             wide(class_theme)
         } else {
             wide("")
         };
-        unsafe { SetWindowTheme(hwnd, if self.dark { name.as_ptr() } else { null() }, null()) };
+        unsafe { SetWindowTheme(hwnd, if use_dark { name.as_ptr() } else { null() }, null()) };
     }
 
     pub fn style_titlebar(&self, hwnd: HWND) {
-        let on = i32::from(self.dark);
+        let on = i32::from(self.dark && !self.high_contrast);
         unsafe {
             DwmSetWindowAttribute(
                 hwnd,
@@ -314,7 +505,6 @@ impl Theme {
                 (&raw const on).cast(),
                 4,
             );
-            // Repaints the title bar now, not whenever it next changes.
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -331,8 +521,33 @@ impl Theme {
 impl Drop for Theme {
     fn drop(&mut self) {
         unsafe {
-            DeleteObject(self.bg_brush);
-            DeleteObject(self.surface_brush);
+            for b in [
+                self.page_brush,
+                self.bar_brush,
+                self.panel_brush,
+                self.input_brush,
+                self.control_hover_brush,
+                self.selected_brush,
+                self.divider_brush,
+                self.border_strong_brush,
+                self.accent_brush,
+                self.accent_hover_brush,
+                self.accent_pressed_brush,
+                self.danger_brush,
+                self.danger_hover_brush,
+                self.danger_pressed_brush,
+                self.white_brush,
+            ] {
+                DeleteObject(b);
+            }
+            for p in [
+                self.border_pen,
+                self.border_strong_pen,
+                self.accent_pen,
+                self.danger_pen,
+            ] {
+                DeleteObject(p);
+            }
         }
     }
 }
@@ -346,11 +561,24 @@ pub enum Style {
     Small,
     Strong,
     Title,
+    Section,
     Error,
     Field,
     Primary,
-    Secondary,
+    Tonal,
+    Outline,
     Danger,
+    DangerSolid,
+    Icon,
+    NavItem,
+    NavActive,
+    Segment,
+    SegmentActive,
+    Toggle,
+    PanelLabel,
+    PanelMuted,
+    PanelStrong,
+    PanelSmall,
 }
 
 impl Style {
@@ -360,11 +588,24 @@ impl Style {
             2 => Style::Small,
             3 => Style::Strong,
             4 => Style::Title,
-            5 => Style::Error,
-            6 => Style::Field,
-            7 => Style::Primary,
-            8 => Style::Secondary,
-            9 => Style::Danger,
+            5 => Style::Section,
+            6 => Style::Error,
+            7 => Style::Field,
+            8 => Style::Primary,
+            9 => Style::Tonal,
+            10 => Style::Outline,
+            11 => Style::Danger,
+            12 => Style::DangerSolid,
+            13 => Style::Icon,
+            14 => Style::NavItem,
+            15 => Style::NavActive,
+            16 => Style::Segment,
+            17 => Style::SegmentActive,
+            18 => Style::Toggle,
+            19 => Style::PanelLabel,
+            20 => Style::PanelMuted,
+            21 => Style::PanelStrong,
+            22 => Style::PanelSmall,
             _ => Style::Body,
         }
     }
@@ -372,24 +613,43 @@ impl Style {
     pub fn apply(self, hwnd: HWND) {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as isize) };
     }
+
+    pub fn is_on_panel(self) -> bool {
+        matches!(
+            self,
+            Style::PanelLabel | Style::PanelMuted | Style::PanelStrong | Style::PanelSmall
+        )
+    }
+
+    pub fn is_muted_text(self) -> bool {
+        matches!(
+            self,
+            Style::Muted | Style::Small | Style::PanelMuted | Style::PanelSmall
+        )
+    }
 }
 
-/// The font set for one DPI.
+/// The font set for one DPI. Requests Inter for UI and JetBrains Mono for
+/// monospace; Windows GDI falls back cleanly to system UI/monospace fonts
+/// when they are not installed.
 pub struct Fonts {
-    body: HFONT,
-    small: HFONT,
-    strong: HFONT,
-    title: HFONT,
+    pub title: HFONT,
+    pub section: HFONT,
+    pub body: HFONT,
+    pub secondary: HFONT,
+    pub button: HFONT,
+    pub small: HFONT,
+    pub mono: HFONT,
 }
 
-fn font(face: &str, px: i32, dpi: i32) -> HFONT {
+fn create_font(face: &str, px: i32, weight: u32, dpi: i32) -> HFONT {
     unsafe {
         CreateFontW(
             -scale(px, dpi),
             0,
             0,
             0,
-            FW_NORMAL as i32,
+            weight as i32,
             0,
             0,
             0,
@@ -406,19 +666,39 @@ fn font(face: &str, px: i32, dpi: i32) -> HFONT {
 impl Fonts {
     pub fn new(dpi: i32) -> Self {
         Self {
-            body: font("Segoe UI", 14, dpi),
-            small: font("Segoe UI", 12, dpi),
-            strong: font("Segoe UI Semibold", 14, dpi),
-            title: font("Segoe UI Semibold", 22, dpi),
+            title: create_font("Inter", 20, FW_SEMIBOLD, dpi),
+            section: create_font("Inter", 16, FW_SEMIBOLD, dpi),
+            body: create_font("Inter", 14, FW_NORMAL, dpi),
+            secondary: create_font("Inter", 13, FW_NORMAL, dpi),
+            button: create_font("Inter", 13, FW_SEMIBOLD, dpi),
+            small: create_font("Inter", 12, FW_NORMAL, dpi),
+            mono: create_font("JetBrains Mono", 13, FW_NORMAL, dpi),
         }
     }
 
     pub fn for_style(&self, style: Style) -> HFONT {
         match style {
-            Style::Small => self.small,
-            Style::Strong | Style::Primary => self.strong,
             Style::Title => self.title,
-            _ => self.body,
+            Style::Section => self.section,
+            Style::Muted | Style::PanelMuted => self.secondary,
+            Style::Small | Style::PanelSmall => self.small,
+            Style::Strong
+            | Style::PanelStrong
+            | Style::Primary
+            | Style::Tonal
+            | Style::Outline
+            | Style::Danger
+            | Style::DangerSolid
+            | Style::Icon
+            | Style::NavActive
+            | Style::SegmentActive => self.button,
+            Style::Body
+            | Style::PanelLabel
+            | Style::Error
+            | Style::Field
+            | Style::NavItem
+            | Style::Segment
+            | Style::Toggle => self.body,
         }
     }
 }
@@ -426,10 +706,13 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
-            DeleteObject(self.body);
-            DeleteObject(self.small);
-            DeleteObject(self.strong);
             DeleteObject(self.title);
+            DeleteObject(self.section);
+            DeleteObject(self.body);
+            DeleteObject(self.secondary);
+            DeleteObject(self.button);
+            DeleteObject(self.small);
+            DeleteObject(self.mono);
         }
     }
 }
@@ -505,45 +788,153 @@ pub fn text_width(hwnd: HWND, f: HFONT) -> i32 {
     size.cx
 }
 
-pub fn round_rect(dc: HDC, rc: &RECT, fill: u32, line: u32, radius: i32) {
+/// Paints a sharp flat rectangle with a cached brush and 1 px pen.
+pub fn flat_rect(dc: HDC, rc: &RECT, fill_brush: HBRUSH, border_pen: HPEN) {
     unsafe {
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, 1, line);
-        let old_brush = SelectObject(dc, brush);
-        let old_pen = SelectObject(dc, pen);
-        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+        let old_brush = SelectObject(dc, fill_brush);
+        let old_pen = SelectObject(dc, border_pen);
+        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
+    }
+}
+
+/// Paints a flat 1 px border around `rc` without filling the interior.
+pub fn frame_rect_pen(dc: HDC, rc: &RECT, pen: HPEN) {
+    unsafe {
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let old_pen = SelectObject(dc, pen);
+        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+    }
+}
+
+/// Paints a solid down-facing triangle centered in `rc`.
+pub fn draw_chevron_down(dc: HDC, cx: i32, cy: i32, half_w: i32, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_b = SelectObject(dc, brush);
+        let old_p = SelectObject(dc, pen);
+        let pts = [
+            POINT {
+                x: cx - half_w,
+                y: cy - half_w / 2,
+            },
+            POINT {
+                x: cx + half_w,
+                y: cy - half_w / 2,
+            },
+            POINT {
+                x: cx,
+                y: cy + half_w / 2 + 1,
+            },
+        ];
+        Polygon(dc, pts.as_ptr(), 3);
+        SelectObject(dc, old_b);
+        SelectObject(dc, old_p);
         DeleteObject(brush);
         DeleteObject(pen);
     }
 }
 
-/// Paints an owner-drawn button in the current theme, double-buffered so that
-/// the Copy feedback does not flicker.
+/// Paints an owner-drawn button, nav item, segmented cell, or toggle in the
+/// active Apocra theme. Double-buffered to prevent flicker on state changes.
 pub fn draw_button(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered: bool, dpi: i32) {
     let style = Style::of(item.hwndItem);
+    match style {
+        Style::NavItem | Style::NavActive => {
+            draw_nav_item(item, theme, fonts, hovered, dpi, style == Style::NavActive);
+            return;
+        }
+        Style::Segment | Style::SegmentActive => {
+            draw_segment(
+                item,
+                theme,
+                fonts,
+                hovered,
+                dpi,
+                style == Style::SegmentActive,
+            );
+            return;
+        }
+        Style::Toggle => {
+            draw_toggle(item, theme, fonts, hovered, dpi);
+            return;
+        }
+        _ => {}
+    }
+
     let state = item.itemState;
     let pressed = state & ODS_SELECTED != 0;
     let disabled = state & ODS_DISABLED != 0;
     let focused = state & ODS_FOCUS != 0 && state & ODS_NOFOCUSRECT == 0;
 
-    let (fill, line, text) = match style {
-        Style::Primary if disabled => (theme.raised, theme.border, theme.muted),
-        Style::Primary if hovered || pressed => {
-            (theme.accent_hover, theme.accent_hover, theme.on_accent)
+    let (fill_brush, border_pen, text_color) = match style {
+        Style::Primary if disabled => (theme.panel_brush(), theme.border_pen(), theme.muted),
+        Style::Primary if pressed => (
+            theme.accent_pressed_brush,
+            theme.accent_pen(),
+            theme.accent_ink,
+        ),
+        Style::Primary if hovered => (
+            theme.accent_hover_brush,
+            theme.accent_pen(),
+            theme.accent_ink,
+        ),
+        Style::Primary => (theme.accent_brush(), theme.accent_pen(), theme.accent_ink),
+
+        Style::DangerSolid if disabled => (theme.panel_brush(), theme.border_pen(), theme.muted),
+        Style::DangerSolid if pressed => (
+            theme.danger_pressed_brush,
+            theme.danger_pen(),
+            theme.danger_ink,
+        ),
+        Style::DangerSolid if hovered => (
+            theme.danger_hover_brush,
+            theme.danger_pen(),
+            theme.danger_ink,
+        ),
+        Style::DangerSolid => (theme.danger_brush(), theme.danger_pen(), theme.danger_ink),
+
+        Style::Danger if disabled => (theme.panel_brush(), theme.border_pen(), theme.muted),
+        Style::Danger if pressed => (theme.selected_brush(), theme.danger_pen(), theme.danger),
+        Style::Danger if hovered => (
+            theme.control_hover_brush(),
+            theme.danger_pen(),
+            theme.danger,
+        ),
+        Style::Danger => (theme.panel_brush(), theme.border_pen(), theme.danger),
+
+        Style::Outline | Style::Icon if disabled => {
+            (theme.panel_brush(), theme.border_pen(), theme.muted)
         }
-        Style::Primary => (theme.accent, theme.accent, theme.on_accent),
-        Style::Danger if hovered || pressed => (theme.raised_hover, theme.danger, theme.danger),
-        Style::Danger => (theme.raised, theme.border, theme.danger),
-        _ if disabled => (theme.raised, theme.border, theme.muted),
-        _ if hovered || pressed => (theme.raised_hover, theme.border, theme.text),
-        _ => (theme.raised, theme.border, theme.text),
+        Style::Outline | Style::Icon if pressed => {
+            (theme.selected_brush(), theme.border_pen(), theme.text)
+        }
+        Style::Outline | Style::Icon if hovered => {
+            (theme.control_hover_brush(), theme.border_pen(), theme.text)
+        }
+        Style::Outline => (theme.page_brush(), theme.border_pen(), theme.text),
+        Style::Icon => (theme.panel_brush(), theme.border_pen(), theme.text),
+
+        _ if disabled => (theme.input_brush(), theme.border_pen(), theme.muted),
+        _ if pressed => (theme.selected_brush(), theme.border_pen(), theme.text),
+        _ if hovered => (theme.control_hover_brush(), theme.border_pen(), theme.text),
+        _ => (theme.input_brush(), theme.border_pen(), theme.text),
     };
-    let line = if focused { theme.accent } else { line };
+    let border_pen = if focused && !disabled {
+        theme.accent_pen()
+    } else {
+        border_pen
+    };
 
     let rc = item.rcItem;
     let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
     unsafe {
         let dc = CreateCompatibleDC(item.hDC);
         let bitmap = CreateCompatibleBitmap(item.hDC, w, h);
@@ -554,13 +945,26 @@ pub fn draw_button(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
             right: w,
             bottom: h,
         };
-        FillRect(dc, &area, theme.bg_brush());
-        round_rect(dc, &area, fill, line, scale(8, dpi));
+        if style == Style::Icon {
+            let bg = if pressed {
+                theme.selected_brush()
+            } else if hovered {
+                theme.control_hover_brush()
+            } else {
+                theme.bar_brush()
+            };
+            FillRect(dc, &area, bg);
+            if focused && !disabled {
+                frame_rect_pen(dc, &area, theme.accent_pen());
+            }
+        } else {
+            flat_rect(dc, &area, fill_brush, border_pen);
+        }
 
         let label = read_units(item.hwndItem);
         let old_font = SelectObject(dc, fonts.for_style(style));
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, text);
+        SetTextColor(dc, text_color);
         let mut text_rc = area;
         DrawTextW(
             dc,
@@ -574,5 +978,367 @@ pub fn draw_button(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
         SelectObject(dc, old_bitmap);
         DeleteObject(bitmap);
         DeleteDC(dc);
+    }
+}
+
+fn draw_nav_item(
+    item: &DRAWITEMSTRUCT,
+    theme: &Theme,
+    fonts: &Fonts,
+    hovered: bool,
+    dpi: i32,
+    active: bool,
+) {
+    let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+    let rc = item.rcItem;
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(item.hDC);
+        let bitmap = CreateCompatibleBitmap(item.hDC, w, h);
+        let old_bitmap = SelectObject(dc, bitmap);
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let fill = if active {
+            theme.selected_brush()
+        } else if hovered {
+            theme.control_hover_brush()
+        } else {
+            theme.page_brush()
+        };
+        FillRect(dc, &area, fill);
+
+        if active {
+            let bar = RECT {
+                left: 0,
+                top: 0,
+                right: scale(2, dpi).max(2),
+                bottom: h,
+            };
+            FillRect(dc, &bar, theme.accent_brush());
+        }
+        if focused {
+            frame_rect_pen(dc, &area, theme.accent_pen());
+        }
+
+        let label = read_units(item.hwndItem);
+        let f = if active { fonts.button } else { fonts.body };
+        let old_font = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, if active { theme.text } else { theme.muted });
+        let mut text_rc = RECT {
+            left: scale(16, dpi),
+            top: 0,
+            right: w - scale(8, dpi),
+            bottom: h,
+        };
+        DrawTextW(
+            dc,
+            label.as_ptr(),
+            label.len() as i32,
+            &mut text_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(dc, old_font);
+        BitBlt(item.hDC, rc.left, rc.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_bitmap);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+}
+
+fn draw_segment(
+    item: &DRAWITEMSTRUCT,
+    theme: &Theme,
+    fonts: &Fonts,
+    hovered: bool,
+    dpi: i32,
+    active: bool,
+) {
+    let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+    let rc = item.rcItem;
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(item.hDC);
+        let bitmap = CreateCompatibleBitmap(item.hDC, w, h);
+        let old_bitmap = SelectObject(dc, bitmap);
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let fill = if active {
+            theme.selected_brush()
+        } else if hovered {
+            theme.control_hover_brush()
+        } else {
+            theme.input_brush()
+        };
+        let pen = if focused {
+            theme.accent_pen()
+        } else {
+            theme.border_pen()
+        };
+        flat_rect(dc, &area, fill, pen);
+
+        if active {
+            let line = RECT {
+                left: 1,
+                top: h - scale(2, dpi).max(2),
+                right: w - 1,
+                bottom: h,
+            };
+            FillRect(dc, &line, theme.accent_brush());
+        }
+
+        let label = read_units(item.hwndItem);
+        let f = if active { fonts.button } else { fonts.body };
+        let old_font = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, if active { theme.text } else { theme.muted });
+        let mut text_rc = area;
+        DrawTextW(
+            dc,
+            label.as_ptr(),
+            label.len() as i32,
+            &mut text_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(dc, old_font);
+        BitBlt(item.hDC, rc.left, rc.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_bitmap);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+}
+
+/// Reusable square toggle control (40x20 track, square thumb).
+/// Currently prepared for upcoming settings plans.
+#[allow(dead_code)]
+pub fn draw_toggle(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered: bool, dpi: i32) {
+    let checked = unsafe { SendMessageW(item.hwndItem, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+    let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+    let rc = item.rcItem;
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let d = |v| scale(v, dpi);
+    unsafe {
+        let dc = CreateCompatibleDC(item.hDC);
+        let bitmap = CreateCompatibleBitmap(item.hDC, w, h);
+        let old_bitmap = SelectObject(dc, bitmap);
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        FillRect(dc, &area, theme.panel_brush());
+
+        let tw = d(40);
+        let th = d(20);
+        let ty = (h - th) / 2;
+        let track = RECT {
+            left: 0,
+            top: ty,
+            right: tw,
+            bottom: ty + th,
+        };
+        let track_fill = if checked {
+            theme.accent_brush()
+        } else if hovered {
+            theme.control_hover_brush()
+        } else {
+            theme.input_brush()
+        };
+        let track_pen = if focused || checked {
+            theme.accent_pen()
+        } else {
+            theme.border_strong_pen()
+        };
+        flat_rect(dc, &track, track_fill, track_pen);
+
+        let inset = d(3).max(2);
+        let thumb_s = th - inset * 2;
+        let thumb_x = if checked { tw - inset - thumb_s } else { inset };
+        let thumb = RECT {
+            left: thumb_x,
+            top: ty + inset,
+            right: thumb_x + thumb_s,
+            bottom: ty + inset + thumb_s,
+        };
+        FillRect(
+            dc,
+            &thumb,
+            if checked {
+                theme.white_brush
+            } else {
+                theme.border_strong_brush()
+            },
+        );
+
+        let label = read_units(item.hwndItem);
+        if !label.is_empty() {
+            let old_font = SelectObject(dc, fonts.body);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, theme.text);
+            let mut text_rc = RECT {
+                left: tw + d(10),
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                label.len() as i32,
+                &mut text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(dc, old_font);
+        }
+
+        BitBlt(item.hDC, rc.left, rc.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_bitmap);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+}
+
+/// Draws an owner-drawn `COMBOBOX` item (both the closed box and open list rows).
+pub fn draw_combo_item(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, dpi: i32) {
+    let rc = item.rcItem;
+    let is_edit = item.itemState & ODS_COMBOBOXEDIT != 0;
+    let is_selected = item.itemState & ODS_SELECTED != 0;
+    let is_focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+    let dc = item.hDC;
+
+    let fill = if is_edit || is_selected {
+        theme.selected_brush()
+    } else {
+        theme.panel_brush()
+    };
+    unsafe {
+        FillRect(dc, &rc, fill);
+        if !is_edit && is_selected {
+            let bar = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.left + scale(2, dpi).max(2),
+                bottom: rc.bottom,
+            };
+            FillRect(dc, &bar, theme.accent_brush());
+        }
+        if is_edit && is_focused {
+            frame_rect_pen(dc, &rc, theme.accent_pen());
+        }
+
+        if item.itemID != u32::MAX {
+            let len = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, item.itemID as usize, 0);
+            if len > 0 {
+                let mut buf = vec![0u16; len as usize + 1];
+                SendMessageW(
+                    item.hwndItem,
+                    CB_GETLBTEXT,
+                    item.itemID as usize,
+                    buf.as_mut_ptr() as isize,
+                );
+                let old_font = SelectObject(dc, fonts.body);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, theme.text);
+                let mut text_rc = RECT {
+                    left: rc.left + scale(12, dpi),
+                    top: rc.top,
+                    right: rc.right - scale(if is_edit { 28 } else { 12 }, dpi),
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    dc,
+                    buf.as_ptr(),
+                    len as i32,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(dc, old_font);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn combo_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_PAINT {
+        let res = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+        let app = super::app::app();
+        let theme = app.theme.borrow();
+        let dpi = dpi_of(hwnd);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetClientRect(hwnd, &mut rc);
+            let dc = GetDC(hwnd);
+            if !dc.is_null() {
+                let focused = GetFocus() == hwnd;
+                let pen = if focused {
+                    theme.accent_pen()
+                } else {
+                    theme.border_pen()
+                };
+                let (w_box, h_box) = (rc.right - rc.left, rc.bottom - rc.top);
+                // Paint the closed dropdown chrome over the native arrow box.
+                let arrow_w = scale(28, dpi);
+                let arrow_rc = RECT {
+                    left: (rc.right - arrow_w).max(rc.left),
+                    top: rc.top + 1,
+                    right: rc.right - 1,
+                    bottom: rc.bottom - 1,
+                };
+                FillRect(dc, &arrow_rc, theme.selected_brush());
+                draw_chevron_down(
+                    dc,
+                    rc.right - arrow_w / 2,
+                    rc.top + h_box / 2,
+                    scale(4, dpi),
+                    theme.text,
+                );
+                let _ = w_box;
+                frame_rect_pen(dc, &rc, pen);
+                ReleaseDC(hwnd, dc);
+            }
+        }
+        return res;
+    }
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        invalidate(hwnd);
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+/// Subclasses a native `COMBOBOX` so the closed box matches the Apocra design
+/// while keeping native keyboard handling, screen readers, and `CB_*` messages.
+pub fn subclass_combo(hwnd: HWND) {
+    unsafe {
+        SetWindowSubclass(hwnd, Some(combo_subclass_proc), 1, 0);
     }
 }

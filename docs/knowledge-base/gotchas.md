@@ -16,13 +16,12 @@
   `set_text` can re-enter the window procedure and panic the `RefCell`.
 - Handle button actions from `WM_APP_CLICK`, not `WM_COMMAND`: the action usually
   destroys the button.
-- A modal message box runs its own loop, so timers (including auto-lock) still
-  fire. Re-check state afterwards.
+- A modal window (`confirm_delete`) runs its own loop, so timers (including
+  auto-lock) still fire. Re-check state afterwards.
 - `button_name` and `timer_name` fall back to "unknown", and `Style::of` maps
   numbers back to variants with a default, so the compiler will not flag a missing
   entry in any of the three.
 - Every new control must be placed in `layout`, or it stays zero-sized.
-- The Settings page does not scroll and has room for only about one more row.
 - A combo box's height includes its drop-down list.
 - `IsWindowVisible` is false for children of a hidden parent; see
   `show_if_changed`.
@@ -43,7 +42,7 @@
 
 ## End-to-end test
 
-- Control ids, message numbers, row height (54) and some UI strings and log lines
+- Control ids, message numbers, row height (56) and some UI strings and log lines
   are duplicated in `e2e.ps1`.
 - Sections depend on state left by earlier ones.
 - PowerShell variables are case insensitive, hence the `$ID_`/`$S_` prefixes.

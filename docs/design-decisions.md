@@ -7,7 +7,7 @@ decision a future reader might question.
 ## Platform and stack
 
 ### Native Win32 through `windows-sys`
-No GPU context, webview or runtime: a single small executable (about 2.4 MB) and
+No GPU context, webview or runtime: a single small executable (about 2.5 MB) and
 no idle CPU. Native password fields also refuse to give their text to other
 processes. **Cost:** Windows-only UI, `unsafe` FFI, and hand-written layout, theme
 and DPI handling.
@@ -72,7 +72,7 @@ Repeated presses are common when pasting fails, so a short debounce window reuse
 the plaintext. Each press restarts it; a different account replaces and wipes it.
 Setting it to 0 decrypts every time.
 
-### Auto-lock measures use of Latchkey, not of the computer
+### Auto-lock measures use of Apocra, not of the computer
 It locks even while you are busy elsewhere. Focus changes deliberately do not
 count, so switching apps cannot postpone it.
 
@@ -93,9 +93,22 @@ Configurable, because people expect different things from X.
 ### CSV import does not import tags
 CSV import (not yet built) has no tag column and no way
 to tag accounts during import, which keeps the hand-written format quick to type.
-Tags are added in Latchkey afterwards.
+Tags are added in Apocra afterwards.
 
 ## UI construction
+
+### Apocra visual restyle with native controls
+The UI uses sharp 0–2 px flat surfaces, a fixed sage accent (`#6CC49B`) with dark
+ink (`#14171D`), cached GDI brushes/pens per theme (dark, light, and Windows High
+Contrast), side-navigated Settings sections, a custom flat title bar using
+`WM_NCCALCSIZE`/`WM_NCHITTEST` (keeping snap layouts and resize edges), owner-drawn
+native `COMBOBOX` controls (preserving keyboard, screen readers, and `CB_*`
+messages), push-like auto radio buttons for segmented choices, and a custom themed
+delete confirmation modal (`ApocraModal`). Single-field updates
+(`Controller::update_setting` / `update_ui_pref`) prevent unmounted Settings
+sections from resetting stored values. **Cost:** extra Win32 non-client and
+owner-draw code, and GDI fallback fonts until Inter/JetBrains Mono `.ttf` files
+are bundled.
 
 ### Pages are destroyed and rebuilt
 No stale state, and secret fields are wiped on the way out. **Cost:** input is

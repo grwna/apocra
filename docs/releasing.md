@@ -47,7 +47,7 @@ them.
 
 The workflow runs CI (formatting, both `clippy` commands, native tests, the
 Windows build and the Windows UI tests) first, then builds and publishes
-`latchkey-<tag>-windows-x86_64.exe` with `SHA256SUMS` and `SHA512SUMS`. A version
+`apocra-<tag>-windows-x86_64.exe` with `SHA256SUMS` and `SHA512SUMS`. A version
 that differs from the workspace version in the root `Cargo.toml` only warns. An
 existing release is never overwritten: publish a new tag instead.
 
@@ -57,7 +57,7 @@ what you develop on.
 ## Verifying a download
 
 ```powershell
-(Get-FileHash .\latchkey-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\apocra-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 The binary is unsigned, so SmartScreen may warn.

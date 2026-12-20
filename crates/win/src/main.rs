@@ -2,7 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
-use latchkey_app as _;
+use apocra_app as _;
 
 #[cfg(windows)]
 mod ui;
@@ -15,7 +15,7 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     eprintln!(
-        "Latchkey's interface is Windows only. Build with `cargo win` and run the .exe on Windows."
+        "Apocra's interface is Windows only. Build with `cargo win` and run the .exe on Windows."
     );
     std::process::exit(1);
 }

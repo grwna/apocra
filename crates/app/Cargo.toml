@@ -1,5 +1,5 @@
 [package]
-name = "latchkey-app"
+name = "apocra-app"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -8,4 +8,4 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-latchkey = { path = "../core" }
+apocra = { path = "../core" }

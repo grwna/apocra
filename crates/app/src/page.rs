@@ -1,6 +1,32 @@
 //! Page identity and navigation rules shared by every front end.
 
-use latchkey::AccountId;
+use apocra::AccountId;
+
+/// Which section of Settings is currently shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Security,
+    Appearance,
+}
+
+impl SettingsSection {
+    pub fn name(self) -> &'static str {
+        match self {
+            SettingsSection::General => "general",
+            SettingsSection::Security => "security",
+            SettingsSection::Appearance => "appearance",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsSection::General => "General",
+            SettingsSection::Security => "Security",
+            SettingsSection::Appearance => "Appearance",
+        }
+    }
+}
 
 /// Which screen a window is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,7 +36,7 @@ pub enum Page {
     List,
     /// `None` is a new account.
     Edit(Option<AccountId>),
-    Settings,
+    Settings(SettingsSection),
     ChangeMaster,
 }
 
@@ -32,7 +58,11 @@ impl Page {
             Page::List => "account list",
             Page::Edit(None) => "new account",
             Page::Edit(Some(_)) => "edit account",
-            Page::Settings => "settings",
+            Page::Settings(section) => match section {
+                SettingsSection::General => "settings (general)",
+                SettingsSection::Security => "settings (security)",
+                SettingsSection::Appearance => "settings (appearance)",
+            },
             Page::ChangeMaster => "change master password",
         }
     }
@@ -44,15 +74,15 @@ impl Page {
             Page::Unlock => "Unlock",
             Page::Edit(_) => "Save",
             Page::ChangeMaster => "Change password",
-            Page::List | Page::Settings => "Enter",
+            Page::List | Page::Settings(_) => "Enter",
         }
     }
 
     /// Decides what navigating back does from this page.
     pub fn back(self, is_popup: bool, has_search: bool) -> BackAction {
         match self {
-            Page::Edit(_) | Page::Settings => BackAction::Goto(Page::List),
-            Page::ChangeMaster => BackAction::Goto(Page::Settings),
+            Page::Edit(_) | Page::Settings(_) => BackAction::Goto(Page::List),
+            Page::ChangeMaster => BackAction::Goto(Page::Settings(SettingsSection::Security)),
             _ if is_popup => BackAction::HidePopup,
             Page::List if has_search => BackAction::ClearSearch,
             _ => BackAction::None,

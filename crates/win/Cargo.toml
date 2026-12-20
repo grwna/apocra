@@ -1,16 +1,16 @@
 [package]
-name = "latchkey-win"
+name = "apocra-win"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "latchkey"
+name = "apocra"
 path = "src/main.rs"
 
 [dependencies]
-latchkey = { path = "../core" }
-latchkey-app = { path = "../app" }
+apocra = { path = "../core" }
+apocra-app = { path = "../app" }
 zeroize = "1.9.2"
 
 [target."cfg(windows)".dependencies]

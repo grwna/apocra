@@ -1,8 +1,8 @@
 //! Writes passwords to the clipboard without leaving copies behind.
 
 use super::kit::wide;
-use latchkey::observe::{self, Event};
-use latchkey_app::Cleared;
+use apocra::observe::{self, Event};
+use apocra_app::Cleared;
 use std::ptr::copy_nonoverlapping;
 use std::thread::sleep;
 use std::time::Duration;

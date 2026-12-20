@@ -800,7 +800,7 @@ mod tests {
         fn new() -> Self {
             let tag: [u8; 8] = crypto::random_bytes().unwrap();
             let name: String = tag.iter().map(|b| format!("{b:02x}")).collect();
-            let dir = std::env::temp_dir().join(format!("latchkey-test-{name}"));
+            let dir = std::env::temp_dir().join(format!("apocra-test-{name}"));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("vault.db");
             Self { dir, path }

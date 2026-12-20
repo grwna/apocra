@@ -9,7 +9,6 @@ are descriptions, not commitments to fix.
 | [no-schema-migration](no-schema-migration.md) | Storage | Medium (blocks some features) |
 | [no-change-tracking](no-change-tracking.md) | Storage | Blocks sync |
 | [unsigned-release-binaries](unsigned-release-binaries.md) | Release | Low |
-| [settings-page-space](settings-page-space.md) | UI | Low |
 | [malformed-rows-skipped-silently](malformed-rows-skipped-silently.md) | Storage | Low |
 | [delete-unknown-account-succeeds](delete-unknown-account-succeeds.md) | Core API | Low |
 | [manifest-version-manual](manifest-version-manual.md) | Release | Low |

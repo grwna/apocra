@@ -1,16 +1,27 @@
 # Design guide
 
-How Latchkey's interface should look. **Status: proposed, not yet implemented.**
-The app today uses rounded corners, Segoe UI and a brighter blue (`#2F6FEB`)
-(`src/ui/kit.rs`).
+How Apocra's interface should look. **Status: implemented** in
+`crates/win/src/ui/`. Fonts request `Inter` and `JetBrains Mono` and fall back
+cleanly to system UI/monospace fonts until bundled `.ttf` resources are added.
 
-The style follows the ArtCraft launcher. Borrow the style, not its logo, artwork
-or name. Colours below were sampled from screenshots of it; sizes are estimates
-from them.
+## Brand
+
+**Tagline:** One quiet, zero-bloat vault for all your local passwords.
+
+**Pitch:** A lightweight local password manager that stays hidden in your system
+tray, copies passwords on demand, and never shows them on screen.
+
+The [Apocra mockups](plans/references/) are the visual source of truth:
+[locked](plans/references/ref_locked.jpeg),
+[dark main window](plans/references/ref_main_window.jpeg),
+[light main window](plans/references/ref_main_window_light.jpeg),
+[settings](plans/references/ref_settings.jpeg), and
+[tray popup](plans/references/ref_tray.jpeg). These reference files may be local
+and untracked.
 
 ## Principles
 
-1. **Flat and square.** No shadows, gradients or rounded corners.
+1. **Sharp and flat.** Use 0–2 px corner radii; no drop shadows or glossy gradients.
 2. **Borders and tone give structure.** 1 px lines, and surfaces that step
    slightly in brightness.
 3. **One accent, used sparingly:** where you are, what is selected, what has focus.
@@ -22,54 +33,33 @@ from them.
 
 | Token | Dark | Light | Used for |
 |---|---|---|---|
-| `page` | `#0D0E11` | `#F5F6F8` | window background |
-| `bar` | `#111216` | `#FFFFFF` | toolbar strip |
-| `panel` | `#14161B` | `#FFFFFF` | cards, grouped settings, rows |
-| `input` | `#161920` | `#F7F8FA` | fields, idle navigation and segments |
-| `control` | `#1B1F27` | `#F7F8FA` | tonal buttons |
-| `selected` | `#1E222D` | `#FFFFFF` | active segment or nav item, closed dropdown |
-| `divider` | `#222630` | `#E5E8EE` | lines inside a panel |
-| `border` | `#2B3039` | `#D3D8E2` | panels, buttons, fields |
+| `page` | `#14171D` | `#F4F6F8` | window background |
+| `bar` | `#14171D` | `#FFFFFF` | toolbar and title bar |
+| `panel` | `#1E222B` | `#FFFFFF` | cards, grouped settings, rows |
+| `input` | `#1E222B` | `#FFFFFF` | fields and idle controls |
+| `control` | `#1E222B` | `#FFFFFF` | tonal buttons |
+| `selected` | subtle dark-sage tint | subtle sage tint | selected item or control |
+| `divider` | `#2E3440` | `#D0D7DE` | lines inside a panel |
+| `border` | `#2E3440` | `#D0D7DE` | panels, buttons, fields |
 | `border-strong` | `#404957` | `#C9D0DD` | open menus, toggle track |
-| `text` | `#F2F3F5` | `#1A1D23` | primary text |
-| `muted` | `#A0A3AC` | `#5B5F69` | descriptions, placeholders, idle labels |
-| `accent` | `#5468FF` | `#3B54E5` | underlines, focus and selection borders |
-| `accent-fill` | `#3B54E5` | `#3B54E5` | primary button and menu selection, with white text |
-| `accent-hover` | `#4A61F0` | `#4A61F0` | hovered primary button |
-| `accent-pressed` | `#3248C9` | `#3248C9` | pressed primary button |
-| `danger` | `#F0716B` | `#C62F2A` | destructive text and errors (today's values) |
+| `text` | `#E5E9F0` | `#1F2328` | primary text |
+| `muted` | `#8A94A6` | `#57606A` | descriptions, placeholders, idle labels |
+| `accent` | `#6CC49B` | `#6CC49B` | underlines, focus and selection borders |
+| `accent-fill` | `#6CC49B` | `#6CC49B` | primary button and selected controls |
+| `accent-hover` | lighter sage | lighter sage | hovered primary button |
+| `accent-pressed` | darker sage | darker sage | pressed primary button |
+| `danger` | `#F0716B` | `#C62F2A` | destructive actions and errors |
 
-`divider` in light mode is chosen, not sampled. `accent-fill` uses the darker blue
-in both themes: white on `#5468FF` is 4.4:1, just under the 4.5:1 guideline.
-
-In light mode `selected` is white on a `#F7F8FA` track, so the accent underline
-and bold label must carry the state. Borders are deliberately faint (about 1.4:1),
-so never rely on a border alone to show that something is focused or selected.
-
-### Accent presets
-
-Blue is the default and the values above. The user can choose one of the others in
-Settings. `accent` differs by
-theme; the other three are the same in both.
-
-| Preset | `accent` dark | `accent` light and `accent-fill` | `accent-hover` | `accent-pressed` |
-|---|---|---|---|---|
-| Blue | `#5468FF` | `#3B54E5` | `#4A61F0` | `#3248C9` |
-| Violet | `#9B7BFF` | `#6D45D9` | `#7A54E3` | `#5B37BC` |
-| Teal | `#2BB8AE` | `#0B7A73` | `#0D837B` | `#09655F` |
-| Green | `#45B36B` | `#1F7A43` | `#23834A` | `#196437` |
-| Orange | `#F08A3C` | `#B45309` | `#BB5A0E` | `#944407` |
-| Pink | `#F06BA8` | `#BE2F6E` | `#C93A79` | `#9E255A` |
-
-White text on every fill and hover colour is at least 4.5:1 (computed). The
-presets other than Blue have not been seen on screen.
+The accent is fixed: `#6CC49B` is the only brand accent. Use dark ink
+(`#14171D`) on sage-filled controls in both themes. Hover and pressed treatments
+stay within the sage palette. A selected item also has a visible accent bar; do
+not rely on colour alone for focus or selection.
 
 ## Type
 
-**Font:** Figtree (SIL Open Font License), embedded in the app, in Regular and
-SemiBold. The references appear to use it; a screenshot cannot confirm this.
-Include its licence file. Fall back to Segoe UI, and for characters Figtree lacks.
-Paths and codes use Consolas.
+**UI font:** Inter, embedded in the app. **Monospace:** JetBrains Mono for paths,
+codes and logs. Bundle both fonts with their licence notices and provide a
+readable system-font fallback.
 
 | Style | Size at 96 DPI | Weight | Colour | Used for |
 |---|---|---|---|---|
@@ -98,7 +88,7 @@ button per page or row.
 
 | Kind | Fill | Use |
 |---|---|---|
-| Primary | `accent-fill`, white text, border the same colour | the main action: Unlock, Save, Get PW |
+| Primary | `accent-fill`, `#14171D` text, border the same colour | the main action: Unlock, Save, Copy |
 | Tonal | `control` | important secondary actions |
 | Outline | transparent | everything else |
 | Danger | transparent, `danger` text | Delete, Remove |
@@ -118,7 +108,8 @@ arrow, Show). Focus: `accent` border. Error: `danger` message below the field.
 - **Closed:** a box like a button, `selected` fill, value on the left, solid
   down-triangle on the right.
 - **Open:** a panel just below with `border-strong`, items 36 high with 4 px
-  inset. The current or hovered item is filled `accent-fill` with white text.
+  inset. The current or hovered item has a subtle sage-tinted fill and a
+  1–2 px `#6CC49B` bar on the left.
 
 ### Segmented control
 
@@ -149,21 +140,43 @@ line, actions on the right. Hover fills the row one step brighter.
 
 ### Menus, dialogs, status
 
-Menus follow the open dropdown. Destructive confirmations may stay native dialogs.
-Status text is Small and muted, errors in `danger`.
+Menus follow the open dropdown. Destructive confirmations use a custom modal
+matching the active theme's `panel` and `border`: the text is
+`Delete "X"? Its password cannot be recovered.`, with a solid crimson `Delete`
+button and an outlined `Cancel` button. Status text is Small and muted, errors in
+`danger`.
+
+### Icons and images
+
+| Asset | Use |
+|---|---|
+| `../assets/branding/apocra.png` | Source for the main application icon |
+| `../assets/branding/apocra_icon_nobg.png` | Normal tray icon source |
+| `../assets/branding/apocra_icon_lock_nobg.png` | Locked tray icon source |
+| `../assets/branding/apocra_shield.png` | Filled shield-key above the lock-screen heading |
+| `../assets/branding/apocra_shield_hollow.png` | Small title-bar mark only |
+| `../assets/branding/banner.jpeg` | README banner and social preview source |
+
+The title bar and tray glyphs must remain legible at their smallest sizes.
+Although `ref_tray.jpeg` shows a small shield in the popup, do not add that mark
+to the tray popup. The normal and locked system-tray glyphs are separate assets.
 
 ## Page layouts
 
 | Page | Layout |
 |---|---|
-| Lock, setup | a centred panel no wider than 400, fields stacked, one primary button |
-| Account list | `bar` with search and icon buttons; list panel below; status at the foot |
+| Lock, setup | filled shield-key, `Apocra is locked` heading, then a centred panel no wider than 400, fields stacked, one primary button |
+| Account list | `bar` with search and icon buttons; list panel below; `Copy` action; status at the foot |
 | Edit | title, then one panel of labelled fields; Save (primary) and Cancel (outline) |
 | Settings | side navigation (General, Security, Appearance; later Profile, Sync) and grouped panels |
 | Popup | list layout at 16 margin, no side navigation |
 
-Keep the native title bar, coloured to match `bar` where Windows allows it. A
-custom title bar would lose snap layouts and accessibility for little gain.
+Use a custom flat title bar: a small shield-key mark and `Apocra` on the left;
+flat minimize (`—`), maximize (`□`) and close (`×`) buttons on the right,
+separated by 1 px hairline dividers. Preserve keyboard access, Windows snap
+layouts, resizing and accessible names.
+
+The tray menu's quit action is `Quit Apocra`.
 
 ## Accessibility and states
 

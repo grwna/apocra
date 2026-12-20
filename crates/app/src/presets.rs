@@ -1,6 +1,6 @@
 //! Setting presets and conversions shared by every front end.
 
-use latchkey::{CloseAction, ThemeChoice};
+use apocra::{CloseAction, ThemeChoice};
 
 pub const CACHE_PRESETS: &[(u32, &str)] = &[
     (0, "Off (decrypt on every press)"),

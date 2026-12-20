@@ -13,6 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const ICON_ID: u32 = 1;
 pub const ICON_APP: u16 = 1;
 pub const ICON_LOCKED: u16 = 2;
+pub const ICON_TRAY: u16 = 3;
+pub const ICON_SHIELD: u16 = 4;
+pub const ICON_SHIELD_HOLLOW: u16 = 5;
 
 fn base(hwnd: HWND) -> NOTIFYICONDATAW {
     // SAFETY: NOTIFYICONDATAW is plain data, valid when zeroed.
@@ -24,13 +27,13 @@ fn base(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 fn set_appearance(data: &mut NOTIFYICONDATAW, locked: bool) {
-    let id = if locked { ICON_LOCKED } else { ICON_APP };
+    let id = if locked { ICON_LOCKED } else { ICON_TRAY };
     // SAFETY: the out pointer is valid and the id names an embedded icon.
     unsafe { LoadIconMetric(hinstance(), wide_id(id), LIM_SMALL, &mut data.hIcon) };
     let tip = if locked {
-        "Latchkey (locked)"
+        "Apocra (locked)"
     } else {
-        "Latchkey (unlocked)"
+        "Apocra (unlocked)"
     };
     copy_wide(tip, &mut data.szTip);
     data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;

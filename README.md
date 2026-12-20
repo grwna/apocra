@@ -1,8 +1,10 @@
-# Latchkey
+# Apocra
 
-A lightweight local password manager for Windows. It runs as a normal window or
-from the system tray, where clicking the icon opens a small popup listing your
-accounts with a "Get PW" button on each, which copies that password.
+![Apocra banner](assets/branding/banner.jpeg)
+
+One quiet, zero-bloat vault for all your local passwords. It runs as a normal
+window or from the system tray, where clicking the icon opens a small popup
+listing your accounts with a "Copy" button on each, which copies that password.
 
 Passwords are write-only: once saved they can never be viewed in the app, only
 copied to the clipboard.
@@ -14,7 +16,7 @@ mingw-w64):
 
 ```sh
 cargo win
-# target/x86_64-pc-windows-gnu/release/latchkey.exe
+# target/x86_64-pc-windows-gnu/release/apocra.exe
 ```
 
 The result is one self-contained `.exe`. Copy it somewhere on the Windows side and
@@ -23,7 +25,7 @@ run it; running it from a `\\wsl$` path is not recommended.
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the tray |
-| `--vault <path>` | Use a different vault file (default `%APPDATA%\Latchkey\vault.db`) |
+| `--vault <path>` | Use a different vault file (default `%APPDATA%\Apocra\vault.db`; falls back to legacy `%APPDATA%\Latchkey\vault.db` if only that exists) |
 | `--debug` | Open a terminal alongside the app showing what it does (see below) |
 | `--log-file <path>` | Also save that log to a file. Implies `--debug` |
 
@@ -60,9 +62,8 @@ are lost.
 ## Design
 
 The code is a workspace split into a portable core with no UI (`crates/core`,
-package `latchkey`), a shared app crate (`crates/app`, package `latchkey-app`,
-currently a scaffold), and a Win32 front end (`crates/win`, package
-`latchkey-win`, binary `latchkey`).
+package `apocra`), a shared app crate (`crates/app`, package `apocra-app`), and a
+Win32 front end (`crates/win`, package `apocra-win`, binary `apocra`).
 
 | Choice | Why |
 |---|---|
@@ -85,19 +86,19 @@ unencrypted, because they have to apply before the vault is unlocked.
 already did. Each press restarts that window, at most one plaintext is cached, and
 a timer wipes it on expiry. Passwords are marked to stay out of Windows clipboard
 history and cloud sync. The clipboard is emptied after a configurable delay, on lock
-and on quit, but only if it still holds what Latchkey put there.
+and on quit, but only if it still holds what Apocra put there.
 
-**Auto-lock.** Counts time since you last used Latchkey itself, not the computer, so
+**Auto-lock.** Counts time since you last used Apocra itself, not the computer, so
 it locks even if you are busy in other apps. It is timer-driven, with no polling.
 
 ## Debug mode
 
-`latchkey.exe --debug` opens a terminal next to the app that shows, live, how data
+`apocra.exe --debug` opens a terminal next to the app that shows, live, how data
 moves between its parts:
 
 ```
   time (s)      from   to         what
-    4.102       user → app        pressed Get PW for account 9ea1cf55 (tray popup)
+    4.102       user → app        pressed Copy for account 9ea1cf55 (tray popup)
     4.102      cache → vault      miss for account 9ea1cf55
     4.102         db → vault      SELECT accounts.password of account 9ea1cf55: 59 B [c3a1f09d..7be20c14]
     4.102     crypto → vault      decrypted password of account 9ea1cf55 from 59 B [c3a1f09d..7be20c14] in 31.0µs
@@ -105,7 +106,7 @@ moves between its parts:
     4.103      vault → cache      holding password of account 9ea1cf55 for 5.0s
 ```
 
-Closing the terminal or pressing Ctrl+C in it quits the app cleanly. If Latchkey is
+Closing the terminal or pressing Ctrl+C in it quits the app cleanly. If Apocra is
 already running, it has to be quit first for `--debug` to take effect.
 
 **Secrets can't reach the log.** Events only have fields that can't hold a secret:

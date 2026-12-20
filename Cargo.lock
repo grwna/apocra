@@ -13,6 +13,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "apocra"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chacha20poly1305",
+ "getrandom",
+ "rusqlite",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
+name = "apocra-app"
+version = "0.1.0"
+dependencies = [
+ "apocra",
+]
+
+[[package]]
+name = "apocra-win"
+version = "0.1.0"
+dependencies = [
+ "apocra",
+ "apocra-app",
+ "embed-resource",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,36 +280,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "latchkey"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "chacha20poly1305",
- "getrandom",
- "rusqlite",
- "windows-sys 0.101.0",
- "zeroize",
-]
-
-[[package]]
-name = "latchkey-app"
-version = "0.1.0"
-dependencies = [
- "latchkey",
-]
-
-[[package]]
-name = "latchkey-win"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "latchkey",
- "latchkey-app",
- "windows-sys 0.101.0",
- "zeroize",
 ]
 
 [[package]]

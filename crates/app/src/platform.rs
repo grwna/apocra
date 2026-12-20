@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-/// Delay before the "Copied" row label resets back to "Get PW".
+/// Delay before the "Copied" row label resets back to "Copy".
 pub const FEEDBACK_MS: u64 = 1500;
 /// Delay between retries when another program is holding the clipboard.
 pub const CLIPBOARD_RETRY_MS: u64 = 500;

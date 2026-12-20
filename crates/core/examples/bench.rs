@@ -1,11 +1,11 @@
 //! Measures what the user actually waits for. Run with
 //! `cargo run --release --example bench`, or cross-compile it and run it on Windows.
 
-use latchkey::{Settings, Vault};
+use apocra::{Settings, Vault};
 use std::time::{Duration, Instant};
 
 fn main() {
-    let dir = std::env::temp_dir().join(format!("latchkey-bench-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("apocra-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("vault.db");
     let master = b"benchmark master password";

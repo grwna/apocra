@@ -1,5 +1,5 @@
 [package]
-name = "latchkey"
+name = "apocra"
 version.workspace = true
 edition.workspace = true
 description = "Lightweight local password manager with a system tray popup"

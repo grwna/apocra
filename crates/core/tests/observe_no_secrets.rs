@@ -4,8 +4,8 @@
 //! The sink is process-wide, which is why this is its own test binary with one
 //! test in it.
 
-use latchkey::observe::{self, Event, Sink};
-use latchkey::{Settings, Vault};
+use apocra::observe::{self, Event, Sink};
+use apocra::{Settings, Vault};
 use std::sync::{Arc, Mutex};
 
 const MASTER: &str = "CANARY-master-password";
@@ -33,7 +33,7 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     let capture = Capture::default();
     assert!(observe::install(Box::new(capture.clone())));
 
-    let dir = std::env::temp_dir().join(format!("latchkey-observe-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("apocra-observe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("vault.db");
 

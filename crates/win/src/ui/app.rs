@@ -1,4 +1,5 @@
-//! Application state, window procedures and the message loop.
+//! Application state, window procedures, custom title bar, delete modal, and
+//! the message loop.
 
 use super::clipboard;
 use super::debug_console;
@@ -7,12 +8,12 @@ use super::list::{self, ListState};
 use super::options;
 use super::pages::{self, ID_MASTER, ID_OK, ID_SEARCH};
 use super::tray;
-use latchkey::observe::{self, Event, Window};
-use latchkey::vault::VaultKey;
-use latchkey::{AccountId, CloseAction, Result, SecretBuf, UiPrefs, Vault};
-pub use latchkey_app::Page;
-use latchkey_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
-use latchkey_app::{Cleared, Controller, CopyOutcome, Platform, Timer, TimerEffect};
+use apocra::observe::{self, Event, Window};
+use apocra::vault::VaultKey;
+use apocra::{AccountId, CloseAction, Result, SecretBuf, UiPrefs, Vault};
+use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING, delete_confirm_message};
+use apocra_app::{Cleared, Controller, CopyOutcome, Platform, Timer, TimerEffect};
+pub use apocra_app::{Page, SettingsSection};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -23,6 +24,7 @@ use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -45,9 +47,20 @@ const MENU_OPEN: u32 = 1;
 const MENU_LOCK: u32 = 2;
 const MENU_QUIT: u32 = 3;
 
-const WINDOW_CLASS: &str = "LatchkeyWindow";
+const WINDOW_CLASS: &str = "ApocraWindow";
+const MODAL_CLASS: &str = "ApocraModal";
 const POPUP_W: i32 = 340;
 const POPUP_H: i32 = 460;
+pub const TITLEBAR_HEIGHT: i32 = 36;
+const TITLEBAR_BTN_W: i32 = 46;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleBtn {
+    None,
+    Min,
+    Max,
+    Close,
+}
 
 fn timer_id(timer: Timer) -> usize {
     match timer {
@@ -113,8 +126,17 @@ pub struct Surface {
     pub dpi: Cell<i32>,
     pub fonts: RefCell<Fonts>,
     pub list: ListState,
-    /// Edit controls and the rounded frames painted around them.
+    /// Edit controls and the square frames painted around them.
     pub frames: RefCell<Vec<(HWND, RECT)>>,
+    /// Filled panels painted behind grouped controls and dividers inside them.
+    pub panels: RefCell<Vec<RECT>>,
+    pub dividers: RefCell<Vec<RECT>>,
+    /// Solid `bar`-coloured rectangles (e.g. account list header toolbar).
+    pub bars: RefCell<Vec<RECT>>,
+    /// Optional shield icon shown above the Lock/Setup heading.
+    pub shield_rect: Cell<Option<RECT>>,
+    shield_icon: Cell<HICON>,
+    title_icon: Cell<HICON>,
     saved_focus: Cell<HWND>,
 }
 
@@ -128,6 +150,12 @@ impl Surface {
             fonts: RefCell::new(Fonts::new(96)),
             list: ListState::new(),
             frames: RefCell::new(Vec::new()),
+            panels: RefCell::new(Vec::new()),
+            dividers: RefCell::new(Vec::new()),
+            bars: RefCell::new(Vec::new()),
+            shield_rect: Cell::new(None),
+            shield_icon: Cell::new(null_mut()),
+            title_icon: Cell::new(null_mut()),
             saved_focus: Cell::new(null_mut()),
         }
     }
@@ -144,6 +172,14 @@ impl Surface {
         self.kind == Kind::Popup
     }
 
+    pub fn top_offset(&self) -> i32 {
+        if self.is_main() {
+            scale(TITLEBAR_HEIGHT, self.dpi.get())
+        } else {
+            0
+        }
+    }
+
     pub fn window(&self) -> Window {
         match self.kind {
             Kind::Main => Window::Main,
@@ -155,12 +191,33 @@ impl Surface {
         visible(self.hwnd()) && unsafe { GetForegroundWindow() } == self.hwnd()
     }
 
+    fn reload_icons(&self, dpi: i32) {
+        let old_shield = self.shield_icon.replace(null_mut());
+        if !old_shield.is_null() {
+            unsafe { DestroyIcon(old_shield) };
+        }
+        let old_title = self.title_icon.replace(null_mut());
+        if !old_title.is_null() {
+            unsafe { DestroyIcon(old_title) };
+        }
+        self.shield_icon
+            .set(load_icon_sized(tray::ICON_SHIELD, scale(48, dpi)));
+        if self.is_main() {
+            self.title_icon
+                .set(load_icon_sized(tray::ICON_SHIELD_HOLLOW, scale(16, dpi)));
+        }
+    }
+
     /// Replaces the window's contents with `page`.
     pub fn goto(&self, page: Page) {
         self.wipe_secret_fields();
         self.saved_focus.set(null_mut());
         self.list.hwnd.set(null_mut());
         self.frames.borrow_mut().clear();
+        self.panels.borrow_mut().clear();
+        self.dividers.borrow_mut().clear();
+        self.bars.borrow_mut().clear();
+        self.shield_rect.set(None);
         unsafe {
             let mut child = GetWindow(self.hwnd(), GW_CHILD);
             while !child.is_null() {
@@ -187,6 +244,7 @@ impl Surface {
     fn set_dpi(&self, dpi: i32) {
         self.dpi.set(dpi);
         *self.fonts.borrow_mut() = Fonts::new(dpi);
+        self.reload_icons(dpi);
         if !self.list.hwnd.get().is_null() {
             list::reset_pool(self);
         }
@@ -203,18 +261,239 @@ impl Surface {
         }
     }
 
+    fn titlebar_rect(&self) -> RECT {
+        let (w, _) = client_size(self.hwnd());
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: self.top_offset(),
+        }
+    }
+
+    fn titlebar_hit(&self, x: i32, y: i32) -> TitleBtn {
+        if !self.is_main() {
+            return TitleBtn::None;
+        }
+        let tb_h = self.top_offset();
+        if y < 0 || y >= tb_h {
+            return TitleBtn::None;
+        }
+        let (w, _) = client_size(self.hwnd());
+        let bw = scale(TITLEBAR_BTN_W, self.dpi.get());
+        if x >= w - bw && x < w {
+            TitleBtn::Close
+        } else if x >= w - bw * 2 && x < w - bw {
+            TitleBtn::Max
+        } else if x >= w - bw * 3 && x < w - bw * 2 {
+            TitleBtn::Min
+        } else {
+            TitleBtn::None
+        }
+    }
+
+    fn paint_titlebar(&self, dc: HDC, theme: &Theme) {
+        if !self.is_main() {
+            return;
+        }
+        let dpi = self.dpi.get();
+        let d = |v| scale(v, dpi);
+        let rc = self.titlebar_rect();
+        let (w, tb_h) = (rc.right, rc.bottom);
+        let bw = d(TITLEBAR_BTN_W);
+        let hover = app().title_hover.get();
+        let pressed = app().title_pressed.get();
+        let maximized = unsafe { IsZoomed(self.hwnd()) != 0 };
+
+        unsafe {
+            FillRect(dc, &rc, theme.bar_brush());
+
+            // Left: hollow shield icon + Apocra title.
+            let icon = self.title_icon.get();
+            let icon_s = d(16);
+            let mut tx = d(12);
+            if !icon.is_null() {
+                DrawIconEx(
+                    dc,
+                    tx,
+                    (tb_h - icon_s) / 2,
+                    icon,
+                    icon_s,
+                    icon_s,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                );
+                tx += icon_s + d(8);
+            }
+            let fonts = self.fonts.borrow();
+            let old_font = SelectObject(dc, fonts.button);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, theme.text);
+            let title_text = wide("Apocra");
+            let mut title_rc = RECT {
+                left: tx,
+                top: 0,
+                right: (w - bw * 3 - d(8)).max(tx),
+                bottom: tb_h,
+            };
+            DrawTextW(
+                dc,
+                title_text.as_ptr(),
+                (title_text.len() - 1) as i32,
+                &mut title_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(dc, old_font);
+
+            // Right: hairline-divided minimize, maximize/restore, close buttons.
+            let buttons = [
+                (TitleBtn::Min, w - bw * 3, w - bw * 2),
+                (TitleBtn::Max, w - bw * 2, w - bw),
+                (TitleBtn::Close, w - bw, w),
+            ];
+            for (kind, x0, x1) in buttons {
+                let brc = RECT {
+                    left: x0,
+                    top: 0,
+                    right: x1,
+                    bottom: tb_h - 1,
+                };
+                let is_hover = hover == kind;
+                let is_press = pressed == kind;
+                if is_hover || is_press {
+                    let bg = if kind == TitleBtn::Close {
+                        theme.danger_brush()
+                    } else if is_press {
+                        theme.selected_brush()
+                    } else {
+                        theme.control_hover_brush()
+                    };
+                    FillRect(dc, &brc, bg);
+                }
+
+                // Vertical 1 px hairline divider on left edge.
+                let div = RECT {
+                    left: x0,
+                    top: 0,
+                    right: x0 + 1,
+                    bottom: tb_h - 1,
+                };
+                FillRect(dc, &div, theme.divider_brush());
+
+                let glyph_color = if kind == TitleBtn::Close && (is_hover || is_press) {
+                    theme.danger_ink
+                } else {
+                    theme.text
+                };
+                let pen = CreatePen(PS_SOLID, 1, glyph_color);
+                let old_pen = SelectObject(dc, pen);
+                let cx = (x0 + x1) / 2;
+                let cy = tb_h / 2;
+                let g = d(5).max(4);
+                match kind {
+                    TitleBtn::Min => {
+                        MoveToEx(dc, cx - g, cy, null_mut());
+                        LineTo(dc, cx + g + 1, cy);
+                    }
+                    TitleBtn::Max => {
+                        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        if maximized {
+                            let off = d(2).max(2);
+                            Rectangle(
+                                dc,
+                                cx - g + off,
+                                cy - g - off + 1,
+                                cx + g + off,
+                                cy + g - off + 1,
+                            );
+                            FillRect(
+                                dc,
+                                &RECT {
+                                    left: cx - g,
+                                    top: cy - g + 1,
+                                    right: cx + g,
+                                    bottom: cy + g + 1,
+                                },
+                                if is_press {
+                                    theme.selected_brush()
+                                } else if is_hover {
+                                    theme.control_hover_brush()
+                                } else {
+                                    theme.bar_brush()
+                                },
+                            );
+                            Rectangle(dc, cx - g, cy - g + 1, cx + g, cy + g + 1);
+                        } else {
+                            Rectangle(dc, cx - g, cy - g, cx + g, cy + g);
+                        }
+                        SelectObject(dc, old_brush);
+                    }
+                    TitleBtn::Close => {
+                        MoveToEx(dc, cx - g, cy - g, null_mut());
+                        LineTo(dc, cx + g + 1, cy + g + 1);
+                        MoveToEx(dc, cx + g, cy - g, null_mut());
+                        LineTo(dc, cx - g - 1, cy + g + 1);
+                    }
+                    TitleBtn::None => {}
+                }
+                SelectObject(dc, old_pen);
+                DeleteObject(pen);
+            }
+
+            // Bottom hairline divider under title bar.
+            let line = RECT {
+                left: 0,
+                top: tb_h - 1,
+                right: w,
+                bottom: tb_h,
+            };
+            FillRect(dc, &line, theme.divider_brush());
+        }
+    }
+
     fn paint_frames(&self) {
         let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
         let dc = unsafe { BeginPaint(self.hwnd(), &mut ps) };
         let theme = app().theme.borrow();
         let focus = unsafe { GetFocus() };
+
+        self.paint_titlebar(dc, &theme);
+
+        for bar in self.bars.borrow().iter() {
+            unsafe { FillRect(dc, bar, theme.bar_brush()) };
+        }
+        for panel in self.panels.borrow().iter() {
+            flat_rect(dc, panel, theme.panel_brush(), theme.border_pen());
+        }
+        for div in self.dividers.borrow().iter() {
+            unsafe { FillRect(dc, div, theme.divider_brush()) };
+        }
+        if let Some(rc) = self.shield_rect.get() {
+            let icon = self.shield_icon.get();
+            if !icon.is_null() {
+                unsafe {
+                    DrawIconEx(
+                        dc,
+                        rc.left,
+                        rc.top,
+                        icon,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+            }
+        }
         for (edit, rc) in self.frames.borrow().iter() {
-            let line = if *edit == focus {
-                theme.accent
+            let pen = if *edit == focus {
+                theme.accent_pen()
             } else {
-                theme.border
+                theme.border_pen()
             };
-            round_rect(dc, rc, theme.surface, line, scale(8, self.dpi.get()));
+            flat_rect(dc, rc, theme.input_brush(), pen);
         }
         unsafe { EndPaint(self.hwnd(), &ps) };
     }
@@ -229,6 +508,8 @@ pub struct App {
     unlocking: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     hover: Cell<HWND>,
+    title_hover: Cell<TitleBtn>,
+    title_pressed: Cell<TitleBtn>,
     msg_taskbar_created: u32,
     msg_activate: u32,
 }
@@ -390,12 +671,16 @@ impl App {
         self.touch();
         // An id of 0 is a separator.
         let unlocked: &[(u32, &str)] = &[
-            (MENU_OPEN, "Open Latchkey"),
+            (MENU_OPEN, "Open Apocra"),
             (MENU_LOCK, "Lock"),
             (0, ""),
-            (MENU_QUIT, "Quit"),
+            (MENU_QUIT, "Quit Apocra"),
         ];
-        let locked: &[(u32, &str)] = &[(MENU_OPEN, "Open Latchkey"), (0, ""), (MENU_QUIT, "Quit")];
+        let locked: &[(u32, &str)] = &[
+            (MENU_OPEN, "Open Apocra"),
+            (0, ""),
+            (MENU_QUIT, "Quit Apocra"),
+        ];
         let items = if self.is_locked() { locked } else { unlocked };
         match tray::show_menu(self.main.hwnd(), at, items) {
             MENU_OPEN => self.show_main(),
@@ -611,6 +896,20 @@ impl App {
         }
     }
 
+    fn set_title_hover(&self, btn: TitleBtn) {
+        if self.title_hover.replace(btn) != btn {
+            let rc = self.main.titlebar_rect();
+            unsafe { InvalidateRect(self.main.hwnd(), &rc, 0) };
+        }
+    }
+
+    fn set_title_pressed(&self, btn: TitleBtn) {
+        if self.title_pressed.replace(btn) != btn {
+            let rc = self.main.titlebar_rect();
+            unsafe { InvalidateRect(self.main.hwnd(), &rc, 0) };
+        }
+    }
+
     fn on_loop_message(&self, msg: &MSG) {
         match msg.message {
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL
@@ -623,6 +922,227 @@ impl App {
             }
             WM_MOUSELEAVE => self.set_hover(null_mut()),
             _ => {}
+        }
+    }
+}
+
+/// Shows a custom themed confirmation modal for account deletion.
+/// Returns `true` only if the user explicitly confirms deletion.
+pub fn confirm_delete(owner: HWND, account_name: &str) -> bool {
+    let app = app();
+    let dpi = dpi_of(owner);
+    let d = |v| scale(v, dpi);
+    let w = d(420);
+    let h = d(168);
+
+    let mut owner_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetWindowRect(owner, &mut owner_rc) };
+    let x = owner_rc.left + ((owner_rc.right - owner_rc.left) - w) / 2;
+    let y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - h) / 2;
+
+    let modal = unsafe {
+        CreateWindowExW(
+            WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
+            wide(MODAL_CLASS).as_ptr(),
+            wide("Delete account").as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            null_mut(),
+            hinstance(),
+            null(),
+        )
+    };
+    if modal.is_null() {
+        return false;
+    }
+
+    let state = Box::new(ModalState {
+        done: false,
+        confirmed: false,
+        dpi,
+    });
+    let state_ptr = Box::into_raw(state);
+    unsafe { SetWindowLongPtrW(modal, GWLP_USERDATA, state_ptr as isize) };
+
+    let fonts = app.main.fonts.borrow();
+    let text = delete_confirm_message(account_name);
+    let pad = d(24);
+    let msg_h = d(56);
+    let lbl = make(modal, "STATIC", &text, SS_LEFT | SS_NOPREFIX, 0, 10);
+    Style::PanelLabel.apply(lbl);
+    set_font(lbl, fonts.body);
+    place(lbl, pad, pad, w - pad * 2, msg_h);
+
+    let btn_h = d(36);
+    let btn_y = h - pad - btn_h;
+    let del_w = d(96);
+    let cancel_w = d(96);
+    let btn_gap = d(8);
+
+    let cancel_btn = make(
+        modal,
+        "BUTTON",
+        "Cancel",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        IDCANCEL,
+    );
+    Style::Outline.apply(cancel_btn);
+    set_font(cancel_btn, fonts.button);
+    place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
+
+    let del_btn = make(
+        modal,
+        "BUTTON",
+        "Delete",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        IDYES,
+    );
+    Style::DangerSolid.apply(del_btn);
+    set_font(del_btn, fonts.button);
+    place(
+        del_btn,
+        w - pad - cancel_w - btn_gap - del_w,
+        btn_y,
+        del_w,
+        btn_h,
+    );
+    drop(fonts);
+
+    unsafe {
+        EnableWindow(owner, 0);
+        ShowWindow(modal, SW_SHOW);
+        SetForegroundWindow(modal);
+        SetFocus(cancel_btn);
+    }
+
+    let mut msg = unsafe { std::mem::zeroed::<MSG>() };
+    let mut quit_code: Option<WPARAM> = None;
+    loop {
+        if unsafe { (*state_ptr).done } {
+            break;
+        }
+        let got = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        if got <= 0 {
+            if got == 0 {
+                quit_code = Some(msg.wParam);
+            }
+            break;
+        }
+        app.on_loop_message(&msg);
+        let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+        let handled = root == modal && unsafe { IsDialogMessageW(modal, &msg) } != 0;
+        if !handled {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    let confirmed = unsafe { (*state_ptr).confirmed };
+    unsafe {
+        SetWindowLongPtrW(modal, GWLP_USERDATA, 0);
+        drop(Box::from_raw(state_ptr));
+        EnableWindow(owner, 1);
+        DestroyWindow(modal);
+        SetForegroundWindow(owner);
+        if let Some(code) = quit_code {
+            PostQuitMessage(code as i32);
+        }
+    }
+    confirmed
+}
+
+struct ModalState {
+    done: bool,
+    confirmed: bool,
+    dpi: i32,
+}
+
+unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalState;
+        let app = app();
+        match msg {
+            WM_COMMAND => {
+                let id = loword(w) as i32;
+                let code = hiword(w);
+                if code == BN_CLICKED && !state_ptr.is_null() {
+                    if id == IDYES {
+                        (*state_ptr).confirmed = true;
+                        (*state_ptr).done = true;
+                    } else if id == IDCANCEL {
+                        (*state_ptr).confirmed = false;
+                        (*state_ptr).done = true;
+                    } else if id == IDOK {
+                        let focus = GetFocus();
+                        let fid = if !focus.is_null() {
+                            GetDlgCtrlID(focus)
+                        } else {
+                            IDCANCEL
+                        };
+                        (*state_ptr).confirmed = fid == IDYES;
+                        (*state_ptr).done = true;
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                if !state_ptr.is_null() {
+                    (*state_ptr).confirmed = false;
+                    (*state_ptr).done = true;
+                }
+                0
+            }
+            WM_DRAWITEM => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType == ODT_BUTTON {
+                    let theme = app.theme.borrow();
+                    let fonts = app.main.fonts.borrow();
+                    let dpi = if state_ptr.is_null() {
+                        dpi_of(hwnd)
+                    } else {
+                        (*state_ptr).dpi
+                    };
+                    draw_button(item, &theme, &fonts, app.hover.get() == item.hwndItem, dpi);
+                }
+                1
+            }
+            WM_CTLCOLORSTATIC => {
+                let dc = w as HDC;
+                let theme = app.theme.borrow();
+                SetTextColor(dc, theme.text);
+                SetBkColor(dc, theme.panel);
+                theme.panel_brush() as LRESULT
+            }
+            WM_ERASEBKGND => {
+                let mut rc = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                FillRect(w as HDC, &rc, app.theme.borrow().panel_brush());
+                1
+            }
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut rc = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let theme = app.theme.borrow();
+                frame_rect_pen(dc, &rc, theme.border_pen());
+                EndPaint(hwnd, &ps);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
         }
     }
 }
@@ -644,6 +1164,139 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
 
         match msg {
+            WM_NCCALCSIZE if s.is_main() && w != 0 => {
+                let params = &mut *(l as *mut NCCALCSIZE_PARAMS);
+                if IsZoomed(hwnd) != 0 {
+                    let dpi = dpi_of(hwnd) as u32;
+                    let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    params.rgrc[0].left += fx;
+                    params.rgrc[0].top += fy;
+                    params.rgrc[0].right -= fx;
+                    params.rgrc[0].bottom -= fy;
+                }
+                0
+            }
+            WM_NCHITTEST if s.is_main() => {
+                let mut pt = POINT {
+                    x: (l & 0xFFFF) as u16 as i16 as i32,
+                    y: ((l >> 16) & 0xFFFF) as u16 as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let (w_c, h_c) = client_size(hwnd);
+                let dpi = s.dpi.get();
+                let edge = scale(6, dpi);
+                if IsZoomed(hwnd) == 0 {
+                    let left = pt.x < edge;
+                    let right = pt.x >= w_c - edge;
+                    let top = pt.y < edge;
+                    let bottom = pt.y >= h_c - edge;
+                    if top && left {
+                        return HTTOPLEFT as LRESULT;
+                    }
+                    if top && right {
+                        return HTTOPRIGHT as LRESULT;
+                    }
+                    if bottom && left {
+                        return HTBOTTOMLEFT as LRESULT;
+                    }
+                    if bottom && right {
+                        return HTBOTTOMRIGHT as LRESULT;
+                    }
+                    if left {
+                        return HTLEFT as LRESULT;
+                    }
+                    if right {
+                        return HTRIGHT as LRESULT;
+                    }
+                    if top {
+                        return HTTOP as LRESULT;
+                    }
+                    if bottom {
+                        return HTBOTTOM as LRESULT;
+                    }
+                }
+                if pt.y < s.top_offset() {
+                    return match s.titlebar_hit(pt.x, pt.y) {
+                        TitleBtn::Min => HTMINBUTTON as LRESULT,
+                        TitleBtn::Max => HTMAXBUTTON as LRESULT,
+                        TitleBtn::Close => HTCLOSE as LRESULT,
+                        TitleBtn::None => HTCAPTION as LRESULT,
+                    };
+                }
+                HTCLIENT as LRESULT
+            }
+            WM_NCMOUSEMOVE if s.is_main() => {
+                let btn = match w as u32 {
+                    HTMINBUTTON => TitleBtn::Min,
+                    HTMAXBUTTON => TitleBtn::Max,
+                    HTCLOSE => TitleBtn::Close,
+                    _ => TitleBtn::None,
+                };
+                app.set_title_hover(btn);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                0
+            }
+            WM_NCMOUSELEAVE if s.is_main() => {
+                app.set_title_hover(TitleBtn::None);
+                app.set_title_pressed(TitleBtn::None);
+                0
+            }
+            WM_NCLBUTTONDOWN if s.is_main() => {
+                let btn = match w as u32 {
+                    HTMINBUTTON => TitleBtn::Min,
+                    HTMAXBUTTON => TitleBtn::Max,
+                    HTCLOSE => TitleBtn::Close,
+                    _ => TitleBtn::None,
+                };
+                if btn != TitleBtn::None {
+                    app.set_title_pressed(btn);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_NCLBUTTONUP if s.is_main() => {
+                let pressed = app.title_pressed.replace(TitleBtn::None);
+                let hit = match w as u32 {
+                    HTMINBUTTON => TitleBtn::Min,
+                    HTMAXBUTTON => TitleBtn::Max,
+                    HTCLOSE => TitleBtn::Close,
+                    _ => TitleBtn::None,
+                };
+                if pressed != TitleBtn::None {
+                    let rc = s.titlebar_rect();
+                    InvalidateRect(hwnd, &rc, 0);
+                    if pressed == hit {
+                        match hit {
+                            TitleBtn::Min => {
+                                ShowWindow(hwnd, SW_MINIMIZE);
+                            }
+                            TitleBtn::Max => {
+                                let cmd = if IsZoomed(hwnd) != 0 {
+                                    SW_RESTORE
+                                } else {
+                                    SW_MAXIMIZE
+                                };
+                                ShowWindow(hwnd, cmd);
+                            }
+                            TitleBtn::Close => {
+                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                            }
+                            TitleBtn::None => {}
+                        };
+                    }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, w, l)
+            }
             WM_COMMAND => {
                 let id = loword(w) as i32;
                 let code = hiword(w);
@@ -702,9 +1355,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_DRAWITEM => {
                 let item = &*(l as *const DRAWITEMSTRUCT);
+                let theme = app.theme.borrow();
+                let fonts = s.fonts.borrow();
                 if item.CtlType == ODT_BUTTON {
-                    let theme = app.theme.borrow();
-                    let fonts = s.fonts.borrow();
                     draw_button(
                         item,
                         &theme,
@@ -712,6 +1365,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         app.hover.get() == item.hwndItem,
                         s.dpi.get(),
                     );
+                } else if item.CtlType == ODT_COMBOBOX {
+                    draw_combo_item(item, &theme, &fonts, s.dpi.get());
+                }
+                1
+            }
+            WM_MEASUREITEM => {
+                let info = &mut *(l as *mut MEASUREITEMSTRUCT);
+                if info.CtlType == ODT_COMBOBOX {
+                    info.itemHeight = scale(36, s.dpi.get()) as u32;
                 }
                 1
             }
@@ -720,25 +1382,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let dc = w as HDC;
                 let theme = app.theme.borrow();
                 let style = Style::of(control);
-                let on_surface =
-                    msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX || style == Style::Field;
-                let text = match style {
-                    Style::Muted | Style::Small => theme.muted,
-                    Style::Error => theme.danger,
-                    _ => theme.text,
+                let on_input = msg == WM_CTLCOLOREDIT || style == Style::Field;
+                let on_panel = msg == WM_CTLCOLORLISTBOX || style.is_on_panel();
+                let text = if style.is_muted_text() {
+                    theme.muted
+                } else if style == Style::Error {
+                    theme.danger
+                } else {
+                    theme.text
                 };
                 SetTextColor(dc, text);
-                SetBkColor(dc, if on_surface { theme.surface } else { theme.bg });
-                (if on_surface {
-                    theme.surface_brush()
+                if on_input {
+                    SetBkColor(dc, theme.input);
+                    theme.input_brush() as LRESULT
+                } else if on_panel {
+                    SetBkColor(dc, theme.panel);
+                    theme.panel_brush() as LRESULT
                 } else {
-                    theme.bg_brush()
-                }) as LRESULT
+                    SetBkColor(dc, theme.page);
+                    theme.page_brush() as LRESULT
+                }
             }
             WM_ERASEBKGND => {
                 let mut rc = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app.theme.borrow().bg_brush());
+                FillRect(w as HDC, &rc, app.theme.borrow().page_brush());
                 1
             }
             WM_PAINT => {
@@ -831,6 +1499,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 
 fn register_window_class() {
     let class = wide(WINDOW_CLASS);
+    let modal_class = wide(MODAL_CLASS);
     unsafe {
         let icon = LoadIconW(hinstance(), wide_id(tray::ICON_APP));
         let wc = WNDCLASSEXW {
@@ -848,6 +1517,22 @@ fn register_window_class() {
             hIconSm: icon,
         };
         RegisterClassExW(&wc);
+
+        let mc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(modal_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance(),
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: modal_class.as_ptr(),
+            hIconSm: icon,
+        };
+        RegisterClassExW(&mc);
     }
 }
 
@@ -898,7 +1583,7 @@ fn fatal(message: &str) -> ! {
         MessageBoxW(
             null_mut(),
             wide(message).as_ptr(),
-            wide("Latchkey").as_ptr(),
+            wide("Apocra").as_ptr(),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -911,7 +1596,7 @@ fn instance_tag(path: &std::path::Path) -> String {
     let hash = lowered.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
-    format!("Latchkey-{hash:016x}")
+    format!("Apocra-{hash:016x}")
 }
 
 pub fn run() {
@@ -943,7 +1628,7 @@ pub fn run() {
             MessageBoxW(
                 null_mut(),
                 wide(&problem).as_ptr(),
-                wide("Latchkey").as_ptr(),
+                wide("Apocra").as_ptr(),
                 MB_OK | MB_ICONWARNING,
             );
         }
@@ -980,6 +1665,8 @@ pub fn run() {
         unlocking: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
+        title_hover: Cell::new(TitleBtn::None),
+        title_pressed: Cell::new(TitleBtn::None),
         msg_taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         msg_activate,
     }));
@@ -989,22 +1676,22 @@ pub fn run() {
     list::register();
     create_window(
         &state.main,
-        "Latchkey",
+        "Apocra",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         WS_EX_CONTROLPARENT,
-        720,
+        760,
         640,
     );
     create_window(
         &state.popup,
-        "Latchkey",
+        "Apocra",
         WS_POPUP | WS_CLIPCHILDREN | WS_BORDER,
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_CONTROLPARENT,
         POPUP_W,
         POPUP_H,
     );
     unsafe {
-        let round = DWMWCP_ROUND;
+        let round = DWMWCP_DONOTROUND;
         DwmSetWindowAttribute(
             state.popup.hwnd(),
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
