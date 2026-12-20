@@ -33,3 +33,8 @@ pub fn copied_what_status(what: &str, clipboard_clear_secs: u32) -> String {
 pub fn delete_confirm_message(account_name: &str) -> String {
     format!("Delete \"{account_name}\"? Its password cannot be recovered.")
 }
+
+/// Confirmation prompt shown before deleting a secret entry.
+pub fn delete_secret_confirm_message(secret_name: &str) -> String {
+    format!("Delete \"{secret_name}\"? Its value cannot be recovered.")
+}

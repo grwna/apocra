@@ -45,8 +45,8 @@ security-relevant code be tested on Linux.
 
 | Module | Responsibility |
 |---|---|
-| `vault` | The encrypted store and unlocked session: schema v2, key hierarchy, account/tag CRUD, duplicate checks, rename scopes, change tracking, `set_aside`, plaintext cache, settings. |
-| `query` | Portable `normalise`, `suggest`, and `Filter` for search, suggestions and facets. |
+| `vault` | The encrypted store and unlocked session: schema v2, key hierarchy, account/secret/tag CRUD, duplicate checks, rename scopes, change tracking, `set_aside`, shared plaintext cache, settings. |
+| `query` | Portable `normalise`, `suggest`, and `Filter` (`matches` and `matches_secret`) for search, suggestions and facets. |
 | `crypto` | Argon2id and XChaCha20-Poly1305, KDF parameter bounds, randomness. No knowledge of accounts or files. |
 | `secret` | `SecretBuf`: a page-locked (on Windows), wiped buffer that never prints its contents. |
 | `settings` | `Settings` (encrypted) and `UiPrefs` (plaintext) with their byte encodings. |
@@ -109,11 +109,11 @@ per vault. A second launch asks the first to show its window, then exits.
 
 ## Data model
 
-One SQLite file (schema version 2) holds `meta`, `accounts`, `deleted`, and
-placeholder `secrets` / `deleted_secrets` tables. Platform, email, username,
-password, tags, change history, tag registry, `key_history`, and security
-settings are encrypted individually. Exact schema and encodings:
-[data-format.md](knowledge-base/data-format.md).
+One SQLite file (schema version 2) holds `meta`, `accounts`, `deleted`,
+`secrets`, and `deleted_secrets` tables. Platform, email, username, password,
+secret name/key/value (including visibility level), tags, change history, tag
+registry, `key_history`, and security settings are encrypted individually. Exact
+schema and encodings: [data-format.md](knowledge-base/data-format.md).
 
 ```
 master password ──Argon2id(salt)──▶ wrapping key ──unwraps──▶ vault key ──encrypts──▶ each field

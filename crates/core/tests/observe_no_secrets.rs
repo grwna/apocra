@@ -5,7 +5,7 @@
 //! test in it.
 
 use apocra::observe::{self, Event, Sink};
-use apocra::{AccountDraft, Rename, Settings, Vault};
+use apocra::{AccountDraft, Rename, SecretDraft, SecretLevel, Settings, Vault};
 use std::sync::{Arc, Mutex};
 
 const MASTER: &str = "CANARY-master-password";
@@ -20,6 +20,10 @@ const CSV_PLATFORM: &str = "CANARY-csv-platform";
 const CSV_EMAIL: &str = "CANARY-csv-email@example.com";
 const CSV_USERNAME: &str = "CANARY-csv-username";
 const CSV_PASSWORD: &str = "CANARY-csv-password";
+const SECRET_NAME: &str = "CANARY-secret-name";
+const SECRET_KEY: &str = "CANARY-secret-key";
+const SECRET_VALUE: &str = "CANARY-secret-value";
+const SECRET_NEW_VALUE: &str = "CANARY-secret-new-value";
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<Event>>>);
@@ -98,6 +102,37 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     assert_eq!(summary.skipped, 1);
     observe::emit(|| Event::ImportRejected { problems: 2 });
 
+    // Secret lifecycle: add, copy, edit, reveal, delete.
+    let sec_id = vault
+        .add_secret(SecretDraft {
+            name: SECRET_NAME,
+            key: SECRET_KEY,
+            value: Some(SECRET_VALUE.as_bytes()),
+            level: SecretLevel::Secret,
+            tags: &[TAG_NAME],
+        })
+        .unwrap();
+    vault
+        .with_secret(&sec_id, 20_000, |v| assert_eq!(v, SECRET_VALUE.as_bytes()))
+        .unwrap();
+    vault
+        .update_secret(
+            &sec_id,
+            SecretDraft {
+                name: SECRET_NAME,
+                key: SECRET_KEY,
+                value: Some(SECRET_NEW_VALUE.as_bytes()),
+                level: SecretLevel::Hidden,
+                tags: &[TAG_NAME],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        vault.reveal_secret(&sec_id).unwrap().as_slice(),
+        SECRET_NEW_VALUE.as_bytes()
+    );
+    vault.delete_secret(&sec_id).unwrap();
+
     drop(vault);
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -119,6 +154,10 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         CSV_USERNAME,
         CSV_PASSWORD,
         "CANARY-dup-password",
+        SECRET_NAME,
+        SECRET_KEY,
+        SECRET_VALUE,
+        SECRET_NEW_VALUE,
     ] {
         assert!(!text.contains(secret), "{secret} leaked into the log");
         assert!(
@@ -139,10 +178,11 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         )
     };
 
-    // The debounce is visible: three presses, two decryptions, one cache hit.
+    // The debounce is visible: three account presses (two decryptions, one hit)
+    // plus one secret read stored in the shared cache.
     assert_eq!(count(decrypted_password), 2);
     assert_eq!(count(|e| matches!(e, Event::CacheHit { .. })), 1);
-    assert_eq!(count(|e| matches!(e, Event::CacheStored { .. })), 2);
+    assert_eq!(count(|e| matches!(e, Event::CacheStored { .. })), 3);
     assert!(events.contains(&Event::CacheWiped {
         reason: "window expired"
     }));
@@ -201,6 +241,37 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     );
     assert_eq!(
         count(|e| matches!(e, Event::ImportRejected { problems: 2 })),
+        1
+    );
+    assert!(
+        count(|e| matches!(
+            e,
+            Event::Decrypted {
+                field: "secrets.value",
+                ..
+            }
+        )) >= 2
+    );
+    assert_eq!(
+        count(|e| matches!(
+            e,
+            Event::DbWrite {
+                operation: "INSERT",
+                target: "secrets",
+                ..
+            }
+        )),
+        1
+    );
+    assert_eq!(
+        count(|e| matches!(
+            e,
+            Event::DbWrite {
+                operation: "DELETE",
+                target: "secrets",
+                ..
+            }
+        )),
         1
     );
 }

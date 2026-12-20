@@ -13,6 +13,14 @@ account has an email), lets you filter the main list by platform, email and tags
 and lets you copy email and username directly from each row with the same
 clipboard-clearing rules as passwords.
 
+A **Secrets** tab beside **Accounts** (in both the main window and the tray
+popup) stores single-line development credentials and key–value pairs with three
+visibility levels: **Visible** (shown in the list), **Hidden** (masked until you
+press **Show** in the main window, automatically re-masked after 30 seconds or on
+scroll/hide/lock), and **Secret** (copy-only, default). Changing away from
+**Secret** requires typing a new value. Multi-line pastes are rejected with a
+message. Tags are shared between accounts and secrets.
+
 Passwords are write-only: once saved they can never be viewed in the app, only
 copied to the clipboard.
 

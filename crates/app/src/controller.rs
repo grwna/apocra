@@ -1,15 +1,17 @@
 //! Platform-independent application controller owning the [`Vault`].
 
-use crate::filter::{filter_accounts, filter_accounts_with};
+use crate::filter::{filter_accounts, filter_accounts_with, filter_secrets_with};
 use crate::platform::{
-    CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer,
+    CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
+    Timer,
 };
 use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_what_status};
 use apocra::observe::{self, Event};
 use apocra::vault::{UnlockRequest, VaultKey};
 use apocra::{
     Account, AccountDraft, AccountId, CloseAction, Error, Field, Filter, ImportPlan, ImportRow,
-    ImportSummary, Rename, Result as CoreResult, Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
+    ImportSummary, Rename, Result as CoreResult, SecretBuf, SecretDraft, SecretEntry, SecretId,
+    Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
 };
 use std::path::Path;
 use std::time::Duration;
@@ -67,6 +69,8 @@ pub enum TimerEffect {
     FeedbackExpired {
         keep_status: bool,
     },
+    /// The 30-second secret reveal timer expired.
+    RevealExpired,
 }
 
 fn report_failure(during: &'static str, error: &Error) {
@@ -140,6 +144,22 @@ impl Controller {
 
     pub fn filter_accounts_with(&self, filter: &Filter) -> Vec<AccountId> {
         filter_accounts_with(self.accounts(), filter)
+    }
+
+    pub fn secret(&self, id: &SecretId) -> Option<&SecretEntry> {
+        self.vault.as_ref()?.secret(id)
+    }
+
+    pub fn secrets(&self) -> &[SecretEntry] {
+        self.vault.as_ref().map_or(&[], Vault::secrets)
+    }
+
+    pub fn has_any_secrets(&self) -> bool {
+        !self.secrets().is_empty()
+    }
+
+    pub fn filter_secrets_with(&self, filter: &Filter) -> Vec<SecretId> {
+        filter_secrets_with(self.secrets(), filter)
     }
 
     pub fn platforms(&self) -> Vec<String> {
@@ -280,7 +300,12 @@ impl Controller {
         if let Some(vault) = self.vault.as_mut() {
             vault.lock();
         }
-        for timer in [Timer::AutoLock, Timer::Cache, Timer::Feedback] {
+        for timer in [
+            Timer::AutoLock,
+            Timer::Cache,
+            Timer::Feedback,
+            Timer::RevealSecret,
+        ] {
             platform.cancel_timer(timer);
         }
         true
@@ -405,6 +430,10 @@ impl Controller {
                     && self.settings().is_some_and(|s| s.clipboard_clear_secs > 0);
                 TimerEffect::FeedbackExpired { keep_status }
             }
+            Timer::RevealSecret => {
+                platform.cancel_timer(Timer::RevealSecret);
+                TimerEffect::RevealExpired
+            }
         }
     }
 
@@ -475,6 +504,115 @@ impl Controller {
                 Err(e.to_string())
             }
         }
+    }
+
+    pub fn save_secret(
+        &mut self,
+        secret: Option<SecretId>,
+        draft: SecretDraft<'_>,
+    ) -> Result<bool, Error> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        let result = match secret {
+            None => vault.add_secret(draft).map(|_| ()),
+            Some(id) => vault.update_secret(&id, draft),
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                report_failure("saving the secret", &e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn delete_secret(&mut self, secret: &SecretId) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.delete_secret(secret) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                report_failure("deleting the secret", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Decrypts (or hits the shared plaintext cache) and copies a secret entry's
+    /// value, arming the cache, clipboard-clear and button-feedback timers.
+    pub fn copy_secret_value(&mut self, platform: &dyn Platform, secret: &SecretId) -> CopyOutcome {
+        let now = platform.now_ms();
+        let outcome = {
+            let Some(vault) = self.vault.as_mut() else {
+                return CopyOutcome::NoVault;
+            };
+            vault.with_secret(secret, now, |plain| platform.copy_value("value", plain))
+        };
+        match outcome {
+            Ok(Ok(())) => self.clip_pending = true,
+            Ok(Err(message)) => {
+                observe::emit(|| Event::Failed {
+                    during: "copying to the clipboard",
+                    error: message,
+                });
+                return CopyOutcome::Failed {
+                    message: message.to_owned(),
+                };
+            }
+            Err(e) => {
+                report_failure("reading the secret value", &e);
+                return CopyOutcome::Failed {
+                    message: e.to_string(),
+                };
+            }
+        }
+
+        let (deadline, clear_secs) = {
+            let v = self.vault.as_ref();
+            (
+                v.and_then(Vault::cache_deadline),
+                v.and_then(|v| v.settings().ok())
+                    .map_or(0, |s| s.clipboard_clear_secs),
+            )
+        };
+        match deadline {
+            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
+            None => platform.cancel_timer(Timer::Cache),
+        }
+        if clear_secs > 0 {
+            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
+        } else {
+            platform.cancel_timer(Timer::Clipboard);
+        }
+        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
+
+        CopyOutcome::Copied {
+            status: copied_what_status("Value", clear_secs),
+        }
+    }
+
+    /// Decrypts a `Visible` or `Hidden` secret entry for temporary display and
+    /// arms [`Timer::RevealSecret`] for [`REVEAL_MS`].
+    pub fn reveal_secret(
+        &self,
+        platform: &dyn Platform,
+        secret: &SecretId,
+    ) -> Result<SecretBuf, String> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Err(Error::Locked.to_string());
+        };
+        let buf = vault.reveal_secret(secret).map_err(|e| {
+            report_failure("revealing the secret value", &e);
+            e.to_string()
+        })?;
+        Self::arm_timer(platform, Timer::RevealSecret, REVEAL_MS);
+        Ok(buf)
+    }
+
+    pub fn cancel_reveal(&self, platform: &dyn Platform) {
+        platform.cancel_timer(Timer::RevealSecret);
     }
 
     pub fn change_master(

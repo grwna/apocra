@@ -1,6 +1,6 @@
 //! Portable search, suggestion and filter helpers.
 
-use crate::vault::{Account, TagId};
+use crate::vault::{Account, SecretEntry, TagId};
 
 /// Canonical comparison key for platform, email, username and tag names.
 pub fn normalise(value: &str) -> String {
@@ -85,6 +85,24 @@ impl Filter {
         }
 
         self.tags.is_empty() || self.tags.iter().any(|t| account.tags.contains(t))
+    }
+
+    /// Matches a secret entry against `text` (name, key, and Visible value) and
+    /// `tags`. Ignores account-only `platform` and `email` facets.
+    pub fn matches_secret(&self, secret: &SecretEntry) -> bool {
+        let text = normalise(&self.text);
+        if !text.is_empty() {
+            let in_name = normalise(&secret.name).contains(&text);
+            let in_key = normalise(&secret.key).contains(&text);
+            let in_value = secret
+                .visible_value
+                .as_ref()
+                .is_some_and(|v| normalise(v).contains(&text));
+            if !in_name && !in_key && !in_value {
+                return false;
+            }
+        }
+        self.tags.is_empty() || self.tags.iter().any(|t| secret.tags.contains(t))
     }
 }
 
@@ -187,5 +205,47 @@ mod tests {
         assert!(combined.matches(&gh));
         assert!(!combined.matches(&gl));
         assert!(!combined.matches(&notes));
+    }
+
+    #[test]
+    fn filter_matches_secret_by_name_key_visible_value_and_tag() {
+        use crate::vault::SecretLevel;
+
+        let t1 = [1u8; 16];
+        let t2 = [2u8; 16];
+        let visible = SecretEntry {
+            id: [1; 16],
+            name: Zeroizing::new("API Base".to_owned()),
+            key: Zeroizing::new("API_URL".to_owned()),
+            level: SecretLevel::Visible,
+            visible_value: Some(Zeroizing::new("https://example.test".to_owned())),
+            tags: vec![t1],
+            damaged: false,
+        };
+        let hidden = SecretEntry {
+            id: [2; 16],
+            name: Zeroizing::new("Deploy Token".to_owned()),
+            key: Zeroizing::new("DEPLOY_KEY".to_owned()),
+            level: SecretLevel::Hidden,
+            visible_value: None,
+            tags: vec![t2],
+            damaged: false,
+        };
+
+        let by_val = Filter {
+            text: "example.test".to_owned(),
+            platform: Some("ignored".to_owned()),
+            email: Some("ignored@x.com".to_owned()),
+            tags: vec![t1],
+        };
+        assert!(by_val.matches_secret(&visible));
+        assert!(!by_val.matches_secret(&hidden));
+
+        let by_key = Filter {
+            text: "deploy".to_owned(),
+            ..Filter::default()
+        };
+        assert!(!by_key.matches_secret(&visible));
+        assert!(by_key.matches_secret(&hidden));
     }
 }

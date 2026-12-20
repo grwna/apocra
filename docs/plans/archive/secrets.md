@@ -1,7 +1,7 @@
 # Secrets: development credentials and key–value pairs
 
-Status: agreed. Build after [CSV import](csv-import.md), before
-[profiles](profiles.md); see the [roadmap](roadmap.md). Its tables are created by
+Status: done (interactive Windows visual checks await owner). Build after [CSV import](csv-import.md), before
+[profiles](../profiles.md); see the [roadmap](../roadmap.md). Its tables are created by
 [connected accounts](connected-accounts.md#secret-tables).
 
 > **Implementing agent:** updating the docs and the changelog is part of this task.

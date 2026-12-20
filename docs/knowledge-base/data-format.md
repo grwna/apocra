@@ -40,8 +40,10 @@ CREATE TABLE deleted_secrets (
 ) WITHOUT ROWID;
 ```
 
-`secrets` and `deleted_secrets` are created in version 2 for the planned secrets
-feature; nothing reads or writes them yet.
+`secrets` and `deleted_secrets` store single-line development credentials and
+key–value pairs. `secrets.value` seals `[level u8: 0 Visible, 1 Hidden, 2
+Secret][UTF-8 value]`; unknown level bytes decode as `Secret`. `secrets.tags`
+uses the same fixed 161-byte encoding as `accounts.tags`.
 
 ## `meta` keys
 
@@ -80,6 +82,10 @@ revision plus up to 15 earlier revisions, newest first:
   password, tags), then `[count u8][4 × 8]` survived deletion revisions.
 - `deleted.history`: `[format = 1]`, the 5 Histories at deletion, then
   `[delete_rev 8]`.
+- `secrets.history`: `[format = 1]`, 4 Histories (name, key, value+level, tags),
+  then `[count u8][4 × 8]` survived deletion revisions.
+- `deleted_secrets.history`: `[format = 1]`, the 4 Histories at deletion, then
+  `[delete_rev 8]`.
 - `meta.key_history`: `[format = 1]`, 1 History for the master password.
 
 ## Ciphertext blob
@@ -109,9 +115,16 @@ XChaCha20-Poly1305.
 | Account tags | `tags` | account id |
 | Account history | `history` | account id |
 | Deleted account history | `deleted` | account id |
+| Secret name | `secret.name` | secret id |
+| Secret key | `secret.key` | secret id |
+| Secret value (with level byte) | `secret.value` | secret id |
+| Secret tags | `secret.tags` | secret id |
+| Secret history | `secret.history` | secret id |
+| Deleted secret history | `secret.deleted` | secret id |
 
-The `latchkey/v1/` prefix is preserved. The `field` argument of `seal_field` is
-both the AAD field and the log label.
+The `latchkey/v1/` prefix is preserved. For accounts, the `field` argument of
+`seal_field` is both the AAD field and the log label; for secrets,
+`seal_secret_field` uses `secret.*` in AAD and `secrets.*` in log labels.
 
 ## Compatibility
 

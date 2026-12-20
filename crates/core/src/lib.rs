@@ -18,6 +18,6 @@ pub use query::{Filter, normalise, suggest};
 pub use secret::SecretBuf;
 pub use settings::{CloseAction, Settings, ThemeChoice, UiPrefs};
 pub use vault::{
-    Account, AccountDraft, AccountId, Field, ImportPlan, ImportSummary, Rename, Scope,
-    SkippedAccount, Tag, TagId, Vault,
+    Account, AccountDraft, AccountId, Field, ImportPlan, ImportSummary, Rename, Scope, SecretDraft,
+    SecretEntry, SecretId, SecretLevel, SkippedAccount, Tag, TagId, Vault,
 };

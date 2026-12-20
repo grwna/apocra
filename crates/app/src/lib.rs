@@ -11,7 +11,8 @@ pub mod text;
 pub use apocra;
 pub use controller::{Controller, CopyKind, CopyOutcome, SettingChange, TimerEffect, UiPrefChange};
 pub use options::{Options, resolve_default_vault};
-pub use page::{BackAction, Page, SettingsSection};
+pub use page::{BackAction, ListTab, Page, SettingsSection};
 pub use platform::{
-    CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer,
+    CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
+    Timer,
 };

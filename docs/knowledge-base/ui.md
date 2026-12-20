@@ -4,8 +4,8 @@
 
 | | Main | Tray popup |
 |---|---|---|
-| Pages | Setup, Unlock, List, Edit, Tags, Settings (General, Security, Appearance), Import, ChangeMaster, Invalid | Unlock, List |
-| Row buttons | Copy, Edit, Delete, Copy email, Copy username | Copy, Copy email, Copy username |
+| Pages | Setup, Unlock, List (Accounts & Secrets tabs), Edit, EditSecret, Tags, Settings (General, Security, Appearance), Import, ChangeMaster, Invalid | Unlock, List (Accounts & Secrets tabs) |
+| Row buttons | Accounts: Copy, Edit, Delete, Copy email, Copy username. Secrets: Copy, Show/Hide (Hidden rows only), Edit, Delete | Accounts: Copy, Copy email, Copy username. Secrets: Copy |
 | Size (96 DPI) | 760×640, minimum 560×600 | 340×460, fixed |
 
 `Surface::goto(page)` wipes secret fields, destroys all children, then runs
@@ -36,10 +36,11 @@ The tray popup has no shield mark.
 | 100–103 | tags list (100), tag name (101), tag add/rename (102), tag delete (103) |
 | 160–167 | Settings nav (General 160, Security 161, Appearance 162), Theme segmented radios (System 163, Light 164, Dark 165), Close action segmented radios (Tray 166, Quit 167) |
 | 206–212 | Import from CSV button (206), Choose file (207), import list (208), Import confirm (209), Delete the file (210), Keep (211), detail text (212) |
+| 217–224 | List tabs (Accounts 217, Secrets 218), secret name (219), secret key (220), secret value (221), level segmented radios (Visible 222, Hidden 223, Secret 224) |
 | 999 | empty-list message |
-| 1000+ | rows: `1000 + row*10 + slot` (platform 0, email 1, copy 2, edit 3, delete 4, copy email 5, copy username 6, separator 7, username 8) |
+| 1000+ | rows: `1000 + row*10 + slot` (platform/name 0, email/key 1, copy 2, edit 3, delete 4, copy email 5, copy username 6, separator 7, username/value 8, show/hide 9) |
 
-`SECRET_FIELDS` = master, confirm, current, password.
+`SECRET_FIELDS` = master, confirm, current, password, secret value (221).
 
 ## Messages
 
@@ -60,6 +61,7 @@ The tray popup has no shield mark.
 | 2 | `Cache` | plaintext cache expiry |
 | 3 | `Clipboard` | clipboard clear and retry |
 | 4 | `Feedback` | "Copied" label reset (1500 ms) |
+| 5 | `RevealSecret` | re-mask shown `Hidden` secret value (30 s) |
 
 ## Input routing
 
@@ -101,7 +103,8 @@ The tray popup has no shield mark.
   DPI-scaled sizes.
 - `Style` is stored in each control's `GWLP_USERDATA`; it selects font and colour.
   Controls: `Primary`, `Tonal`, `Outline`, `Danger`, `DangerSolid`, `Icon`,
-  `IconActive`, `NavItem`, `NavActive`, `Segment`, `SegmentActive`, `Toggle`.
+  `IconActive`, `NavItem`, `NavActive`, `Segment`, `SegmentActive`, `Tab`,
+  `TabActive`, `Toggle`.
 - Native `COMBOBOX` controls use `CBS_OWNERDRAWFIXED | CBS_HASSTRINGS` and
   `subclass_combo` to match the theme while preserving keyboard, screen readers,
   and `CB_*` messages.
@@ -112,10 +115,11 @@ The tray popup has no shield mark.
 
 ## List virtualisation
 
-`ListState`: `ids` (filtered account ids), `top` (first visible index), `pool`
-(rows of controls created), `copied` (`Option<(AccountId, CopyKind)>`),
-`filter` (`Filter`), `filter_open`, `hovered_row`. `bind` pushes data into the
-pool; row height is 56. Each row shows platform on top and email/username (each
-with a copy icon and optional `·` separator) on the second line, allocating at
-least half the line to each when both are long. The pool grows with the window and
-never shrinks. Scrolling is by whole rows.
+`ListState`: `tab` (`ListTab`), `ids` (filtered account ids), `secret_ids`
+(filtered secret ids), `top` (first visible index), `pool` (rows of controls
+created), `copied` (`Option<(AccountId, CopyKind)>`), `copied_secret`
+(`Option<SecretId>`), `filter` (`Filter`), `filter_open`, `hovered_row`. `bind`
+dispatches to `bind_accounts` or `bind_secrets`; row height is 56. On the
+Secrets tab, each row shows `name` on top and `key · value` below (masked as
+`••••••••` for `Hidden` and `Secret`, or revealed plaintext while shown). A
+shown `Hidden` value is automatically masked when scrolled out of view.

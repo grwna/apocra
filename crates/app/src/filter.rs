@@ -1,6 +1,6 @@
 //! Account list filtering and fixed UI/log labels.
 
-use apocra::{Account, AccountId, Filter};
+use apocra::{Account, AccountId, Filter, SecretEntry, SecretId};
 
 pub const COPY_LABEL: &str = "Copy";
 pub const COPIED_LABEL: &str = "Copied";
@@ -11,6 +11,12 @@ pub const DELETE_LABEL: &str = "Delete";
 
 pub const BTN_BACK: &str = "Back";
 pub const BTN_ADD: &str = "Add account";
+pub const BTN_ADD_SECRET: &str = "Add secret";
+pub const BTN_TAB_ACCOUNTS: &str = "Accounts";
+pub const BTN_TAB_SECRETS: &str = "Secrets";
+pub const BTN_SHOW: &str = "Show";
+pub const BTN_HIDE: &str = "Hide";
+pub const SECRET_MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 pub const BTN_TAGS: &str = "Tags";
 pub const BTN_FILTER: &str = "Filter";
 pub const BTN_SETTINGS: &str = "Settings";
@@ -72,5 +78,23 @@ pub fn empty_list_message(has_any_accounts: bool) -> &'static str {
         "No matching accounts."
     } else {
         "No accounts yet."
+    }
+}
+
+/// Filters secret entries using search text and tag facets.
+pub fn filter_secrets_with(secrets: &[SecretEntry], filter: &Filter) -> Vec<SecretId> {
+    secrets
+        .iter()
+        .filter(|s| filter.matches_secret(s))
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Message shown when the filtered secrets list is empty.
+pub fn empty_secrets_message(has_any_secrets: bool) -> &'static str {
+    if has_any_secrets {
+        "No matching secrets."
+    } else {
+        "No secrets yet."
     }
 }

@@ -1,14 +1,19 @@
-use apocra::{AccountDraft, CloseAction, Filter, Rename, Settings, ThemeChoice, UiPrefs, Vault};
-use apocra_app::filter::{RowButton, empty_list_message, filter_accounts};
+use apocra::{
+    AccountDraft, CloseAction, Filter, Rename, SecretDraft, SecretLevel, Settings, ThemeChoice,
+    UiPrefs, Vault,
+};
+use apocra_app::filter::{RowButton, empty_list_message, empty_secrets_message, filter_accounts};
 use apocra_app::presets::{
     CACHE_PRESETS, CLIP_PRESETS, CLOSE_PRESETS, LOCK_PRESETS, THEME_PRESETS, close_action_from_id,
     close_action_to_id, custom_seconds_label, theme_from_id, theme_to_id,
 };
-use apocra_app::text::{ERR_PASSWORDS_MISMATCH, copied_status, delete_confirm_message};
+use apocra_app::text::{
+    ERR_PASSWORDS_MISMATCH, copied_status, delete_confirm_message, delete_secret_confirm_message,
+};
 use apocra_app::{
     BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyKind, CopyOutcome, FEEDBACK_MS,
-    Options, Page, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange, SettingsSection, Timer,
-    TimerEffect, UiPrefChange,
+    ListTab, Options, Page, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange,
+    SettingsSection, Timer, TimerEffect, UiPrefChange,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -684,4 +689,123 @@ fn copy_email_and_username_do_not_disturb_password_cache() {
         Some(b"ali".as_slice())
     );
     assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn secrets_controller_save_copy_reveal_filter_and_delete() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(2_000);
+    let mut ctrl = make_controller(&dir, &p);
+
+    assert_eq!(ListTab::default(), ListTab::Accounts);
+    assert_eq!(
+        Page::EditSecret(None).back(false, false),
+        BackAction::Goto(Page::List)
+    );
+    assert_eq!(Page::EditSecret(None).name(), "new secret");
+    assert_eq!(Page::EditSecret(Some([0; 16])).name(), "edit secret");
+    assert_eq!(Page::EditSecret(None).ok_button_label(), "Save");
+    assert_eq!(empty_secrets_message(false), "No secrets yet.");
+    assert_eq!(empty_secrets_message(true), "No matching secrets.");
+    assert_eq!(
+        delete_secret_confirm_message("API Key"),
+        "Delete \"API Key\"? Its value cannot be recovered."
+    );
+
+    assert!(
+        ctrl.save_secret(
+            None,
+            SecretDraft {
+                name: "Deploy Key",
+                key: "DEPLOY_KEY",
+                value: Some(b"hidden-secret-val"),
+                level: SecretLevel::Hidden,
+                tags: &["ops"],
+            },
+        )
+        .unwrap()
+    );
+    assert!(
+        ctrl.save_secret(
+            None,
+            SecretDraft {
+                name: "Root Token",
+                key: "ROOT_TOKEN",
+                value: Some(b"strict-secret-val"),
+                level: SecretLevel::Secret,
+                tags: &["prod"],
+            },
+        )
+        .unwrap()
+    );
+    assert!(ctrl.has_any_secrets());
+    assert_eq!(ctrl.secrets().len(), 2);
+
+    let hidden_id = ctrl
+        .secrets()
+        .iter()
+        .find(|s| s.level == SecretLevel::Hidden)
+        .unwrap()
+        .id;
+    let secret_id = ctrl
+        .secrets()
+        .iter()
+        .find(|s| s.level == SecretLevel::Secret)
+        .unwrap()
+        .id;
+
+    // Filter by tag works on secrets and ignores account-only facets.
+    let ops_tag = ctrl
+        .tags()
+        .iter()
+        .find(|t| t.name.as_str() == "ops")
+        .unwrap()
+        .id;
+    let matched = ctrl.filter_secrets_with(&Filter {
+        text: "deploy".to_owned(),
+        platform: Some("nonexistent".to_owned()),
+        email: Some("none@x.test".to_owned()),
+        tags: vec![ops_tag],
+    });
+    assert_eq!(matched, vec![hidden_id]);
+
+    // Reveal works for Hidden and arms Timer::RevealSecret; refused for Secret.
+    let revealed = ctrl.reveal_secret(&p, &hidden_id).unwrap();
+    assert_eq!(revealed.as_slice(), b"hidden-secret-val");
+    assert_eq!(
+        p.timer(Timer::RevealSecret),
+        Some(Duration::from_millis(REVEAL_MS))
+    );
+    assert_eq!(
+        ctrl.on_timer(&p, Timer::RevealSecret),
+        TimerEffect::RevealExpired
+    );
+    assert_eq!(p.timer(Timer::RevealSecret), None);
+
+    assert!(ctrl.reveal_secret(&p, &secret_id).is_err());
+
+    // Copying a secret arms cache, clipboard-clear and feedback timers.
+    let outcome = ctrl.copy_secret_value(&p, &secret_id);
+    assert_eq!(
+        outcome,
+        CopyOutcome::Copied {
+            status: "Value copied. Clipboard clears in 30 s.".to_owned(),
+        }
+    );
+    assert_eq!(
+        p.copied.borrow().last().map(Vec::as_slice),
+        Some(b"strict-secret-val".as_slice())
+    );
+    assert!(ctrl.is_clip_pending());
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+    assert_eq!(p.timer(Timer::Clipboard), Some(Duration::from_secs(30)));
+    assert_eq!(
+        p.timer(Timer::Feedback),
+        Some(Duration::from_millis(FEEDBACK_MS))
+    );
+
+    // Deleting removes the entry.
+    assert_eq!(ctrl.delete_secret(&hidden_id), Ok(true));
+    assert!(ctrl.secret(&hidden_id).is_none());
+    assert_eq!(ctrl.secrets().len(), 1);
 }

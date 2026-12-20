@@ -584,6 +584,8 @@ pub enum Style {
     PanelStrong,
     PanelSmall,
     IconActive,
+    Tab,
+    TabActive,
 }
 
 impl Style {
@@ -612,6 +614,8 @@ impl Style {
             21 => Style::PanelStrong,
             22 => Style::PanelSmall,
             23 => Style::IconActive,
+            24 => Style::Tab,
+            25 => Style::TabActive,
             _ => Style::Body,
         }
     }
@@ -699,13 +703,15 @@ impl Fonts {
             | Style::Danger
             | Style::DangerSolid
             | Style::NavActive
-            | Style::SegmentActive => self.button,
+            | Style::SegmentActive
+            | Style::TabActive => self.button,
             Style::Body
             | Style::PanelLabel
             | Style::Error
             | Style::Field
             | Style::NavItem
             | Style::Segment
+            | Style::Tab
             | Style::Toggle => self.body,
         }
     }
@@ -857,14 +863,14 @@ pub fn draw_button(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
             draw_nav_item(item, theme, fonts, hovered, dpi, style == Style::NavActive);
             return;
         }
-        Style::Segment | Style::SegmentActive => {
+        Style::Segment | Style::SegmentActive | Style::Tab | Style::TabActive => {
             draw_segment(
                 item,
                 theme,
                 fonts,
                 hovered,
                 dpi,
-                style == Style::SegmentActive,
+                matches!(style, Style::SegmentActive | Style::TabActive),
             );
             return;
         }
@@ -1352,6 +1358,66 @@ unsafe extern "system" fn combo_subclass_proc(
 pub fn subclass_combo(hwnd: HWND) {
     unsafe {
         SetWindowSubclass(hwnd, Some(combo_subclass_proc), 1, 0);
+    }
+}
+
+/// Checks whether the clipboard currently holds UTF-16 text containing `\r` or `\n`.
+fn clipboard_has_line_break(owner: HWND) -> bool {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return false;
+        }
+        let mut found = false;
+        let handle = GetClipboardData(u32::from(CF_UNICODETEXT));
+        if !handle.is_null() {
+            let size = GlobalSize(handle);
+            let ptr = GlobalLock(handle) as *const u16;
+            if !ptr.is_null() {
+                let max_units = size / size_of::<u16>();
+                for i in 0..max_units {
+                    let u = *ptr.add(i);
+                    if u == 0 {
+                        break;
+                    }
+                    if u == 0x000D || u == 0x000A {
+                        found = true;
+                        break;
+                    }
+                }
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        found
+    }
+}
+
+/// Subclasses a single-line secret `EDIT` control so pasting multi-line text is
+/// rejected with an error message rather than silently keeping the first line.
+pub fn subclass_single_line_secret(hwnd: HWND) {
+    unsafe extern "system" fn proc_fn(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_PASTE && clipboard_has_line_break(hwnd) {
+            let parent = unsafe { GetParent(hwnd) };
+            if let Some(s) = super::app::surface_of(parent) {
+                s.set_message("Values must be a single line.", true);
+            }
+            return 0;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+    unsafe {
+        SetWindowSubclass(hwnd, Some(proc_fn), 2, 0);
     }
 }
 

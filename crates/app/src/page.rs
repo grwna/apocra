@@ -1,6 +1,14 @@
 //! Page identity and navigation rules shared by every front end.
 
-use apocra::AccountId;
+use apocra::{AccountId, SecretId};
+
+/// Which tab of the list screen is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListTab {
+    #[default]
+    Accounts,
+    Secrets,
+}
 
 /// Which section of Settings is currently shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +44,8 @@ pub enum Page {
     List,
     /// `None` is a new account.
     Edit(Option<AccountId>),
+    /// `None` is a new secret entry.
+    EditSecret(Option<SecretId>),
     Tags,
     Settings(SettingsSection),
     Import,
@@ -64,6 +74,8 @@ impl Page {
             Page::List => "account list",
             Page::Edit(None) => "new account",
             Page::Edit(Some(_)) => "edit account",
+            Page::EditSecret(None) => "new secret",
+            Page::EditSecret(Some(_)) => "edit secret",
             Page::Tags => "tags",
             Page::Settings(section) => match section {
                 SettingsSection::General => "settings (general)",
@@ -82,7 +94,7 @@ impl Page {
         match self {
             Page::Setup => "Create vault",
             Page::Unlock => "Unlock",
-            Page::Edit(_) => "Save",
+            Page::Edit(_) | Page::EditSecret(_) => "Save",
             Page::Import => "Import",
             Page::ChangeMaster => "Change password",
             Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => "Enter",
@@ -92,7 +104,9 @@ impl Page {
     /// Decides what navigating back does from this page.
     pub fn back(self, is_popup: bool, has_search: bool) -> BackAction {
         match self {
-            Page::Edit(_) | Page::Tags | Page::Settings(_) => BackAction::Goto(Page::List),
+            Page::Edit(_) | Page::EditSecret(_) | Page::Tags | Page::Settings(_) => {
+                BackAction::Goto(Page::List)
+            }
             Page::Import => BackAction::Goto(Page::Settings(SettingsSection::General)),
             Page::ChangeMaster => BackAction::Goto(Page::Settings(SettingsSection::Security)),
             _ if is_popup => BackAction::HidePopup,

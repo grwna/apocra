@@ -14,6 +14,12 @@ Nothing has been released yet. This is what the first release will contain.
   protected by a master password.
 - Accounts with a platform, an optional email, an optional username, a password
   and optional tags (up to 10 per account, 100 tags total).
+- Secrets tab alongside Accounts (in both the main window and tray popup) for
+  single-line development credentials and key–value pairs with **Visible**,
+  **Hidden** (Show/Hide with 30-second auto-mask), and **Secret** (copy-only)
+  levels, shared tags, search, and tag filtering. Multi-line pastes are rejected
+  with a message, and changing away from **Secret** requires entering a new
+  value.
 - Inline suggestions for existing platforms and emails while typing.
 - Duplicate protection per platform (same email, or same username when neither
   account has an email), with an **Open existing** button when blocked.

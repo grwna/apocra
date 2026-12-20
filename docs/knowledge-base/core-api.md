@@ -17,18 +17,25 @@ Public surface of the `apocra` (`crates/core`) library. Signatures are abbreviat
 | `is_locked()` | – | |
 | `accounts()` | – | Sorted by platform, email, username (case-insensitive); empty when locked |
 | `account(&id)` | – | `Option<&Account>` |
+| `secrets()` | – | Sorted by name, key (case-insensitive); empty when locked |
+| `secret(&id)` | – | `Option<&SecretEntry>` |
 | `platforms()` / `emails()` | – | Distinct non-empty values in use, sorted |
 | `others_sharing(&id, field)` | – | Count of other accounts sharing `field` (`Platform` or `Email`) |
 | `tags()` | – | `&[Tag]`, sorted by name |
 | `add_tag(name)` | yes | Creates a tag (1–32 chars, unique ignoring case, max 100) |
 | `rename_tag(&id, name)` | yes | Renames a tag in the registry |
-| `delete_tag(&id)` | yes | Removes tag from all accounts in one transaction; adds no field revisions |
+| `delete_tag(&id)` | yes | Removes tag from all accounts and secrets in one transaction; adds no field revisions |
 | `add_account(draft)` | yes | Validates duplicates, creates new tags, writes row + registry atomically |
 | `plan_import(&rows)` | yes | Counts rows to add and lists skipped duplicates without comparing passwords |
 | `import(rows)` | yes | Inserts non-duplicate rows in one transaction, adopts spellings, wipes cache |
 | `update_account(&id, draft, rename)` | yes | Handles `Scope::This` / `Scope::All` for platform and email atomically |
 | `delete_account(&id)` | yes | Deletes row and inserts tombstone in `deleted` in one transaction |
-| `with_password(&id, now_ms, f)` | yes | Calls `f` with the plaintext; manages the cache |
+| `with_password(&id, now_ms, f)` | yes | Calls `f` with the plaintext; shares the single plaintext cache with `with_secret` |
+| `add_secret(draft)` | yes | Validates name/key/value (single-line), creates new tags, writes row + registry atomically |
+| `update_secret(&id, draft)` | yes | Enforces that changing away from `Secret` requires a new non-empty value; wipes cache |
+| `delete_secret(&id)` | yes | Deletes row and inserts tombstone in `deleted_secrets` in one transaction; wipes cache |
+| `with_secret(&id, now_ms, f)` | yes | Calls `f` with the secret value (level byte stripped); shares the single plaintext cache with `with_password` |
+| `reveal_secret(&id)` | yes | Returns `SecretBuf` for `Visible`/`Hidden` entries; refuses `Secret` entries |
 | `cache_deadline()` | – | Expiry of the cached plaintext |
 | `purge_cache(now_ms)` | – | Wipes if expired; returns whether one remains |
 | `decryption_count()` | – | Password decryptions this session |
@@ -64,11 +71,14 @@ Free function:
 - `suggest(values, typed) -> Vec<String>` — prefix matches first, then substring
   matches, each alphabetical ignoring case; empty when no match or exact-only match.
 - `Filter { text, platform, email, tags }` with `is_active()`, `clear_facets()`,
-  and `matches(&Account)`.
+  `matches(&Account)`, and `matches_secret(&SecretEntry)`.
 
 ## Types
 
-- `AccountId = [u8; 16]`, `TagId = [u8; 16]`, random.
+- `AccountId = [u8; 16]`, `SecretId = [u8; 16]`, `TagId = [u8; 16]`, random.
+- `SecretLevel { Visible = 0, Hidden = 1, Secret = 2 }` (default `Secret`; unknown byte decodes as `Secret`).
+- `SecretEntry { id, name, key, level, visible_value: Option<Zeroizing<String>>, tags: Vec<TagId>, damaged }`.
+- `SecretDraft<'a> { name, key, value: Option<&'a [u8]>, level, tags: &'a [&'a str] }`.
 - `Tag { id, name: Zeroizing<String> }`.
 - `Account { id, platform, email, username, tags: Vec<TagId>, damaged }` — no password.
 - `AccountDraft<'a> { platform, email, username, password: Option<&'a [u8]>, tags: &'a [&'a str] }`.

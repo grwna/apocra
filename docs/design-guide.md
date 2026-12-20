@@ -130,8 +130,9 @@ sit **outside** and above their panel.
 ### Navigation and tabs
 
 Joined boxes; the active one has a `selected` fill, `text` colour and a 2 px
-`accent` line along the bottom. Settings uses a vertical list on the left with a
-back arrow above it.
+`accent` line along the bottom. The list screen uses **Accounts | Secrets** tabs
+above the search toolbar in both the main window and the tray popup. Settings
+uses a vertical list on the left with a back arrow above it.
 
 ### Account list
 

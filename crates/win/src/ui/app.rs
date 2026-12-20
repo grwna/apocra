@@ -14,11 +14,12 @@ use super::tray;
 use apocra::observe::{self, Event, Window};
 use apocra::vault::VaultKey;
 use apocra::{
-    AccountId, CloseAction, Error, ImportPlan, ImportRow, Result, SecretBuf, TagId, UiPrefs, Vault,
+    AccountId, CloseAction, Error, ImportPlan, ImportRow, Result, SecretBuf, SecretId, SecretLevel,
+    TagId, UiPrefs, Vault,
 };
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
 use apocra_app::{Cleared, Controller, CopyKind, CopyOutcome, Platform, Timer, TimerEffect};
-pub use apocra_app::{Page, SettingsSection};
+pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -47,6 +48,7 @@ const TIMER_AUTOLOCK: usize = 1;
 const TIMER_CACHE: usize = 2;
 const TIMER_CLIPBOARD: usize = 3;
 const TIMER_FEEDBACK: usize = 4;
+const TIMER_REVEAL: usize = 5;
 
 const MENU_OPEN: u32 = 1;
 const MENU_LOCK: u32 = 2;
@@ -73,6 +75,7 @@ fn timer_id(timer: Timer) -> usize {
         Timer::Cache => TIMER_CACHE,
         Timer::Clipboard => TIMER_CLIPBOARD,
         Timer::Feedback => TIMER_FEEDBACK,
+        Timer::RevealSecret => TIMER_REVEAL,
     }
 }
 
@@ -82,6 +85,7 @@ fn timer_from_id(id: usize) -> Option<Timer> {
         TIMER_CACHE => Some(Timer::Cache),
         TIMER_CLIPBOARD => Some(Timer::Clipboard),
         TIMER_FEEDBACK => Some(Timer::Feedback),
+        TIMER_REVEAL => Some(Timer::RevealSecret),
         _ => None,
     }
 }
@@ -172,6 +176,10 @@ pub struct Surface {
     pub suggest: SuggestState,
     pub edit_tags: RefCell<EditTags>,
     pub duplicate_target: Cell<Option<AccountId>>,
+    /// Selected level on `Page::EditSecret`.
+    pub secret_level: Cell<SecretLevel>,
+    /// Currently revealed `Hidden` secret value on `Page::List` (main window only).
+    pub revealed: RefCell<Option<(SecretId, SecretBuf)>>,
     /// Tag IDs corresponding to rows in `ID_TAGS_LIST`.
     pub tag_ids: RefCell<Vec<TagId>>,
     /// Currently selected tag ID on `Page::Tags`.
@@ -204,6 +212,8 @@ impl Surface {
             suggest: SuggestState::new(),
             edit_tags: RefCell::default(),
             duplicate_target: Cell::new(None),
+            secret_level: Cell::new(SecretLevel::Secret),
+            revealed: RefCell::new(None),
             tag_ids: RefCell::default(),
             selected_tag: Cell::new(None),
             import_state: RefCell::new(ImportPhase::Idle),
@@ -270,15 +280,36 @@ impl Surface {
         *self.import_state.borrow_mut() = ImportPhase::Idle;
     }
 
+    /// Drops any revealed `Hidden` secret value from memory without borrowing
+    /// `ctrl` or touching the list.
+    pub fn clear_revealed_state(&self) {
+        self.revealed.borrow_mut().take();
+    }
+
+    /// Masks any revealed `Hidden` secret value, cancels the reveal timer, and
+    /// rebinds the list if it is currently displayed.
+    pub fn mask_revealed(&self) {
+        let had = self.revealed.borrow_mut().take().is_some();
+        if had {
+            let p = app().platform();
+            app().ctrl.borrow().cancel_reveal(&p);
+            if self.page.get() == Page::List {
+                list::bind(self);
+            }
+        }
+    }
+
     /// Replaces the window's contents with `page`.
     pub fn goto(&self, page: Page) {
         self.wipe_secret_fields();
         self.wipe_import_state();
+        self.mask_revealed();
         self.saved_focus.set(null_mut());
         self.list.hwnd.set(null_mut());
         self.suggest.clear();
         *self.edit_tags.borrow_mut() = EditTags::default();
         self.duplicate_target.set(None);
+        self.secret_level.set(SecretLevel::Secret);
         self.tag_ids.borrow_mut().clear();
         self.selected_tag.set(None);
         self.frames.borrow_mut().clear();
@@ -644,6 +675,7 @@ impl App {
 
     pub fn hide_popup(&self) {
         if visible(self.popup.hwnd()) {
+            self.popup.mask_revealed();
             show(self.popup.hwnd(), false);
             self.popup_hidden_at.set(tick());
             observe::emit(|| Event::WindowHidden {
@@ -830,8 +862,11 @@ impl App {
         }
         tray::set_locked(self.main.hwnd(), true);
         for s in [&self.main, &self.popup] {
+            s.clear_revealed_state();
             s.list.copied.set(None);
+            s.list.copied_secret.set(None);
             s.list.ids.borrow_mut().clear();
+            s.list.secret_ids.borrow_mut().clear();
             s.list.reset_filter();
             s.suggest.clear();
             s.goto(Page::Unlock);
@@ -848,8 +883,27 @@ impl App {
                 s.set_status(&status, false);
                 for each in [&self.main, &self.popup] {
                     each.list.copied.set(None);
+                    each.list.copied_secret.set(None);
                 }
                 s.list.copied.set(Some((account, kind)));
+                list::bind(s);
+            }
+        }
+    }
+
+    pub fn copy_secret_value(&self, s: &Surface, secret: SecretId) {
+        let p = self.platform();
+        let outcome = self.ctrl.borrow_mut().copy_secret_value(&p, &secret);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => {
+                s.set_status(&status, false);
+                for each in [&self.main, &self.popup] {
+                    each.list.copied.set(None);
+                    each.list.copied_secret.set(None);
+                }
+                s.list.copied_secret.set(Some(secret));
                 list::bind(s);
             }
         }
@@ -879,8 +933,11 @@ impl App {
             TimerEffect::Locked => {
                 tray::set_locked(self.main.hwnd(), true);
                 for s in [&self.main, &self.popup] {
+                    s.clear_revealed_state();
                     s.list.copied.set(None);
+                    s.list.copied_secret.set(None);
                     s.list.ids.borrow_mut().clear();
+                    s.list.secret_ids.borrow_mut().clear();
                     s.list.reset_filter();
                     s.suggest.clear();
                     s.goto(Page::Unlock);
@@ -894,11 +951,20 @@ impl App {
             TimerEffect::FeedbackExpired { keep_status } => {
                 for s in [&self.main, &self.popup] {
                     s.list.copied.set(None);
+                    s.list.copied_secret.set(None);
                     if s.page.get() == Page::List {
                         list::bind(s);
                         if !keep_status {
                             s.set_status("", false);
                         }
+                    }
+                }
+            }
+            TimerEffect::RevealExpired => {
+                for s in [&self.main, &self.popup] {
+                    s.clear_revealed_state();
+                    if s.page.get() == Page::List {
+                        list::bind(s);
                     }
                 }
             }
@@ -1582,6 +1648,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     observe::emit(|| Event::WindowHidden {
                         window: Window::Main,
                     });
+                    s.mask_revealed();
                     s.wipe_import_state();
                     show(hwnd, false);
                 }

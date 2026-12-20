@@ -29,6 +29,10 @@ const MAX_TAGS_TOTAL: usize = 100;
 const MAX_TAG_CHARS: usize = 32;
 const TAGS_PLAIN_LEN: usize = 1 + MAX_TAGS_PER_ACCOUNT * 16;
 
+const MAX_SECRET_NAME_CHARS: usize = 100;
+const MAX_SECRET_KEY_CHARS: usize = 100;
+const MAX_SECRET_VALUE_CHARS: usize = 4096;
+
 const REV_LEN: usize = 8;
 const HISTORY_PREV_MAX: usize = 15;
 const HISTORY_LEN: usize = REV_LEN + 1 + HISTORY_PREV_MAX * REV_LEN;
@@ -36,6 +40,8 @@ const SURVIVED_MAX: usize = 4;
 const HISTORY_FORMAT: u8 = 1;
 const ACCOUNT_HISTORY_LEN: usize = 1 + 5 * HISTORY_LEN + 1 + SURVIVED_MAX * REV_LEN;
 const DELETED_HISTORY_LEN: usize = 1 + 5 * HISTORY_LEN + REV_LEN;
+const SECRET_HISTORY_LEN: usize = 1 + 4 * HISTORY_LEN + 1 + SURVIVED_MAX * REV_LEN;
+const DELETED_SECRET_HISTORY_LEN: usize = 1 + 4 * HISTORY_LEN + REV_LEN;
 const TAG_REGISTRY_FORMAT: u8 = 1;
 const KEY_HISTORY_FORMAT: u8 = 1;
 const KEY_HISTORY_LEN: usize = 1 + HISTORY_LEN;
@@ -43,7 +49,60 @@ const KEY_HISTORY_LEN: usize = 1 + HISTORY_LEN;
 const DAMAGED_PLACEHOLDER: &str = "(damaged entry)";
 
 pub type AccountId = [u8; 16];
+pub type SecretId = [u8; 16];
 pub type TagId = [u8; 16];
+
+/// Visibility level for a stored secret entry. Stored sealed with the value so
+/// editing the database file cannot downgrade a secret to visible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SecretLevel {
+    Visible = 0,
+    Hidden = 1,
+    #[default]
+    Secret = 2,
+}
+
+impl SecretLevel {
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            0 => SecretLevel::Visible,
+            1 => SecretLevel::Hidden,
+            _ => SecretLevel::Secret,
+        }
+    }
+
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Secret entry metadata, decrypted while unlocked. Only `Visible` entries
+/// keep their value in memory; `Hidden` and `Secret` values are decrypted on
+/// demand for show or copy.
+#[derive(Clone)]
+pub struct SecretEntry {
+    pub id: SecretId,
+    pub name: Zeroizing<String>,
+    pub key: Zeroizing<String>,
+    pub level: SecretLevel,
+    pub visible_value: Option<Zeroizing<String>>,
+    pub tags: Vec<TagId>,
+    /// Name, key, value or tags failed authentication, so they are placeholders.
+    pub damaged: bool,
+}
+
+/// Values supplied when adding or updating a secret entry.
+pub struct SecretDraft<'a> {
+    pub name: &'a str,
+    pub key: &'a str,
+    /// Required when adding or downgrading away from `Secret`; `None` keeps the
+    /// current value when updating otherwise.
+    pub value: Option<&'a [u8]>,
+    pub level: SecretLevel,
+    /// Tag names; unknown names are created inside the same save transaction.
+    pub tags: &'a [&'a str],
+}
 
 /// A tag stored in the vault's encrypted tag registry.
 #[derive(Clone)]
@@ -316,6 +375,92 @@ impl AccountHistory {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SecretHistory {
+    name: History,
+    key: History,
+    value: History,
+    tags: History,
+    survived: Vec<[u8; REV_LEN]>,
+}
+
+impl SecretHistory {
+    fn fresh() -> Result<Self> {
+        Ok(Self {
+            name: History::fresh()?,
+            key: History::fresh()?,
+            value: History::fresh()?,
+            tags: History::fresh()?,
+            survived: Vec::new(),
+        })
+    }
+
+    fn encode(&self) -> [u8; SECRET_HISTORY_LEN] {
+        let mut out = [0u8; SECRET_HISTORY_LEN];
+        let mut at = 0;
+        out[at] = HISTORY_FORMAT;
+        at += 1;
+        for h in [&self.name, &self.key, &self.value, &self.tags] {
+            out[at..at + HISTORY_LEN].copy_from_slice(&h.encode());
+            at += HISTORY_LEN;
+        }
+        let count = self.survived.len().min(SURVIVED_MAX);
+        out[at] = count as u8;
+        at += 1;
+        for (i, rev) in self.survived.iter().take(count).enumerate() {
+            let start = at + i * REV_LEN;
+            out[start..start + REV_LEN].copy_from_slice(rev);
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != SECRET_HISTORY_LEN || bytes[0] != HISTORY_FORMAT {
+            return None;
+        }
+        let mut at = 1;
+        let name = History::decode(&bytes[at..at + HISTORY_LEN])?;
+        at += HISTORY_LEN;
+        let key = History::decode(&bytes[at..at + HISTORY_LEN])?;
+        at += HISTORY_LEN;
+        let value = History::decode(&bytes[at..at + HISTORY_LEN])?;
+        at += HISTORY_LEN;
+        let tags = History::decode(&bytes[at..at + HISTORY_LEN])?;
+        at += HISTORY_LEN;
+        let count = bytes[at] as usize;
+        at += 1;
+        if count > SURVIVED_MAX {
+            return None;
+        }
+        let mut survived = Vec::with_capacity(count);
+        for i in 0..count {
+            let start = at + i * REV_LEN;
+            let rev: [u8; REV_LEN] = bytes[start..start + REV_LEN].try_into().ok()?;
+            survived.push(rev);
+        }
+        Some(Self {
+            name,
+            key,
+            value,
+            tags,
+            survived,
+        })
+    }
+
+    fn encode_deleted(&self, delete_rev: [u8; REV_LEN]) -> [u8; DELETED_SECRET_HISTORY_LEN] {
+        let mut out = [0u8; DELETED_SECRET_HISTORY_LEN];
+        let mut at = 0;
+        out[at] = HISTORY_FORMAT;
+        at += 1;
+        for h in [&self.name, &self.key, &self.value, &self.tags] {
+            out[at..at + HISTORY_LEN].copy_from_slice(&h.encode());
+            at += HISTORY_LEN;
+        }
+        out[at..at + REV_LEN].copy_from_slice(&delete_rev);
+        out
+    }
+}
+
 #[derive(Clone)]
 struct TagEntry {
     id: TagId,
@@ -499,9 +644,70 @@ fn tags_set_eq(a: &[TagId], b: &[TagId]) -> bool {
     a.iter().all(|id| b.contains(id))
 }
 
+fn validate_secret_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 {
+        return Err(Error::Invalid("Enter a name."));
+    }
+    if chars > MAX_SECRET_NAME_CHARS {
+        return Err(Error::Invalid("Names must be 100 characters or fewer."));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_secret_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_SECRET_KEY_CHARS {
+        return Err(Error::Invalid("Keys must be 100 characters or fewer."));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_secret_value(raw: &[u8]) -> Result<&str> {
+    if raw.is_empty() {
+        return Err(Error::Invalid("Enter a value."));
+    }
+    let text =
+        std::str::from_utf8(raw).map_err(|_| Error::Invalid("Value must be valid UTF-8."))?;
+    if text.contains('\r') || text.contains('\n') {
+        return Err(Error::Invalid("Values must be a single line."));
+    }
+    if text.chars().count() > MAX_SECRET_VALUE_CHARS {
+        return Err(Error::Invalid("Values must be 4096 characters or fewer."));
+    }
+    Ok(text)
+}
+
+fn encode_secret_value(level: SecretLevel, value: &[u8]) -> SecretBuf {
+    let mut out = SecretBuf::zeroed(1 + value.len());
+    let slice = out.as_mut_slice();
+    slice[0] = level.as_byte();
+    slice[1..].copy_from_slice(value);
+    out
+}
+
+fn decode_secret_value(plain: &SecretBuf) -> Result<(SecretLevel, &[u8])> {
+    let bytes = plain.as_slice();
+    let (&level_byte, rest) = bytes.split_first().ok_or(Error::Corrupt)?;
+    let _ = std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?;
+    Ok((SecretLevel::from_byte(level_byte), rest))
+}
+
+fn sort_secrets(secrets: &mut [SecretEntry]) {
+    secrets.sort_by_cached_key(|s| (normalise(&s.name), normalise(&s.key)));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheKind {
+    Password,
+    Secret,
+}
+
 /// At most one plaintext at a time, wiped when it expires or is replaced.
 struct PlaintextCache {
-    id: AccountId,
+    kind: CacheKind,
+    id: [u8; 16],
     plaintext: SecretBuf,
     expires_ms: u64,
 }
@@ -509,6 +715,7 @@ struct PlaintextCache {
 struct Unlocked {
     key: SecretBuf,
     accounts: Vec<Account>,
+    secrets: Vec<SecretEntry>,
     registry: TagRegistry,
     tags_sorted: Vec<Tag>,
     settings: Settings,
@@ -1072,6 +1279,7 @@ impl Vault {
         let registry = self.load_tag_registry(&key)?;
         let known_ids: HashSet<TagId> = registry.entries.iter().map(|e| e.id).collect();
         let accounts = self.load_accounts(&key, &known_ids)?;
+        let secrets = self.load_secrets(&key, &known_ids)?;
         // Damaged settings fall back to the defaults, which are the safe ones.
         let settings = get_meta(&self.conn, "settings")?
             .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
@@ -1085,6 +1293,7 @@ impl Vault {
         self.unlocked = Some(Unlocked {
             key,
             accounts,
+            secrets,
             registry,
             tags_sorted,
             settings,
@@ -1137,6 +1346,60 @@ impl Vault {
         plaintext: &[u8],
     ) -> Result<Vec<u8>> {
         seal(key, &self.field_aad(field, id), field, Some(id), plaintext)
+    }
+
+    fn seal_secret_field(
+        &self,
+        key: &SecretBuf,
+        aad_field: &'static str,
+        log_field: &'static str,
+        id: &SecretId,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        seal(
+            key,
+            &self.field_aad(aad_field, id),
+            log_field,
+            Some(id),
+            plaintext,
+        )
+    }
+
+    fn open_secret_text(
+        &self,
+        key: &SecretBuf,
+        aad_field: &'static str,
+        log_field: &'static str,
+        id: &SecretId,
+        blob: &[u8],
+    ) -> Result<Zeroizing<String>> {
+        let plain = open(
+            key,
+            &self.field_aad(aad_field, id),
+            log_field,
+            Some(id),
+            blob,
+        )?;
+        let text = std::str::from_utf8(plain.as_slice()).map_err(|_| Error::Corrupt)?;
+        Ok(Zeroizing::new(text.to_owned()))
+    }
+
+    fn open_secret_tags(
+        &self,
+        key: &SecretBuf,
+        id: &SecretId,
+        blob: &[u8],
+        known_ids: &HashSet<TagId>,
+    ) -> Result<Vec<TagId>> {
+        let plain = open(
+            key,
+            &self.field_aad("secret.tags", id),
+            "secrets.tags",
+            Some(id),
+            blob,
+        )?;
+        let ids = decode_tags(plain.as_slice()).ok_or(Error::Corrupt)?;
+        Ok(ids.into_iter().filter(|t| known_ids.contains(t)).collect())
     }
 
     fn open_text(
@@ -1233,6 +1496,131 @@ impl Vault {
         }
     }
 
+    fn load_secret_history(&self, key: &SecretBuf, id: &SecretId) -> Result<SecretHistory> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT history FROM secrets WHERE id = ?1",
+                [&id[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(blob) = blob else {
+            return SecretHistory::fresh();
+        };
+        observe::emit(|| Event::DbRead {
+            target: "secrets.history",
+            account: Some(account_ref(id)),
+            value: Some(Blob::of_stored(&blob)),
+        });
+        match open(
+            key,
+            &self.field_aad("secret.history", id),
+            "secrets.history",
+            Some(id),
+            &blob,
+        )
+        .ok()
+        .and_then(|plain| SecretHistory::decode(plain.as_slice()))
+        {
+            Some(h) => Ok(h),
+            None => SecretHistory::fresh(),
+        }
+    }
+
+    fn load_secrets(
+        &self,
+        key: &SecretBuf,
+        known_tags: &HashSet<TagId>,
+    ) -> Result<Vec<SecretEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, key, value, tags FROM secrets")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+        let mut secrets = Vec::new();
+        for row in rows {
+            let (id, name, secret_key, value, tags) = row?;
+            let Ok(id) = SecretId::try_from(id) else {
+                continue;
+            };
+            observe::emit(|| Event::DbRead {
+                target: "secrets.name",
+                account: Some(account_ref(&id)),
+                value: Some(Blob::of_stored(&name)),
+            });
+            observe::emit(|| Event::DbRead {
+                target: "secrets.key",
+                account: Some(account_ref(&id)),
+                value: Some(Blob::of_stored(&secret_key)),
+            });
+            observe::emit(|| Event::DbRead {
+                target: "secrets.value",
+                account: Some(account_ref(&id)),
+                value: Some(Blob::of_stored(&value)),
+            });
+            observe::emit(|| Event::DbRead {
+                target: "secrets.tags",
+                account: Some(account_ref(&id)),
+                value: Some(Blob::of_stored(&tags)),
+            });
+            // Decrypt value into a SecretBuf only to read its level; wipe immediately
+            // when the entry is Hidden or Secret.
+            let opened_value = open(
+                key,
+                &self.field_aad("secret.value", &id),
+                "secrets.value",
+                Some(&id),
+                &value,
+            )
+            .and_then(|plain| {
+                let (level, rest) = decode_secret_value(&plain)?;
+                let visible = if level == SecretLevel::Visible {
+                    let text = std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?;
+                    Some(Zeroizing::new(text.to_owned()))
+                } else {
+                    None
+                };
+                Ok((level, visible))
+            });
+            let entry = match (
+                self.open_secret_text(key, "secret.name", "secrets.name", &id, &name),
+                self.open_secret_text(key, "secret.key", "secrets.key", &id, &secret_key),
+                opened_value,
+                self.open_secret_tags(key, &id, &tags, known_tags),
+            ) {
+                (Ok(name), Ok(secret_key), Ok((level, visible_value)), Ok(tags)) => SecretEntry {
+                    id,
+                    name,
+                    key: secret_key,
+                    level,
+                    visible_value,
+                    tags,
+                    damaged: false,
+                },
+                _ => SecretEntry {
+                    id,
+                    name: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
+                    key: Zeroizing::new(String::new()),
+                    level: SecretLevel::Secret,
+                    visible_value: None,
+                    tags: Vec::new(),
+                    damaged: true,
+                },
+            };
+            secrets.push(entry);
+        }
+        sort_secrets(&mut secrets);
+        Ok(secrets)
+    }
+
     fn load_accounts(&self, key: &SecretBuf, known_tags: &HashSet<TagId>) -> Result<Vec<Account>> {
         let mut stmt = self
             .conn
@@ -1309,6 +1697,15 @@ impl Vault {
 
     pub fn account(&self, id: &AccountId) -> Option<&Account> {
         self.accounts().iter().find(|a| &a.id == id)
+    }
+
+    /// Secret entries sorted by name and key, ignoring case.
+    pub fn secrets(&self) -> &[SecretEntry] {
+        self.unlocked.as_ref().map_or(&[], |u| &u.secrets)
+    }
+
+    pub fn secret(&self, id: &SecretId) -> Option<&SecretEntry> {
+        self.secrets().iter().find(|s| &s.id == id)
     }
 
     /// Distinct non-empty platforms in use, sorted ignoring case.
@@ -1430,8 +1827,8 @@ impl Vault {
         Ok(())
     }
 
-    /// Removes a tag from the registry and from all accounts without adding
-    /// new account field revisions, in one transaction.
+    /// Removes a tag from the registry and from all accounts and secrets without
+    /// adding new field revisions, in one transaction.
     pub fn delete_tag(&mut self, id: &TagId) -> Result<()> {
         let state = self.state()?;
         if !state.registry.entries.iter().any(|e| &e.id == id) {
@@ -1454,6 +1851,22 @@ impl Vault {
                 tag_updates.push((acct.id, ct));
             }
         }
+        let mut next_secrets = state.secrets.clone();
+        let mut secret_tag_updates: Vec<(SecretId, Vec<u8>)> = Vec::new();
+        for sec in &mut next_secrets {
+            if sec.tags.contains(id) {
+                sec.tags.retain(|t| t != id);
+                let plain = encode_tags(&sec.tags)?;
+                let ct = self.seal_secret_field(
+                    &state.key,
+                    "secret.tags",
+                    "secrets.tags",
+                    &sec.id,
+                    &plain,
+                )?;
+                secret_tag_updates.push((sec.id, ct));
+            }
+        }
         let reg_ct = self.seal_tag_registry(&state.key, &next_registry)?;
 
         let tx = self.conn.transaction()?;
@@ -1469,11 +1882,24 @@ impl Vault {
                 bytes: ct.len(),
             });
         }
+        for (sec_id, ct) in &secret_tag_updates {
+            tx.execute(
+                "UPDATE secrets SET tags = ?2 WHERE id = ?1",
+                params![&sec_id[..], ct],
+            )?;
+            observe::emit(|| Event::DbWrite {
+                operation: "UPDATE",
+                target: "secrets.tags",
+                account: Some(account_ref(sec_id)),
+                bytes: ct.len(),
+            });
+        }
         put_meta_logged(&tx, "tags", "meta.tags", &reg_ct)?;
         tx.commit()?;
 
         let state = self.state_mut()?;
         state.accounts = next_accounts;
+        state.secrets = next_secrets;
         state.tags_sorted = next_registry.public_tags();
         state.registry = next_registry;
         Ok(())
@@ -2067,7 +2493,7 @@ impl Vault {
         let ttl_ms = u64::from(self.state()?.settings.plaintext_cache_secs) * 1000;
         let state = self.state_mut()?;
         if let Some(cache) = &mut state.cache {
-            if &cache.id == id && now_ms < cache.expires_ms {
+            if cache.kind == CacheKind::Password && &cache.id == id && now_ms < cache.expires_ms {
                 cache.expires_ms = now_ms.saturating_add(ttl_ms);
                 observe::emit(|| Event::CacheHit {
                     account: account_ref(id),
@@ -2106,12 +2532,426 @@ impl Vault {
                 valid_for: Duration::from_millis(ttl_ms),
             });
             state.cache = Some(PlaintextCache {
+                kind: CacheKind::Password,
                 id: *id,
                 plaintext,
                 expires_ms: now_ms.saturating_add(ttl_ms),
             });
         }
         Ok(result)
+    }
+
+    pub fn add_secret(&mut self, draft: SecretDraft<'_>) -> Result<SecretId> {
+        let name = validate_secret_name(draft.name)?;
+        let secret_key = validate_secret_key(draft.key)?;
+        let raw_value = draft.value.ok_or(Error::Invalid("Enter a value."))?;
+        let value_str = validate_secret_value(raw_value)?;
+
+        let state = self.state()?;
+        let (tag_ids, next_registry, registry_changed) =
+            resolve_tags_for_save(&state.registry, draft.tags)?;
+
+        let id: SecretId = crypto::random_bytes()?;
+        let history = SecretHistory::fresh()?;
+        let key = &state.key;
+        let name_ct =
+            self.seal_secret_field(key, "secret.name", "secrets.name", &id, name.as_bytes())?;
+        let key_ct =
+            self.seal_secret_field(key, "secret.key", "secrets.key", &id, secret_key.as_bytes())?;
+        let value_plain = encode_secret_value(draft.level, value_str.as_bytes());
+        let value_ct = self.seal_secret_field(
+            key,
+            "secret.value",
+            "secrets.value",
+            &id,
+            value_plain.as_slice(),
+        )?;
+        drop(value_plain);
+        let tags_plain = encode_tags(&tag_ids)?;
+        let tags_ct =
+            self.seal_secret_field(key, "secret.tags", "secrets.tags", &id, &tags_plain)?;
+        let hist_ct = self.seal_secret_field(
+            key,
+            "secret.history",
+            "secrets.history",
+            &id,
+            &history.encode(),
+        )?;
+        let reg_ct = if registry_changed {
+            Some(self.seal_tag_registry(key, &next_registry)?)
+        } else {
+            None
+        };
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&id[..], name_ct, key_ct, value_ct, tags_ct, hist_ct],
+        )?;
+        observe::emit(|| Event::DbWrite {
+            operation: "INSERT",
+            target: "secrets",
+            account: Some(account_ref(&id)),
+            bytes: name_ct.len() + key_ct.len() + value_ct.len() + tags_ct.len() + hist_ct.len(),
+        });
+        if let Some(ref ct) = reg_ct {
+            put_meta_logged(&tx, "tags", "meta.tags", ct)?;
+        }
+        tx.commit()?;
+
+        let visible_value =
+            (draft.level == SecretLevel::Visible).then(|| Zeroizing::new(value_str.to_owned()));
+        let state = self.state_mut()?;
+        state.secrets.push(SecretEntry {
+            id,
+            name: Zeroizing::new(name),
+            key: Zeroizing::new(secret_key),
+            level: draft.level,
+            visible_value,
+            tags: tag_ids,
+            damaged: false,
+        });
+        sort_secrets(&mut state.secrets);
+        if registry_changed {
+            state.tags_sorted = next_registry.public_tags();
+            state.registry = next_registry;
+        }
+        Ok(id)
+    }
+
+    pub fn update_secret(&mut self, id: &SecretId, draft: SecretDraft<'_>) -> Result<()> {
+        let name = validate_secret_name(draft.name)?;
+        let secret_key = validate_secret_key(draft.key)?;
+
+        let state = self.state()?;
+        let orig = state
+            .secrets
+            .iter()
+            .find(|s| &s.id == id)
+            .ok_or(Error::NotFound)?;
+
+        if draft.value.is_none() {
+            if orig.damaged {
+                return Err(Error::Invalid("Enter a value."));
+            }
+            if orig.level == SecretLevel::Secret && draft.level != SecretLevel::Secret {
+                return Err(Error::Invalid(
+                    "Enter a new value when changing away from Secret.",
+                ));
+            }
+        }
+        let new_value_str = draft.value.map(validate_secret_value).transpose()?;
+
+        let (tag_ids, next_registry, registry_changed) =
+            resolve_tags_for_save(&state.registry, draft.tags)?;
+
+        let key = &state.key;
+        let mut history = self.load_secret_history(key, id)?;
+        let name_changed = orig.damaged || orig.name.as_str() != name;
+        let key_changed = orig.damaged || orig.key.as_str() != secret_key;
+        let level_changed = orig.damaged || orig.level != draft.level;
+        let value_changed = new_value_str.is_some() || level_changed;
+        let tags_changed = orig.damaged || !tags_set_eq(&orig.tags, &tag_ids);
+
+        if name_changed {
+            history.name.bump()?;
+        }
+        if key_changed {
+            history.key.bump()?;
+        }
+        if value_changed {
+            history.value.bump()?;
+        }
+        if tags_changed {
+            history.tags.bump()?;
+        }
+
+        let name_ct = if name_changed {
+            Some(self.seal_secret_field(key, "secret.name", "secrets.name", id, name.as_bytes())?)
+        } else {
+            None
+        };
+        let key_ct = if key_changed {
+            Some(self.seal_secret_field(
+                key,
+                "secret.key",
+                "secrets.key",
+                id,
+                secret_key.as_bytes(),
+            )?)
+        } else {
+            None
+        };
+        let (value_ct, next_visible_value) = if let Some(val) = new_value_str {
+            let value_plain = encode_secret_value(draft.level, val.as_bytes());
+            let ct = self.seal_secret_field(
+                key,
+                "secret.value",
+                "secrets.value",
+                id,
+                value_plain.as_slice(),
+            )?;
+            let vis = (draft.level == SecretLevel::Visible).then(|| Zeroizing::new(val.to_owned()));
+            (Some(ct), vis)
+        } else if level_changed {
+            // Re-seal existing value under the new level with a fresh nonce.
+            let blob: Vec<u8> = self
+                .conn
+                .query_row("SELECT value FROM secrets WHERE id = ?1", [&id[..]], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            observe::emit(|| Event::DbRead {
+                target: "secrets.value",
+                account: Some(account_ref(id)),
+                value: Some(Blob::of_stored(&blob)),
+            });
+            let plain = open(
+                key,
+                &self.field_aad("secret.value", id),
+                "secrets.value",
+                Some(id),
+                &blob,
+            )?;
+            let (_, existing_bytes) = decode_secret_value(&plain)?;
+            let reencoded = encode_secret_value(draft.level, existing_bytes);
+            let ct = self.seal_secret_field(
+                key,
+                "secret.value",
+                "secrets.value",
+                id,
+                reencoded.as_slice(),
+            )?;
+            let vis = if draft.level == SecretLevel::Visible {
+                let text = std::str::from_utf8(existing_bytes).map_err(|_| Error::Corrupt)?;
+                Some(Zeroizing::new(text.to_owned()))
+            } else {
+                None
+            };
+            (Some(ct), vis)
+        } else {
+            (None, orig.visible_value.clone())
+        };
+        let tags_ct = if tags_changed {
+            let plain = encode_tags(&tag_ids)?;
+            Some(self.seal_secret_field(key, "secret.tags", "secrets.tags", id, &plain)?)
+        } else {
+            None
+        };
+        let hist_ct = self.seal_secret_field(
+            key,
+            "secret.history",
+            "secrets.history",
+            id,
+            &history.encode(),
+        )?;
+        let reg_ct = if registry_changed {
+            Some(self.seal_tag_registry(key, &next_registry)?)
+        } else {
+            None
+        };
+
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE secrets
+             SET name    = COALESCE(?2, name),
+                 key     = COALESCE(?3, key),
+                 value   = COALESCE(?4, value),
+                 tags    = COALESCE(?5, tags),
+                 history = ?6
+             WHERE id = ?1",
+            params![&id[..], name_ct, key_ct, value_ct, tags_ct, hist_ct],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        let bytes = name_ct.as_ref().map_or(0, Vec::len)
+            + key_ct.as_ref().map_or(0, Vec::len)
+            + value_ct.as_ref().map_or(0, Vec::len)
+            + tags_ct.as_ref().map_or(0, Vec::len)
+            + hist_ct.len();
+        observe::emit(|| Event::DbWrite {
+            operation: "UPDATE",
+            target: "secrets",
+            account: Some(account_ref(id)),
+            bytes,
+        });
+        if let Some(ref ct) = reg_ct {
+            put_meta_logged(&tx, "tags", "meta.tags", ct)?;
+        }
+        tx.commit()?;
+
+        let state = self.state_mut()?;
+        wipe_cache(state, "secret edited");
+        if let Some(entry) = state.secrets.iter_mut().find(|s| &s.id == id) {
+            entry.name = Zeroizing::new(name);
+            entry.key = Zeroizing::new(secret_key);
+            entry.level = draft.level;
+            entry.visible_value = next_visible_value;
+            entry.tags = tag_ids;
+            entry.damaged = false;
+        }
+        sort_secrets(&mut state.secrets);
+        if registry_changed {
+            state.tags_sorted = next_registry.public_tags();
+            state.registry = next_registry;
+        }
+        Ok(())
+    }
+
+    pub fn delete_secret(&mut self, id: &SecretId) -> Result<()> {
+        let key = &self.state()?.key;
+        let existed = self.secret(id).is_some();
+        let tombstone_ct = if existed {
+            let history = self.load_secret_history(key, id)?;
+            let delete_rev: [u8; REV_LEN] = crypto::random_bytes()?;
+            let deleted_plain = history.encode_deleted(delete_rev);
+            Some(self.seal_secret_field(
+                key,
+                "secret.deleted",
+                "secrets.deleted",
+                id,
+                &deleted_plain,
+            )?)
+        } else {
+            None
+        };
+
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute("DELETE FROM secrets WHERE id = ?1", [&id[..]])?;
+        observe::emit(|| Event::DbWrite {
+            operation: "DELETE",
+            target: "secrets",
+            account: Some(account_ref(id)),
+            bytes: 0,
+        });
+        if removed > 0
+            && let Some(ref ct) = tombstone_ct
+        {
+            tx.execute(
+                "INSERT INTO deleted_secrets (id, history) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET history = excluded.history",
+                params![&id[..], ct],
+            )?;
+            observe::emit(|| Event::DbWrite {
+                operation: "INSERT",
+                target: "deleted_secrets",
+                account: Some(account_ref(id)),
+                bytes: ct.len(),
+            });
+        }
+        tx.commit()?;
+
+        let state = self.state_mut()?;
+        wipe_cache(state, "secret deleted");
+        state.secrets.retain(|s| &s.id != id);
+        Ok(())
+    }
+
+    /// Hands the plaintext value of a secret entry to `use_value`, sharing the
+    /// single plaintext cache with [`Vault::with_password`].
+    pub fn with_secret<R>(
+        &mut self,
+        id: &SecretId,
+        now_ms: u64,
+        use_value: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        let ttl_ms = u64::from(self.state()?.settings.plaintext_cache_secs) * 1000;
+        let state = self.state_mut()?;
+        if let Some(cache) = &mut state.cache {
+            if cache.kind == CacheKind::Secret && &cache.id == id && now_ms < cache.expires_ms {
+                cache.expires_ms = now_ms.saturating_add(ttl_ms);
+                observe::emit(|| Event::CacheHit {
+                    account: account_ref(id),
+                    restarted_for: Duration::from_millis(ttl_ms),
+                });
+                return Ok(use_value(cache.plaintext.as_slice()));
+            }
+            wipe_cache(state, "replaced by another entry's plaintext");
+        }
+        observe::emit(|| Event::CacheMiss {
+            account: account_ref(id),
+        });
+
+        let blob: Vec<u8> = self
+            .conn
+            .query_row("SELECT value FROM secrets WHERE id = ?1", [&id[..]], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        observe::emit(|| Event::DbRead {
+            target: "secrets.value",
+            account: Some(account_ref(id)),
+            value: Some(Blob::of_stored(&blob)),
+        });
+        let aad = self.field_aad("secret.value", id);
+        let state = self.state_mut()?;
+        let plain = open(&state.key, &aad, "secrets.value", Some(id), &blob)?;
+        let (_, value_bytes) = decode_secret_value(&plain)?;
+        let mut plaintext = SecretBuf::zeroed(value_bytes.len());
+        plaintext.as_mut_slice().copy_from_slice(value_bytes);
+        drop(plain);
+        state.decryptions += 1;
+        let result = use_value(plaintext.as_slice());
+        if ttl_ms > 0 {
+            observe::emit(|| Event::CacheStored {
+                account: account_ref(id),
+                valid_for: Duration::from_millis(ttl_ms),
+            });
+            state.cache = Some(PlaintextCache {
+                kind: CacheKind::Secret,
+                id: *id,
+                plaintext,
+                expires_ms: now_ms.saturating_add(ttl_ms),
+            });
+        }
+        Ok(result)
+    }
+
+    /// Decrypts a `Visible` or `Hidden` secret entry for display without
+    /// touching the plaintext cache. Refuses `Secret` entries.
+    pub fn reveal_secret(&self, id: &SecretId) -> Result<SecretBuf> {
+        let state = self.state()?;
+        let entry = state
+            .secrets
+            .iter()
+            .find(|s| &s.id == id)
+            .ok_or(Error::NotFound)?;
+        if entry.damaged {
+            return Err(Error::Corrupt);
+        }
+        if entry.level == SecretLevel::Secret {
+            return Err(Error::Invalid("Secret values cannot be shown."));
+        }
+        let blob: Vec<u8> = self
+            .conn
+            .query_row("SELECT value FROM secrets WHERE id = ?1", [&id[..]], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        observe::emit(|| Event::DbRead {
+            target: "secrets.value",
+            account: Some(account_ref(id)),
+            value: Some(Blob::of_stored(&blob)),
+        });
+        let plain = open(
+            &state.key,
+            &self.field_aad("secret.value", id),
+            "secrets.value",
+            Some(id),
+            &blob,
+        )?;
+        let (level, value_bytes) = decode_secret_value(&plain)?;
+        if level == SecretLevel::Secret {
+            return Err(Error::Invalid("Secret values cannot be shown."));
+        }
+        let mut out = SecretBuf::zeroed(value_bytes.len());
+        out.as_mut_slice().copy_from_slice(value_bytes);
+        Ok(out)
     }
 
     /// When the cached plaintext expires, if one is held.
@@ -3089,5 +3929,436 @@ mod tests {
             crate::import::parse(b"platform,email,username,password\nX,x@x.com,,pw\n").unwrap();
         assert!(matches!(v.plan_import(&rows2), Err(Error::Locked)));
         assert!(matches!(v.import(rows2), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn secret_level_rules_and_refused_downgrade() {
+        let t = TempVault::new();
+        let mut v = t.create();
+
+        let id = v
+            .add_secret(SecretDraft {
+                name: "  GitHub API  ",
+                key: "  GITHUB_TOKEN  ",
+                value: Some(b"  keep-spaces  "),
+                level: SecretLevel::Secret,
+                tags: &["dev"],
+            })
+            .unwrap();
+        let entry = v.secret(&id).unwrap();
+        assert_eq!(entry.name.as_str(), "GitHub API");
+        assert_eq!(entry.key.as_str(), "GITHUB_TOKEN");
+        assert_eq!(entry.level, SecretLevel::Secret);
+        assert!(entry.visible_value.is_none());
+
+        // reveal_secret must refuse Secret entries.
+        assert!(matches!(v.reveal_secret(&id), Err(Error::Invalid(_))));
+        // with_secret still reads the exact untrimmed value.
+        assert_eq!(
+            v.with_secret(&id, 0, |b| b.to_vec()).unwrap(),
+            b"  keep-spaces  "
+        );
+
+        // Downgrading Secret -> Hidden or Secret -> Visible without a new value fails.
+        assert!(matches!(
+            v.update_secret(
+                &id,
+                SecretDraft {
+                    name: "GitHub API",
+                    key: "GITHUB_TOKEN",
+                    value: None,
+                    level: SecretLevel::Hidden,
+                    tags: &["dev"],
+                },
+            ),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            v.update_secret(
+                &id,
+                SecretDraft {
+                    name: "GitHub API",
+                    key: "GITHUB_TOKEN",
+                    value: None,
+                    level: SecretLevel::Visible,
+                    tags: &["dev"],
+                },
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        // Downgrading Secret -> Hidden WITH a new value succeeds and allows reveal_secret.
+        v.update_secret(
+            &id,
+            SecretDraft {
+                name: "GitHub API",
+                key: "GITHUB_TOKEN",
+                value: Some(b"new-hidden-val"),
+                level: SecretLevel::Hidden,
+                tags: &["dev"],
+            },
+        )
+        .unwrap();
+        assert_eq!(v.secret(&id).unwrap().level, SecretLevel::Hidden);
+        assert!(v.secret(&id).unwrap().visible_value.is_none());
+        assert_eq!(v.reveal_secret(&id).unwrap().as_slice(), b"new-hidden-val");
+
+        // Changing Hidden -> Visible without a new value keeps value and populates visible_value.
+        v.update_secret(
+            &id,
+            SecretDraft {
+                name: "GitHub API",
+                key: "GITHUB_TOKEN",
+                value: None,
+                level: SecretLevel::Visible,
+                tags: &["dev"],
+            },
+        )
+        .unwrap();
+        assert_eq!(v.secret(&id).unwrap().level, SecretLevel::Visible);
+        assert_eq!(
+            v.secret(&id)
+                .unwrap()
+                .visible_value
+                .as_deref()
+                .map(String::as_str),
+            Some("new-hidden-val")
+        );
+
+        // Raising Visible -> Secret without a new value is allowed and clears visible_value.
+        v.update_secret(
+            &id,
+            SecretDraft {
+                name: "GitHub API",
+                key: "GITHUB_TOKEN",
+                value: None,
+                level: SecretLevel::Secret,
+                tags: &["dev"],
+            },
+        )
+        .unwrap();
+        assert_eq!(v.secret(&id).unwrap().level, SecretLevel::Secret);
+        assert!(v.secret(&id).unwrap().visible_value.is_none());
+        assert_eq!(
+            v.with_secret(&id, 100, |b| b.to_vec()).unwrap(),
+            b"new-hidden-val"
+        );
+        assert!(matches!(v.reveal_secret(&id), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn secret_validation_rejects_multiline_and_bounds() {
+        let t = TempVault::new();
+        let mut v = t.create();
+
+        for bad_val in [
+            b"line1\nline2".as_slice(),
+            b"line1\rline2".as_slice(),
+            b"line1\r\nline2".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert!(matches!(
+                v.add_secret(SecretDraft {
+                    name: "Bad",
+                    key: "K",
+                    value: Some(bad_val),
+                    level: SecretLevel::Secret,
+                    tags: &[],
+                }),
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        let long_name = "a".repeat(101);
+        assert!(matches!(
+            v.add_secret(SecretDraft {
+                name: &long_name,
+                key: "",
+                value: Some(b"ok"),
+                level: SecretLevel::Visible,
+                tags: &[],
+            }),
+            Err(Error::Invalid(_))
+        ));
+
+        let long_key = "k".repeat(101);
+        assert!(matches!(
+            v.add_secret(SecretDraft {
+                name: "ok",
+                key: &long_key,
+                value: Some(b"ok"),
+                level: SecretLevel::Visible,
+                tags: &[],
+            }),
+            Err(Error::Invalid(_))
+        ));
+
+        let long_val = vec![b'x'; 4097];
+        assert!(matches!(
+            v.add_secret(SecretDraft {
+                name: "ok",
+                key: "",
+                value: Some(&long_val),
+                level: SecretLevel::Secret,
+                tags: &[],
+            }),
+            Err(Error::Invalid(_))
+        ));
+
+        // Duplicate name + key are allowed (no deduplication).
+        let id1 = v
+            .add_secret(SecretDraft {
+                name: "Dup",
+                key: "SAME",
+                value: Some(b"v1"),
+                level: SecretLevel::Visible,
+                tags: &[],
+            })
+            .unwrap();
+        let id2 = v
+            .add_secret(SecretDraft {
+                name: "Dup",
+                key: "SAME",
+                value: Some(b"v2"),
+                level: SecretLevel::Visible,
+                tags: &[],
+            })
+            .unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(v.secrets().len(), 2);
+    }
+
+    #[test]
+    fn secret_tampered_swapped_and_unknown_level() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let id1 = v
+            .add_secret(SecretDraft {
+                name: "One",
+                key: "ONE",
+                value: Some(b"secret-one"),
+                level: SecretLevel::Visible,
+                tags: &[],
+            })
+            .unwrap();
+        let id2 = v
+            .add_secret(SecretDraft {
+                name: "Two",
+                key: "TWO",
+                value: Some(b"secret-two"),
+                level: SecretLevel::Hidden,
+                tags: &[],
+            })
+            .unwrap();
+
+        // Unknown level byte sealed directly with the vault key decodes as Secret.
+        let id3: SecretId = crypto::random_bytes().unwrap();
+        let key = &v.state().unwrap().key;
+        let name_ct = v
+            .seal_secret_field(key, "secret.name", "secrets.name", &id3, b"UnknownLvl")
+            .unwrap();
+        let key_ct = v
+            .seal_secret_field(key, "secret.key", "secrets.key", &id3, b"UNK")
+            .unwrap();
+        let mut val_plain = SecretBuf::zeroed(4);
+        val_plain
+            .as_mut_slice()
+            .copy_from_slice(&[99, b'x', b'y', b'z']);
+        let val_ct = v
+            .seal_secret_field(
+                key,
+                "secret.value",
+                "secrets.value",
+                &id3,
+                val_plain.as_slice(),
+            )
+            .unwrap();
+        let tags_ct = v
+            .seal_secret_field(
+                key,
+                "secret.tags",
+                "secrets.tags",
+                &id3,
+                &encode_tags(&[]).unwrap(),
+            )
+            .unwrap();
+        let hist_ct = v
+            .seal_secret_field(
+                key,
+                "secret.history",
+                "secrets.history",
+                &id3,
+                &SecretHistory::fresh().unwrap().encode(),
+            )
+            .unwrap();
+        let raw = t.raw();
+        raw.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&id3[..], name_ct, key_ct, val_ct, tags_ct, hist_ct],
+        )
+        .unwrap();
+
+        // Swap value blob of id2 onto id1 (AAD must reject it).
+        let blob2: Vec<u8> = raw
+            .query_row("SELECT value FROM secrets WHERE id = ?1", [&id2[..]], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        raw.execute(
+            "UPDATE secrets SET value = ?2 WHERE id = ?1",
+            params![&id1[..], blob2],
+        )
+        .unwrap();
+        drop(raw);
+        drop(v);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert!(v.secret(&id1).unwrap().damaged);
+        assert!(!v.secret(&id2).unwrap().damaged);
+        let u = v.secret(&id3).unwrap();
+        assert!(!u.damaged);
+        assert_eq!(u.level, SecretLevel::Secret);
+        assert!(u.visible_value.is_none());
+        assert!(matches!(v.reveal_secret(&id3), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn secret_persistence_delete_tag_tombstone_shared_cache_and_no_plaintext() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.set_settings(Settings {
+            plaintext_cache_secs: 60,
+            ..Settings::default()
+        })
+        .unwrap();
+
+        let acct_id = v
+            .add_account(draft(
+                "GitHub",
+                "a@b.com",
+                "a",
+                Some(b"acct-pw-canary"),
+                &["shared"],
+            ))
+            .unwrap();
+        let sec_id = v
+            .add_secret(SecretDraft {
+                name: "API Token",
+                key: "API_TOKEN_CANARY",
+                value: Some(b"sec-val-canary"),
+                level: SecretLevel::Hidden,
+                tags: &["shared"],
+            })
+            .unwrap();
+        let vis_id = v
+            .add_secret(SecretDraft {
+                name: "Endpoint",
+                key: "API_URL",
+                value: Some(b"https://vis-canary.example"),
+                level: SecretLevel::Visible,
+                tags: &[],
+            })
+            .unwrap();
+
+        // Plaintext values must never appear in the database file.
+        drop(v);
+        let bytes = std::fs::read(&t.path).unwrap();
+        for needle in [
+            b"API_TOKEN_CANARY".as_slice(),
+            b"sec-val-canary".as_slice(),
+            b"vis-canary.example".as_slice(),
+        ] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "found plaintext in db file"
+            );
+        }
+
+        // Persist across reopen.
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.secrets().len(), 2);
+        assert_eq!(
+            v.secret(&vis_id)
+                .unwrap()
+                .visible_value
+                .as_deref()
+                .map(String::as_str),
+            Some("https://vis-canary.example")
+        );
+
+        // Shared cache between account password and secret value.
+        let d0 = v.decryption_count();
+        assert_eq!(
+            password_of(&mut v, &acct_id, 100).unwrap(),
+            b"acct-pw-canary"
+        );
+        assert_eq!(v.decryption_count(), d0 + 1);
+        assert_eq!(
+            password_of(&mut v, &acct_id, 200).unwrap(),
+            b"acct-pw-canary"
+        );
+        assert_eq!(v.decryption_count(), d0 + 1);
+        // Reading a secret replaces the cached password.
+        assert_eq!(
+            v.with_secret(&sec_id, 300, |b| b.to_vec()).unwrap(),
+            b"sec-val-canary"
+        );
+        assert_eq!(v.decryption_count(), d0 + 2);
+        assert_eq!(
+            v.with_secret(&sec_id, 400, |b| b.to_vec()).unwrap(),
+            b"sec-val-canary"
+        );
+        assert_eq!(v.decryption_count(), d0 + 2);
+        // Reading the account password again misses because the secret replaced it.
+        assert_eq!(
+            password_of(&mut v, &acct_id, 500).unwrap(),
+            b"acct-pw-canary"
+        );
+        assert_eq!(v.decryption_count(), d0 + 3);
+
+        // delete_tag removes the tag from both accounts and secrets without bumping revisions.
+        let tag_id = v.tags()[0].id;
+        let acct_rev_before = read_account_history(&v, &acct_id).tags.current;
+        let sec_rev_before = v
+            .load_secret_history(&v.state().unwrap().key, &sec_id)
+            .unwrap()
+            .tags
+            .current;
+        v.delete_tag(&tag_id).unwrap();
+        assert!(v.account(&acct_id).unwrap().tags.is_empty());
+        assert!(v.secret(&sec_id).unwrap().tags.is_empty());
+        assert_eq!(
+            read_account_history(&v, &acct_id).tags.current,
+            acct_rev_before
+        );
+        assert_eq!(
+            v.load_secret_history(&v.state().unwrap().key, &sec_id)
+                .unwrap()
+                .tags
+                .current,
+            sec_rev_before
+        );
+
+        // delete_secret writes a tombstone and wipes the cache.
+        v.with_secret(&sec_id, 600, |b| b.to_vec()).unwrap();
+        assert!(v.cache_deadline().is_some());
+        v.delete_secret(&sec_id).unwrap();
+        assert!(v.cache_deadline().is_none());
+        assert!(v.secret(&sec_id).is_none());
+        let raw = t.raw();
+        let tombstones: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM deleted_secrets WHERE id = ?1",
+                [&sec_id[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstones, 1);
+
+        // lock clears secrets from memory.
+        v.lock();
+        assert!(v.secrets().is_empty());
     }
 }

@@ -6,7 +6,7 @@
 |---|---|
 | Vault file stolen or copied | Everything sensitive is encrypted; guessing the master password costs Argon2id each try |
 | File edited by someone else | Ciphertext tampering, or moving a ciphertext to another row, field or vault, is detected |
-| Someone at an unattended, unlocked machine | Auto-lock; saved passwords cannot be displayed |
+| Someone at an unattended, unlocked machine | Auto-lock; saved passwords and **Secret**-level entries cannot be displayed; changing away from **Secret** requires typing a new value; shown **Hidden** entries re-mask after 30 s or when hidden/scrolled/locked |
 | Password lingering after use | Short plaintext cache, clipboard auto-clear, history and cloud-sync exclusion |
 | Secrets leaking through debug output | The event type has nowhere to put them |
 
@@ -59,9 +59,10 @@ fixed 161-byte padding.
 | Master password being typed | native edit control | `wipe_edit` after reading or when the page goes |
 | Master password read out | `SecretBuf` | on drop |
 | Wrapping and vault keys | `SecretBuf` | on drop; vault key on lock |
-| Decrypted password | `SecretBuf` (cache) | expiry, replacement, edit, delete, settings change, lock |
-| Platforms, emails, usernames, tag names | `Zeroizing<String>` | on drop |
-| Clipboard copy (password, email, username) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+| Decrypted password or secret value | `SecretBuf` (shared single-entry cache) | expiry, replacement, edit, delete, settings change, lock |
+| Revealed `Hidden` secret value | `SecretBuf` (main window only) | Hide, 30 s expiry, scroll out of view, leaving the list, lock, window hide |
+| Platforms, emails, usernames, tag names, secret names/keys/Visible values | `Zeroizing<String>` | on drop |
+| Clipboard copy (password, email, username, secret value) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
 | CSV import file bytes and parsed passwords | `SecretBuf` | raw bytes wiped immediately after parsing; parsed rows wiped on finish, cancel, leaving the page, lock, and window hide |
 
 Email and username copy actions use the same history/cloud exclusion markers and
@@ -82,8 +83,14 @@ the guarantee.
 
 Protections built into the types:
 
-- `Account` has no password field.
-- `Vault::with_password` hands out a borrowed slice for the duration of a callback.
+- `Account` has no password field; `SecretEntry` keeps `visible_value` as `None`
+  unless its sealed level byte is `Visible`.
+- Secret visibility levels are sealed inside `secret.value` so editing the file
+  cannot turn a `Secret` into a `Visible` entry.
+- `Vault::with_password` and `Vault::with_secret` hand out a borrowed slice for
+  the duration of a callback; `Vault::reveal_secret` refuses `Secret` entries.
+- `Vault::update_secret` enforces that downgrading away from `Secret` requires
+  a new non-empty value.
 - `SecretBuf`'s `Debug` output is redacted.
 - `observe::Event` cannot carry a runtime string or byte buffer (one exception:
   the vault file's path).

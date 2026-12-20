@@ -7,9 +7,12 @@
 use super::app::{Surface, app, surface_of};
 use super::kit::*;
 use apocra::query::normalise;
-use apocra::{AccountId, Filter};
-use apocra_app::CopyKind;
-use apocra_app::filter::{COPIED_LABEL, COPY_LABEL, DELETE_LABEL, EDIT_LABEL, empty_list_message};
+use apocra::{AccountId, Filter, SecretId, SecretLevel};
+use apocra_app::filter::{
+    BTN_HIDE, BTN_SHOW, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, EDIT_LABEL, SECRET_MASK,
+    empty_list_message, empty_secrets_message,
+};
+use apocra_app::{CopyKind, ListTab};
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
@@ -19,6 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use zeroize::Zeroizing;
 
 pub const ROW_BASE: i32 = 1000;
 const ROW_SLOTS: i32 = 10;
@@ -31,12 +35,13 @@ pub const SLOT_COPY_EMAIL: i32 = 5;
 pub const SLOT_COPY_USER: i32 = 6;
 const SLOT_SEP: i32 = 7;
 const SLOT_USER: i32 = 8;
+pub const SLOT_SHOW: i32 = 9;
 const ID_EMPTY: i32 = 999;
 pub const LIST_CLASS: &str = "ApocraList";
 
 pub const ROW_HEIGHT: i32 = 56;
 
-const ALL_SLOTS: [i32; 9] = [
+const ALL_SLOTS: [i32; 10] = [
     SLOT_PLATFORM,
     SLOT_EMAIL,
     SLOT_COPY,
@@ -46,16 +51,23 @@ const ALL_SLOTS: [i32; 9] = [
     SLOT_COPY_USER,
     SLOT_SEP,
     SLOT_USER,
+    SLOT_SHOW,
 ];
 
 pub struct ListState {
     pub hwnd: Cell<HWND>,
+    /// Active tab above the list; persists until the app quits.
+    pub tab: Cell<ListTab>,
     /// Accounts passing the search and facet filters, in display order.
     pub ids: RefCell<Vec<AccountId>>,
+    /// Secrets passing the search and tag filters, in display order.
+    pub secret_ids: RefCell<Vec<SecretId>>,
     pub top: Cell<usize>,
     pub pool: Cell<usize>,
     /// The account and value whose copy control currently shows feedback.
     pub copied: Cell<Option<(AccountId, CopyKind)>>,
+    /// The secret whose copy control currently shows feedback.
+    pub copied_secret: Cell<Option<SecretId>>,
     /// Active search text and facet filter.
     pub filter: RefCell<Filter>,
     /// Whether the main window's filter panel is open.
@@ -73,10 +85,13 @@ impl ListState {
     pub fn new() -> Self {
         Self {
             hwnd: Cell::new(null_mut()),
+            tab: Cell::new(ListTab::Accounts),
             ids: RefCell::default(),
+            secret_ids: RefCell::default(),
             top: Cell::new(0),
             pool: Cell::new(0),
             copied: Cell::new(None),
+            copied_secret: Cell::new(None),
             filter: RefCell::default(),
             filter_open: Cell::new(false),
             hovered_row: Cell::new(None),
@@ -91,7 +106,11 @@ impl ListState {
     }
 
     pub fn is_filter_active(&self) -> bool {
-        self.filter.borrow().is_active()
+        let f = self.filter.borrow();
+        match self.tab.get() {
+            ListTab::Accounts => f.is_active(),
+            ListTab::Secrets => !f.tags.is_empty(),
+        }
     }
 }
 
@@ -198,7 +217,7 @@ pub fn prune_filter(s: &Surface) {
     filter.tags.retain(|id| tag_ids.contains(id));
 }
 
-/// Recomputes which accounts match the search box and facet filters, and redraws.
+/// Recomputes which entries match the search box and facet filters, and redraws.
 pub fn refilter(s: &Surface, query: &str) {
     if s.is_main() {
         prune_filter(s);
@@ -211,9 +230,24 @@ pub fn refilter(s: &Surface, query: &str) {
         }
         f.clone()
     };
-    let ids = app().ctrl.borrow().filter_accounts_with(&filter);
-    *s.list.ids.borrow_mut() = ids;
+    match s.list.tab.get() {
+        ListTab::Accounts => {
+            let ids = app().ctrl.borrow().filter_accounts_with(&filter);
+            *s.list.ids.borrow_mut() = ids;
+        }
+        ListTab::Secrets => {
+            let ids = app().ctrl.borrow().filter_secrets_with(&filter);
+            *s.list.secret_ids.borrow_mut() = ids;
+        }
+    }
     bind(s);
+}
+
+fn current_len(s: &Surface) -> usize {
+    match s.list.tab.get() {
+        ListTab::Accounts => s.list.ids.borrow().len(),
+        ListTab::Secrets => s.list.secret_ids.borrow().len(),
+    }
 }
 
 fn row_h(s: &Surface) -> i32 {
@@ -264,6 +298,7 @@ fn ensure_pool(s: &Surface) {
         );
         make_button(s, list, row, SLOT_COPY, COPY_LABEL, Style::Primary);
         if s.is_main() {
+            make_button(s, list, row, SLOT_SHOW, BTN_SHOW, Style::Outline);
             make_button(s, list, row, SLOT_EDIT, EDIT_LABEL, Style::Outline);
             make_button(s, list, row, SLOT_DELETE, DELETE_LABEL, Style::Danger);
         }
@@ -306,6 +341,199 @@ pub fn reset_pool(s: &Surface) {
 
 /// Pushes the current data and scroll position into the row controls.
 pub fn bind(s: &Surface) {
+    match s.list.tab.get() {
+        ListTab::Accounts => bind_accounts(s),
+        ListTab::Secrets => bind_secrets(s),
+    }
+}
+
+fn bind_secrets(s: &Surface) {
+    let list = s.list.hwnd.get();
+    if list.is_null() {
+        return;
+    }
+    ensure_pool(s);
+
+    let dpi = s.dpi.get();
+    let d = |v| scale(v, dpi);
+    let (_, h) = client_size(list);
+    let rh = row_h(s);
+    let fits = (h / rh.max(1)).max(1) as usize;
+    let ids = s.list.secret_ids.borrow().clone();
+    let top = s.list.top.get().min(ids.len().saturating_sub(fits));
+    s.list.top.set(top);
+
+    // Mask a revealed Hidden secret as soon as its row scrolls out of view.
+    let revealed_id = s.revealed.borrow().as_ref().map(|(id, _)| *id);
+    if let Some(rid) = revealed_id {
+        let end = (top + fits).min(ids.len());
+        if !ids[top..end].contains(&rid) {
+            s.clear_revealed_state();
+            app().ctrl.borrow().cancel_reveal(&app().platform());
+        }
+    }
+
+    let info = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_PAGE | SIF_POS | SIF_RANGE,
+        nMin: 0,
+        nMax: ids.len().saturating_sub(1) as i32,
+        nPage: fits as u32,
+        nPos: top as i32,
+        nTrackPos: 0,
+    };
+    set_scroll_info_if_changed(list, &info);
+    let (w, _) = client_size(list);
+
+    let empty = dlg(list, ID_EMPTY);
+    show_if_changed(empty, ids.is_empty());
+    if ids.is_empty() {
+        let any = app().ctrl.borrow().has_any_secrets();
+        set_text_if_changed(empty, empty_secrets_message(any));
+        place_if_changed(empty, d(16), d(36), w - d(32), d(24));
+    }
+
+    let copied_secret = s.list.copied_secret.get();
+    let pad = d(16);
+    let btn_h = d(32);
+    let sep_w = d(10);
+    let gap = d(4);
+    let small_font = s.fonts.borrow().for_style(Style::PanelSmall);
+
+    for row in 0..s.list.pool.get() {
+        let name_lbl = dlg(list, row_id(row, SLOT_PLATFORM));
+        let key_lbl = dlg(list, row_id(row, SLOT_EMAIL));
+        let val_lbl = dlg(list, row_id(row, SLOT_USER));
+        let sep_lbl = dlg(list, row_id(row, SLOT_SEP));
+        let copy_email_btn = dlg(list, row_id(row, SLOT_COPY_EMAIL));
+        let copy_user_btn = dlg(list, row_id(row, SLOT_COPY_USER));
+        let show_btn = dlg(list, row_id(row, SLOT_SHOW));
+        let copy_btn = dlg(list, row_id(row, SLOT_COPY));
+        let edit_btn = dlg(list, row_id(row, SLOT_EDIT));
+        let del_btn = dlg(list, row_id(row, SLOT_DELETE));
+
+        for h in [copy_email_btn, copy_user_btn] {
+            if !h.is_null() {
+                show_if_changed(h, false);
+            }
+        }
+
+        let id = ids.get(top + row).copied();
+        let entry = id.and_then(|id| {
+            let ctrl = app().ctrl.borrow();
+            let sec = ctrl.secret(&id)?;
+            Some((
+                sec.name.clone(),
+                sec.key.clone(),
+                sec.level,
+                sec.visible_value.clone(),
+                sec.damaged,
+            ))
+        });
+        let Some((name_text, key_text, level, visible_val, damaged)) = entry else {
+            for h in [
+                name_lbl, key_lbl, val_lbl, sep_lbl, show_btn, copy_btn, edit_btn, del_btn,
+            ] {
+                if !h.is_null() {
+                    show_if_changed(h, false);
+                }
+            }
+            continue;
+        };
+
+        let is_revealed = s.is_main()
+            && level == SecretLevel::Hidden
+            && !damaged
+            && s.revealed
+                .borrow()
+                .as_ref()
+                .is_some_and(|(rid, _)| Some(*rid) == id);
+        let value_text: Zeroizing<String> = match level {
+            SecretLevel::Visible => visible_val.unwrap_or_else(|| Zeroizing::new(String::new())),
+            SecretLevel::Hidden if is_revealed => s
+                .revealed
+                .borrow()
+                .as_ref()
+                .and_then(|(_, buf)| std::str::from_utf8(buf.as_slice()).ok())
+                .map(|t| Zeroizing::new(t.to_owned()))
+                .unwrap_or_else(|| Zeroizing::new(SECRET_MASK.to_owned())),
+            SecretLevel::Hidden | SecretLevel::Secret => Zeroizing::new(SECRET_MASK.to_owned()),
+        };
+
+        let can_show = s.is_main() && level == SecretLevel::Hidden && !damaged;
+        let y = row as i32 * rh;
+        let mut right = w - pad;
+        for (b, bw, show_it) in [
+            (del_btn, d(68), s.is_main()),
+            (edit_btn, d(60), s.is_main()),
+            (show_btn, d(60), can_show),
+            (copy_btn, d(72), true),
+        ] {
+            if b.is_null() {
+                continue;
+            }
+            if !show_it {
+                show_if_changed(b, false);
+                continue;
+            }
+            right -= bw;
+            place_if_changed(b, right, y + (rh - btn_h) / 2, bw, btn_h);
+            show_if_changed(b, true);
+            right -= d(8);
+        }
+        let label_w = (right - pad - d(4)).max(0);
+        place_if_changed(name_lbl, pad, y + d(9), label_w, d(20));
+        set_text_if_changed(name_lbl, &name_text);
+        show_if_changed(name_lbl, true);
+
+        let line_y = y + d(30);
+        let line_h = d(18);
+        let has_key = !key_text.is_empty();
+        if has_key {
+            let raw_kw = measure_str_width(key_lbl, &key_text, small_font);
+            let raw_vw = measure_str_width(val_lbl, &value_text, small_font);
+            let (kw, vw) =
+                split_second_line_widths(label_w, Some(raw_kw), Some(raw_vw), 0, sep_w, gap);
+            let mut x = pad;
+            place_if_changed(key_lbl, x, line_y, kw, line_h);
+            set_text_if_changed(key_lbl, &key_text);
+            show_if_changed(key_lbl, true);
+            x += kw + gap;
+            place_if_changed(sep_lbl, x, line_y, sep_w, line_h);
+            show_if_changed(sep_lbl, true);
+            x += sep_w + gap;
+            place_if_changed(val_lbl, x, line_y, vw, line_h);
+            set_text_if_changed(val_lbl, &value_text);
+            show_if_changed(val_lbl, true);
+        } else {
+            place_if_changed(key_lbl, pad, line_y, label_w, line_h);
+            set_text_if_changed(key_lbl, &value_text);
+            show_if_changed(key_lbl, true);
+            show_if_changed(sep_lbl, false);
+            show_if_changed(val_lbl, false);
+        }
+
+        let is_copied = id.is_some() && copied_secret == id;
+        let label = if is_copied { COPIED_LABEL } else { COPY_LABEL };
+        if set_text_if_changed(copy_btn, label) {
+            invalidate(copy_btn);
+        }
+        if can_show && !show_btn.is_null() {
+            let show_label = if is_revealed { BTN_HIDE } else { BTN_SHOW };
+            if set_text_if_changed(show_btn, show_label) {
+                invalidate(show_btn);
+            }
+        }
+    }
+
+    let on_screen = (ids.len() - top).min((h / rh.max(1) + 1) as usize);
+    let painted = (w, h, rh, on_screen);
+    if s.list.painted.replace(painted) != painted {
+        invalidate(list);
+    }
+}
+
+fn bind_accounts(s: &Surface) {
     let list = s.list.hwnd.get();
     if list.is_null() {
         return;
@@ -357,6 +585,10 @@ pub fn bind(s: &Surface) {
         let sep_lbl = dlg(list, row_id(row, SLOT_SEP));
         let copy_email_btn = dlg(list, row_id(row, SLOT_COPY_EMAIL));
         let copy_user_btn = dlg(list, row_id(row, SLOT_COPY_USER));
+        let show_btn = dlg(list, row_id(row, SLOT_SHOW));
+        if !show_btn.is_null() {
+            show_if_changed(show_btn, false);
+        }
         let buttons = [
             (dlg(list, row_id(row, SLOT_COPY)), d(72)),
             (dlg(list, row_id(row, SLOT_EDIT)), d(60)),
@@ -511,12 +743,21 @@ pub fn account_at(s: &Surface, row: usize) -> Option<AccountId> {
     s.list.ids.borrow().get(s.list.top.get() + row).copied()
 }
 
+/// The secret entry shown on a pool row.
+pub fn secret_at(s: &Surface, row: usize) -> Option<SecretId> {
+    s.list
+        .secret_ids
+        .borrow()
+        .get(s.list.top.get() + row)
+        .copied()
+}
+
 /// Does nothing unless a row actually moves, so idle input causes no repaint.
 fn scroll_to(s: &Surface, top: i32) {
     let top = top.max(0) as usize;
     let (_, h) = client_size(s.list.hwnd.get());
     let fits = (h / row_h(s).max(1)).max(1) as usize;
-    let last = s.list.ids.borrow().len().saturating_sub(fits);
+    let last = current_len(s).saturating_sub(fits);
     let top = top.min(last);
     if top != s.list.top.get() {
         s.list.top.set(top);
@@ -566,7 +807,7 @@ fn paint_rows(s: &Surface, hwnd: HWND) {
     let dc = unsafe { BeginPaint(hwnd, &mut ps) };
     let (w, h) = client_size(hwnd);
     let rh = row_h(s);
-    let count = s.list.ids.borrow().len().saturating_sub(s.list.top.get());
+    let count = current_len(s).saturating_sub(s.list.top.get());
     let hovered = s.list.hovered_row.get();
     let theme = app().theme.borrow();
     let inset = scale(20, s.dpi.get());
@@ -672,7 +913,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let y = hiword(l as usize) as u16 as i16 as i32;
             let rh = row_h(s).max(1);
             let row = (y / rh) as usize;
-            let count = s.list.ids.borrow().len().saturating_sub(s.list.top.get());
+            let count = current_len(s).saturating_sub(s.list.top.get());
             set_hovered_row(s, hwnd, (y >= 0 && row < count).then_some(row));
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,

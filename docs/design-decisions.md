@@ -67,6 +67,13 @@ A crash during first-run setup cannot leave a half-made file that blocks setup.
 They can be copied, never viewed. The Show button reveals only what is being
 typed. This limits what shoulder surfing or a moment of unattended access gets.
 
+### Secrets use three levels sealed with the value
+Development credentials use `SecretEntry` with `Visible`, `Hidden`, or `Secret`
+(default) levels. The level byte is sealed inside `secret.value` so editing the
+database file cannot downgrade a `Secret` into a `Visible` entry, and the core
+refuses changing away from `Secret` without supplying a new value. Single-line
+only, rejecting multi-line pastes rather than silently truncating them.
+
 ### Decrypt on demand, cache one plaintext briefly
 Repeated presses are common when pasting fails, so a short debounce window reuses
 the plaintext. Each press restarts it; a different account replaces and wipes it.

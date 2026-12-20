@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+/// Delay before a shown `Hidden` secret value is masked again.
+pub const REVEAL_MS: u64 = 30_000;
 /// Delay before the "Copied" row label resets back to "Copy".
 pub const FEEDBACK_MS: u64 = 1500;
 /// Delay between retries when another program is holding the clipboard.
@@ -19,6 +21,7 @@ pub enum Timer {
     Cache,
     Clipboard,
     Feedback,
+    RevealSecret,
 }
 
 impl Timer {
@@ -29,6 +32,7 @@ impl Timer {
             Timer::Cache => "plaintext cache expiry",
             Timer::Clipboard => "clipboard clear",
             Timer::Feedback => "button feedback reset",
+            Timer::RevealSecret => "secret reveal expiry",
         }
     }
 }

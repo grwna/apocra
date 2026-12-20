@@ -33,7 +33,11 @@ Never add `String` or `Vec<u8>`. Passing a `&'static str` made from runtime data
 | Crypto | KeyDerivationStarted, KeyDerived, Encrypted, Decrypted, AuthenticationFailed |
 | Database | DbRead, DbWrite |
 | Cache | CacheHit, CacheMiss, CacheStored, CacheWiped |
-| Clipboard | ClipboardWritten (with `what`: `"password"`, `"email"`, `"username"`), Cleared, LeftAlone, Busy |
+| Clipboard | ClipboardWritten (with `what`: `"password"`, `"email"`, `"username"`, `"value"`), Cleared, LeftAlone, Busy |
+
+Secret operations use labels `secrets.name`, `secrets.key`, `secrets.value`,
+`secrets.tags`, `secrets.history`, and `secrets.deleted` (with table targets
+`secrets` and `deleted_secrets`). No secret name, key or value is ever logged.
 
 `Event::route` gives each a source and destination `Actor`. All wording is in
 `format.rs`.

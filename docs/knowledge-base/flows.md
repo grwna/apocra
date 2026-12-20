@@ -40,14 +40,27 @@ wipes the plaintext cache.
 
 ## Copy
 
-1. Row click → `copy_field` (`Password`, `Email`, or `Username`).
-2. For `Password`, `with_password` checks/fills the cache; for `Email` and
-   `Username`, the account's value is passed directly without touching the cache.
+1. Row click → `copy_field` (`Password`, `Email`, or `Username`) on Accounts, or
+   `copy_secret_value` on Secrets.
+2. For `Password` and secret values, `with_password` / `with_secret` checks and
+   fills the shared single-entry plaintext cache; for `Email` and `Username`,
+   the account's value is passed directly without touching the cache.
 3. Callback `clipboard::copy_value`: open (up to 25 tries, 10 ms apart), empty,
    write `CF_UNICODETEXT` and the three exclusion formats. If the markers fail,
    empty the clipboard again.
-4. Arm clipboard (and, for passwords, cache) timers, set status line, and show
-   "Copied" or check mark `\u{E73E}` for 1.5 s.
+4. Arm clipboard (and, for passwords and secret values, cache) timers, set
+   status line, and show "Copied" or check mark `\u{E73E}` for 1.5 s.
+
+## Reveal a Hidden secret
+
+1. Main window **Show** button on a `Hidden` secret row → `Controller::reveal_secret`
+   → `Vault::reveal_secret` (refuses `Secret` entries) → arms `Timer::RevealSecret`
+   (30 s).
+2. The value is held in `Surface::revealed` and shown in the row while the
+   button reads **Hide**.
+3. The value is wiped and masked again on **Hide**, after 30 s, on scrolling the
+   row out of view, on switching tabs, on leaving `Page::List`, on lock, and
+   when the window hides.
 
 ## Clipboard clear
 
@@ -63,8 +76,9 @@ remainder. Focus changes do not count.
 ## Lock (`App::lock` → `Controller::lock`)
 
 Triggers: Lock button, tray menu, auto-lock. Clear clipboard → `Vault::lock` →
-cancel `AutoLock`, `Cache` and `Feedback` timers → tray icon → reset filters,
-clear suggestions/ids, and send both surfaces to Unlock.
+cancel `AutoLock`, `Cache`, `Feedback` and `RevealSecret` timers → tray icon →
+clear revealed secret state, reset filters, clear suggestions/ids/secret_ids,
+and send both surfaces to Unlock.
 
 ## Closing and quitting
 
