@@ -192,6 +192,13 @@ pub enum Event {
         prefs: UiPrefs,
     },
     MasterPasswordChanged,
+    ImportFinished {
+        added: usize,
+        skipped: usize,
+    },
+    ImportRejected {
+        problems: usize,
+    },
 
     // Cryptography.
     KeyDerivationStarted {
@@ -278,7 +285,9 @@ impl Event {
             | Event::Unlocked { .. }
             | Event::UnlockRejected
             | Event::Locked { .. }
-            | Event::MasterPasswordChanged => (Vault, App),
+            | Event::MasterPasswordChanged
+            | Event::ImportFinished { .. }
+            | Event::ImportRejected { .. } => (Vault, App),
             Event::SettingsChanged { .. } | Event::PrefsChanged { .. } => (App, Vault),
             Event::KeyDerivationStarted { .. } => (Vault, Crypto),
             Event::KeyDerived { .. }

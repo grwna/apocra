@@ -141,6 +141,12 @@ impl fmt::Display for Event {
             Event::MasterPasswordChanged => {
                 f.write_str("master password changed: vault key re-wrapped")
             }
+            Event::ImportFinished { added, skipped } => {
+                write!(f, "import finished: added {added}, skipped {skipped}")
+            }
+            Event::ImportRejected { problems } => {
+                write!(f, "import rejected: {problems} problems")
+            }
 
             Event::KeyDerivationStarted { kdf } => write!(
                 f,

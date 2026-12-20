@@ -38,6 +38,7 @@ pub enum Page {
     Edit(Option<AccountId>),
     Tags,
     Settings(SettingsSection),
+    Import,
     ChangeMaster,
     /// Shown at startup when the vault file is invalid or from a newer version.
     Invalid {
@@ -69,6 +70,7 @@ impl Page {
                 SettingsSection::Security => "settings (security)",
                 SettingsSection::Appearance => "settings (appearance)",
             },
+            Page::Import => "import",
             Page::ChangeMaster => "change master password",
             Page::Invalid { newer: true } => "newer vault",
             Page::Invalid { newer: false } => "invalid vault",
@@ -81,6 +83,7 @@ impl Page {
             Page::Setup => "Create vault",
             Page::Unlock => "Unlock",
             Page::Edit(_) => "Save",
+            Page::Import => "Import",
             Page::ChangeMaster => "Change password",
             Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => "Enter",
         }
@@ -90,6 +93,7 @@ impl Page {
     pub fn back(self, is_popup: bool, has_search: bool) -> BackAction {
         match self {
             Page::Edit(_) | Page::Tags | Page::Settings(_) => BackAction::Goto(Page::List),
+            Page::Import => BackAction::Goto(Page::Settings(SettingsSection::General)),
             Page::ChangeMaster => BackAction::Goto(Page::Settings(SettingsSection::Security)),
             _ if is_popup => BackAction::HidePopup,
             Page::List if has_search => BackAction::ClearSearch,

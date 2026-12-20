@@ -1,6 +1,6 @@
 # CSV import
 
-Status: agreed. Build after [connected accounts](connected-accounts.md); see the
+Status: done (interactive file-dialog, delete/keep, and auto-lock-during-dialog checks await user verification). Build after [connected accounts](archive/connected-accounts.md); see the
 [roadmap](roadmap.md).
 
 > **Implementing agent:** updating the docs and the changelog is part of this task.
@@ -47,7 +47,7 @@ Bank,,alice01,"has,comma and ""quotes"""
 3. Otherwise show a preview: "Add 40 accounts, skip 3 that already exist", listing
    the skipped ones by platform and email or username. **Import** / **Cancel**.
 4. A row is skipped if it breaks the
-   [duplicate rule](connected-accounts.md#duplicates) against the vault or an
+   [duplicate rule](archive/connected-accounts.md#duplicates) against the vault or an
    earlier row. Nothing is overwritten and passwords are not compared, so a
    changed password in the file has no effect.
 5. Platforms and emails take the existing spelling, or else the first in the file.

@@ -91,9 +91,11 @@ changes appearance and close behaviour. Changing either requires being unlocked.
 Configurable, because people expect different things from X.
 
 ### CSV import does not import tags
-CSV import (not yet built) has no tag column and no way
-to tag accounts during import, which keeps the hand-written format quick to type.
-Tags are added in Apocra afterwards.
+CSV import has no tag column and no way to tag accounts during import, which
+keeps the hand-written format quick to type. Tags are added in Apocra afterwards.
+The parser is written in `crates/core/src/import.rs` with no external CSV
+dependency so every copy of plaintext stays in `SecretBuf` / `Zeroizing` and
+errors never echo values from the file.
 
 ## UI construction
 

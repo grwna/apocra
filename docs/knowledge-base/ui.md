@@ -4,7 +4,7 @@
 
 | | Main | Tray popup |
 |---|---|---|
-| Pages | Setup, Unlock, List, Edit, Tags, Settings (General, Security, Appearance), ChangeMaster, Invalid | Unlock, List |
+| Pages | Setup, Unlock, List, Edit, Tags, Settings (General, Security, Appearance), Import, ChangeMaster, Invalid | Unlock, List |
 | Row buttons | Copy, Edit, Delete, Copy email, Copy username | Copy, Copy email, Copy username |
 | Size (96 DPI) | 760×640, minimum 560×600 | 340×460, fixed |
 
@@ -35,6 +35,7 @@ The tray popup has no shield mark.
 | 90–91 | start fresh (90), leave (91) |
 | 100–103 | tags list (100), tag name (101), tag add/rename (102), tag delete (103) |
 | 160–167 | Settings nav (General 160, Security 161, Appearance 162), Theme segmented radios (System 163, Light 164, Dark 165), Close action segmented radios (Tray 166, Quit 167) |
+| 206–212 | Import from CSV button (206), Choose file (207), import list (208), Import confirm (209), Delete the file (210), Keep (211), detail text (212) |
 | 999 | empty-list message |
 | 1000+ | rows: `1000 + row*10 + slot` (platform 0, email 1, copy 2, edit 3, delete 4, copy email 5, copy username 6, separator 7, username 8) |
 

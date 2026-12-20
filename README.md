@@ -21,6 +21,38 @@ newer version, Apocra shows an invalid-vault screen instead of exiting. Invalid
 files can be set aside (`<file>.invalid-YYYYMMDD-HHMMSS`) with **Start fresh** so
 you can begin a new vault without deleting the old file.
 
+## Importing from CSV
+
+Open **Settings → General → Import from CSV** (main window, unlocked) to add
+many accounts at once from a UTF-8 CSV file (with or without a byte order mark,
+up to 1 MiB and 5000 rows):
+
+```csv
+platform,email,username,password
+GitHub,a@x.com,alice,correct-horse
+Bank,,alice01,"has,comma and ""quotes"""
+```
+
+- The header line must contain the four columns `platform`, `email`, `username`
+  and `password` in any order, ignoring case. Comma (`,`) or semicolon (`;`)
+  separators are accepted.
+- Quote values containing the separator, `"`, or a line break, and double any
+  quote inside them. Blank lines are ignored.
+- `platform` and `password` are required; `email` and `username` may be empty.
+  Passwords keep leading and trailing spaces exactly as written.
+- Existing accounts are never overwritten: duplicates (using the same rule as
+  manual entry, without comparing passwords) are skipped. Re-importing the same
+  file after adding rows imports only the new accounts.
+- If any row is invalid, nothing is imported.
+
+> **Warning:** CSV files store passwords in plain text on disk, and Apocra
+> cannot protect them there. Delete the file after importing if you no longer
+> need it (standard deletion does not securely erase disk blocks, and synced
+> folders such as OneDrive or Dropbox may retain copies). Spreadsheet apps can
+> also alter values silently (for example, stripping leading zeros from
+> passwords or changing separators/encoding), so editing CSV files in a plain
+> text editor is safer.
+
 ## Build and run
 
 Cross-compile from WSL or Linux (needs the `x86_64-pc-windows-gnu` Rust target and

@@ -13,6 +13,7 @@ crates/
       secret.rs         SecretBuf
       settings.rs       Settings, UiPrefs, ThemeChoice, CloseAction
       error.rs          Error, DuplicateReason, Result
+      import.rs         four-column CSV parser (no external crate)
       query.rs          normalise, suggest, Filter
       observe/          mod.rs (emit, Sink), event.rs, format.rs, writer.rs
     tests/
@@ -68,6 +69,7 @@ tools/
 | Unlock | `crates/core/src/vault.rs` `UnlockRequest::derive`, `finish_unlock`; `crates/app/src/controller.rs` `finish_unlock`, `on_unlocked`; `crates/win/src/ui/app.rs` `begin_unlock`, `on_unlock_done` |
 | AAD construction | `crates/core/src/vault.rs` `aad`, `wrap_aad`, `field_aad` |
 | Account add, edit, delete | `crates/core/src/vault.rs`; `crates/app/src/controller.rs` `save_account`, `delete_account`; UI in `crates/win/src/ui/pages.rs` |
+| CSV import | `crates/core/src/import.rs`, `vault.rs` `plan_import`, `import`; `crates/app/src/controller.rs` `plan_import`, `import_csv`; UI in `crates/win/src/ui/pages.rs` (`Page::Import`) |
 | Master password change | `crates/core/src/vault.rs` `change_master`; `crates/app/src/controller.rs` `change_master`; UI in `crates/win/src/ui/pages.rs` |
 | Minimum master length | `crates/core/src/vault.rs` `MIN_MASTER_CHARS`, `check_master` |
 | Plaintext cache | `crates/core/src/vault.rs` `with_password`, `purge_cache`; timer in `crates/app/src/controller.rs` |

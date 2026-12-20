@@ -8,8 +8,8 @@ use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_what_s
 use apocra::observe::{self, Event};
 use apocra::vault::{UnlockRequest, VaultKey};
 use apocra::{
-    Account, AccountDraft, AccountId, CloseAction, Error, Field, Filter, Rename,
-    Result as CoreResult, Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
+    Account, AccountDraft, AccountId, CloseAction, Error, Field, Filter, ImportPlan, ImportRow,
+    ImportSummary, Rename, Result as CoreResult, Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
 };
 use std::path::Path;
 use std::time::Duration;
@@ -179,6 +179,20 @@ impl Controller {
             return Err(Error::Locked.to_string());
         };
         vault.delete_tag(id).map_err(|e| e.to_string())
+    }
+
+    pub fn plan_import(&self, rows: &[ImportRow]) -> Result<ImportPlan, String> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Err(Error::Locked.to_string());
+        };
+        vault.plan_import(rows).map_err(|e| e.to_string())
+    }
+
+    pub fn import_csv(&mut self, rows: Vec<ImportRow>) -> Result<ImportSummary, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Err(Error::Locked.to_string());
+        };
+        vault.import(rows).map_err(|e| e.to_string())
     }
 
     pub fn unlock_request(&self) -> Option<UnlockRequest> {

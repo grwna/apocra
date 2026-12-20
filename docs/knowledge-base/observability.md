@@ -29,7 +29,7 @@ Never add `String` or `Vec<u8>`. Passing a `&'static str` made from runtime data
 | App and windows | AppStarted, AppStopping, WindowShown/Hidden, PageShown, ThemeApplied, Failed |
 | User | ButtonPressed, TrayInput |
 | Timers | TimerArmed, TimerFired, AutoLockPostponed |
-| Vault | VaultCreated/Opened, VaultRejected, VaultSetAside, Unlocked, UnlockRejected, Locked, SettingsChanged, PrefsChanged, MasterPasswordChanged |
+| Vault | VaultCreated/Opened, VaultRejected, VaultSetAside, Unlocked, UnlockRejected, Locked, SettingsChanged, PrefsChanged, MasterPasswordChanged, ImportFinished, ImportRejected |
 | Crypto | KeyDerivationStarted, KeyDerived, Encrypted, Decrypted, AuthenticationFailed |
 | Database | DbRead, DbWrite |
 | Cache | CacheHit, CacheMiss, CacheStored, CacheWiped |

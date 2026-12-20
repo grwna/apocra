@@ -5,6 +5,7 @@
 
 pub mod crypto;
 pub mod error;
+pub mod import;
 pub mod observe;
 pub mod query;
 pub mod secret;
@@ -12,7 +13,11 @@ pub mod settings;
 pub mod vault;
 
 pub use error::{DuplicateReason, Error, Result};
+pub use import::{ImportRow, MAX_IMPORT_BYTES, MAX_IMPORT_ROWS, Problem, ProblemKind};
 pub use query::{Filter, normalise, suggest};
 pub use secret::SecretBuf;
 pub use settings::{CloseAction, Settings, ThemeChoice, UiPrefs};
-pub use vault::{Account, AccountDraft, AccountId, Field, Rename, Scope, Tag, TagId, Vault};
+pub use vault::{
+    Account, AccountDraft, AccountId, Field, ImportPlan, ImportSummary, Rename, Scope,
+    SkippedAccount, Tag, TagId, Vault,
+};

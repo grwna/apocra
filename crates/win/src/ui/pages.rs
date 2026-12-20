@@ -1,26 +1,34 @@
 //! What each page contains, how it is laid out, and what its buttons do.
 
-use super::app::{Page, SettingsSection, Surface, app, confirm_modal};
+use super::app::{ImportPhase, Page, SettingsSection, Surface, app, confirm_modal};
 use super::kit::*;
 use super::list;
 use super::suggest;
 use apocra::observe::{self, AccountRef, Event};
 use apocra::query::normalise;
 use apocra::vault::{Field, Rename, Scope};
-use apocra::{AccountDraft, AccountId, CloseAction, Error, ThemeChoice};
+use apocra::{
+    AccountDraft, AccountId, CloseAction, Error, MAX_IMPORT_BYTES, SecretBuf, ThemeChoice,
+};
 use apocra_app::CopyKind;
 use apocra_app::filter::{
-    BTN_ADD, BTN_BACK, BTN_CHANGE_MASTER, BTN_FILTER, BTN_LEAVE, BTN_LOCK, BTN_OPEN,
-    BTN_OPEN_EXISTING, BTN_QUIT, BTN_SETTINGS, BTN_SHOW_HIDE, BTN_START_FRESH, BTN_TAGS,
-    BTN_UNKNOWN, COPY_EMAIL_LABEL, COPY_USERNAME_LABEL, RowButton,
+    BTN_ADD, BTN_BACK, BTN_CHANGE_MASTER, BTN_CHOOSE_FILE, BTN_DELETE_FILE, BTN_FILTER, BTN_IMPORT,
+    BTN_IMPORT_CSV, BTN_KEEP_FILE, BTN_LEAVE, BTN_LOCK, BTN_OPEN, BTN_OPEN_EXISTING, BTN_QUIT,
+    BTN_SETTINGS, BTN_SHOW_HIDE, BTN_START_FRESH, BTN_TAGS, BTN_UNKNOWN, COPY_EMAIL_LABEL,
+    COPY_USERNAME_LABEL, RowButton,
 };
 use apocra_app::presets::{CACHE_PRESETS, CLIP_PRESETS, LOCK_PRESETS, custom_seconds_label};
 use apocra_app::text::{MSG_MASTER_CHANGED, delete_confirm_message};
 use apocra_app::{BackAction, SettingChange, UiPrefChange};
+use std::io::Read;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -80,6 +88,15 @@ pub const ID_THEME_LIGHT: i32 = 164;
 pub const ID_THEME_DARK: i32 = 165;
 pub const ID_CLOSE_TRAY: i32 = 166;
 pub const ID_CLOSE_QUIT: i32 = 167;
+
+// CSV import plan owns control IDs 206-212.
+pub const ID_IMPORT_CSV: i32 = 206;
+pub const ID_IMPORT_CHOOSE: i32 = 207;
+pub const ID_IMPORT_LIST: i32 = 208;
+pub const ID_IMPORT_CONFIRM: i32 = 209;
+pub const ID_IMPORT_DELETE: i32 = 210;
+pub const ID_IMPORT_KEEP: i32 = 211;
+pub const ID_IMPORT_DETAIL: i32 = 212;
 
 /// Secret inputs, wiped when their page goes away.
 const SECRET_FIELDS: [i32; 4] = [ID_MASTER, ID_CONFIRM, ID_CURRENT, ID_PASS];
@@ -242,6 +259,7 @@ impl Surface {
                     | Page::Edit(_)
                     | Page::ChangeMaster
                     | Page::Tags
+                    | Page::Import
                     | Page::Invalid { .. }
             ) {
                 Style::PanelMuted
@@ -533,9 +551,17 @@ impl Surface {
                             prefs.close_action == CloseAction::Quit,
                             false,
                         );
-                        self.label(ID_LABEL_BASE + 2, "Quit Apocra", Style::PanelLabel);
+                        self.label(ID_LABEL_BASE + 2, "Import from CSV", Style::PanelLabel);
                         self.label(
                             ID_LABEL_BASE + 3,
+                            "Add accounts from a four-column CSV file.",
+                            Style::PanelMuted,
+                        );
+                        self.button(ID_IMPORT_CSV, BTN_IMPORT_CSV, Style::Tonal);
+
+                        self.label(ID_LABEL_BASE + 4, "Quit Apocra", Style::PanelLabel);
+                        self.label(
+                            ID_LABEL_BASE + 5,
                             "Clears the clipboard and closes the app.",
                             Style::PanelMuted,
                         );
@@ -605,6 +631,50 @@ impl Surface {
                 }
                 self.label(ID_ERROR, "", Style::Error);
             }
+            Page::Import => {
+                self.label(ID_TITLE, "Import from CSV", Style::Title);
+                self.label(
+                    ID_HINT,
+                    "Expected header line:\nplatform,email,username,password\n\
+                     Warning: CSV files store passwords in plain text. \
+                     Apocra cannot protect the file on disk.",
+                    Style::PanelMuted,
+                );
+                let lb = unsafe {
+                    CreateWindowExW(
+                        0,
+                        wide("LISTBOX").as_ptr(),
+                        wide("").as_ptr(),
+                        WS_CHILD
+                            | WS_VISIBLE
+                            | WS_BORDER
+                            | WS_VSCROLL
+                            | WS_TABSTOP
+                            | WS_CLIPSIBLINGS
+                            | LBS_NOINTEGRALHEIGHT as u32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        self.hwnd(),
+                        ID_IMPORT_LIST as usize as HMENU,
+                        hinstance(),
+                        std::ptr::null(),
+                    )
+                };
+                Style::PanelStrong.apply(lb);
+                set_font(lb, self.font(Style::Body));
+                app().theme.borrow().style_control(lb, "DarkMode_Explorer");
+
+                self.label(ID_IMPORT_DETAIL, "", Style::PanelLabel);
+                self.label(ID_ERROR, "", Style::Error);
+                self.button(ID_IMPORT_CHOOSE, BTN_CHOOSE_FILE, Style::Primary);
+                self.button(ID_IMPORT_CONFIRM, BTN_IMPORT, Style::Primary);
+                self.button(ID_IMPORT_DELETE, BTN_DELETE_FILE, Style::Danger);
+                self.button(ID_IMPORT_KEEP, BTN_KEEP_FILE, Style::Primary);
+                self.button(ID_BACK, "Cancel", Style::Outline);
+                sync_import_ui(self);
+            }
             Page::ChangeMaster => {
                 self.label(ID_TITLE, "Change master password", Style::Title);
                 self.label(ID_LABEL_BASE, "Current master password", Style::PanelLabel);
@@ -658,6 +728,14 @@ impl Surface {
             Page::List => &[ID_SEARCH],
             Page::Edit(_) => &[ID_PLATFORM],
             Page::Tags => &[ID_TAG_NAME, ID_BACK],
+            Page::Import => match &*self.import_state.borrow() {
+                ImportPhase::Idle | ImportPhase::Problems { .. } => &[ID_IMPORT_CHOOSE, ID_BACK],
+                ImportPhase::Preview { .. } => &[ID_IMPORT_CONFIRM, ID_BACK],
+                ImportPhase::Done { deleted: None, .. } => &[ID_IMPORT_KEEP, ID_BACK],
+                ImportPhase::Done {
+                    deleted: Some(_), ..
+                } => &[ID_BACK],
+            },
             Page::Invalid { newer: false } => &[ID_START_FRESH, ID_LEAVE],
             Page::Invalid { newer: true } => &[ID_LEAVE],
             Page::Settings(SettingsSection::General) => &[ID_CLOSE_TRAY, ID_QUIT],
@@ -777,6 +855,7 @@ impl Surface {
             ),
             Page::Settings(section) => self.layout_settings(w, top, body_h, section),
             Page::Tags => self.layout_tags(w, top, body_h),
+            Page::Import => self.layout_import(w, top, body_h),
             Page::Invalid { newer } => self.layout_auth(
                 w,
                 top,
@@ -1060,6 +1139,81 @@ impl Surface {
         place(back, inner_x, y, self.button_width(back), back_h);
     }
 
+    fn layout_import(&self, w: i32, top: i32, body_h: i32) {
+        let dpi = self.dpi.get();
+        let d = |v| scale(v, dpi);
+        let margin = d(24);
+        let panel_pad = d(20);
+        let panel_w = (w - margin * 2).min(d(520));
+        let inner_w = (panel_w - panel_pad * 2).max(0);
+        let panel_x = (w - panel_w) / 2;
+        let inner_x = panel_x + panel_pad;
+
+        let title = self.child(ID_TITLE);
+        let title_h = text_height(title, panel_w, self.font(Style::Title));
+        place(title, panel_x, top + margin, panel_w, title_h);
+
+        let panel_y = top + margin + title_h + d(16);
+        let panel_h = (body_h - margin * 2 - title_h - d(16)).max(d(280));
+        self.panels.borrow_mut().push(RECT {
+            left: panel_x,
+            top: panel_y,
+            right: panel_x + panel_w,
+            bottom: panel_y + panel_h,
+        });
+
+        let hint = self.child(ID_HINT);
+        let hint_h = text_height(hint, inner_w, self.font(Style::PanelMuted));
+        let detail = self.child(ID_IMPORT_DETAIL);
+        let detail_h = text_height(detail, inner_w, self.font(Style::PanelLabel));
+        let err = self.child(ID_ERROR);
+        let err_h = text_height(err, inner_w, self.font(Style::of(err)));
+        let btn_h = d(BUTTON_HEIGHT);
+
+        let mut y = panel_y + panel_pad;
+        place(hint, inner_x, y, inner_w, hint_h);
+        y += hint_h + d(12);
+
+        if detail_h > 0 {
+            place(detail, inner_x, y, inner_w, detail_h);
+            y += detail_h + d(10);
+        } else {
+            place(detail, inner_x, y, inner_w, 0);
+        }
+
+        let btn_y = panel_y + panel_h - panel_pad - btn_h;
+        let err_top = if err_h > 0 {
+            btn_y - d(12) - err_h
+        } else {
+            btn_y
+        };
+        place(err, inner_x, err_top, inner_w, err_h);
+
+        let lb = self.child(ID_IMPORT_LIST);
+        if visible(lb) {
+            let lb_h = (err_top - y - d(12)).max(d(80));
+            place(lb, inner_x, y, inner_w, lb_h);
+        } else {
+            place(lb, inner_x, y, inner_w, 0);
+        }
+
+        let mut bx = inner_x;
+        for id in [
+            ID_IMPORT_CHOOSE,
+            ID_IMPORT_CONFIRM,
+            ID_IMPORT_KEEP,
+            ID_IMPORT_DELETE,
+            ID_BACK,
+        ] {
+            let c = self.child(id);
+            if !c.is_null() && visible(c) {
+                let bw = self.button_width(c);
+                place(c, bx, btn_y, bw, btn_h);
+                bx += bw + d(8);
+            }
+        }
+    }
+
     fn layout_settings(&self, w: i32, top: i32, body_h: i32, section: SettingsSection) {
         let dpi = self.dpi.get();
         let d = |v| scale(v, dpi);
@@ -1095,7 +1249,7 @@ impl Surface {
         let row_h = d(72);
 
         let rows: usize = match section {
-            SettingsSection::General => 2,
+            SettingsSection::General => 3,
             SettingsSection::Security => 4,
             SettingsSection::Appearance => 1,
         };
@@ -1153,9 +1307,20 @@ impl Surface {
                     d(BUTTON_HEIGHT),
                 );
 
+                let import_btn = self.child(ID_IMPORT_CSV);
+                let iw = self.button_width(import_btn).max(d(120));
+                let (ry, rx) = place_row_text(1, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, iw);
+                place(
+                    import_btn,
+                    rx,
+                    ry + (row_h - d(BUTTON_HEIGHT)) / 2,
+                    iw,
+                    d(BUTTON_HEIGHT),
+                );
+
                 let quit = self.child(ID_QUIT);
                 let qw = self.button_width(quit).max(d(120));
-                let (ry, rx) = place_row_text(1, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, qw);
+                let (ry, rx) = place_row_text(2, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
                 place(
                     quit,
                     rx,
@@ -1391,6 +1556,11 @@ pub fn on_click(s: &'static Surface, id: i32) {
             Page::Edit(account) => save_account(s, account),
             Page::ChangeMaster => change_master(s),
             Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => {}
+            Page::Import => match &*s.import_state.borrow() {
+                ImportPhase::Idle | ImportPhase::Problems { .. } => choose_import_file(s),
+                ImportPhase::Preview { .. } => confirm_import(s),
+                ImportPhase::Done { .. } => s.goto(Page::Settings(SettingsSection::General)),
+            },
         },
         ID_BACK => {
             let has_search = s.page.get() == Page::List && !get_text(s.child(ID_SEARCH)).is_empty();
@@ -1480,6 +1650,11 @@ pub fn on_click(s: &'static Surface, id: i32) {
         }
         ID_QUIT => app().quit(),
         ID_CHANGE_MASTER => s.goto(Page::ChangeMaster),
+        ID_IMPORT_CSV => s.goto(Page::Import),
+        ID_IMPORT_CHOOSE => choose_import_file(s),
+        ID_IMPORT_CONFIRM => confirm_import(s),
+        ID_IMPORT_DELETE => delete_import_file(s),
+        ID_IMPORT_KEEP => s.goto(Page::Settings(SettingsSection::General)),
         ID_SHOW => s.show_toggle(),
         _ if id >= list::ROW_BASE => on_row_click(s, id),
         _ => {}
@@ -1538,6 +1713,11 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_THEME_SYSTEM => "Theme: System",
         ID_THEME_LIGHT => "Theme: Light",
         ID_THEME_DARK => "Theme: Dark",
+        ID_IMPORT_CSV => BTN_IMPORT_CSV,
+        ID_IMPORT_CHOOSE => BTN_CHOOSE_FILE,
+        ID_IMPORT_CONFIRM => BTN_IMPORT,
+        ID_IMPORT_DELETE => BTN_DELETE_FILE,
+        ID_IMPORT_KEEP => BTN_KEEP_FILE,
         _ => BTN_UNKNOWN,
     }
 }
@@ -2088,4 +2268,276 @@ pub fn focus(hwnd: HWND) {
     if !hwnd.is_null() {
         unsafe { SetFocus(hwnd) };
     }
+}
+
+fn sync_import_ui(s: &Surface) {
+    let lb = s.child(ID_IMPORT_LIST);
+    let detail = s.child(ID_IMPORT_DETAIL);
+    let err = s.child(ID_ERROR);
+    let choose = s.child(ID_IMPORT_CHOOSE);
+    let confirm = s.child(ID_IMPORT_CONFIRM);
+    let del = s.child(ID_IMPORT_DELETE);
+    let keep = s.child(ID_IMPORT_KEEP);
+    let back = s.child(ID_BACK);
+    if lb.is_null() {
+        return;
+    }
+
+    unsafe { SendMessageW(lb, LB_RESETCONTENT, 0, 0) };
+    let add_line = |line: &str| unsafe {
+        SendMessageW(lb, LB_ADDSTRING, 0, wide(line).as_ptr() as isize);
+    };
+
+    match &*s.import_state.borrow() {
+        ImportPhase::Idle => {
+            show(lb, false);
+            show(choose, true);
+            show(confirm, false);
+            show(del, false);
+            show(keep, false);
+            set_text(detail, "");
+            Style::Error.apply(err);
+            set_text(err, "");
+            set_text(back, "Cancel");
+        }
+        ImportPhase::Problems { total, lines } => {
+            show(lb, true);
+            show(choose, true);
+            show(confirm, false);
+            show(del, false);
+            show(keep, false);
+            set_text(
+                detail,
+                &format!("Found {total} problem(s). Nothing was imported."),
+            );
+            Style::Error.apply(err);
+            if *total > lines.len() {
+                set_text(
+                    err,
+                    &format!("Showing first {} of {total} problems.", lines.len()),
+                );
+            } else {
+                set_text(err, "Fix the file and choose it again.");
+            }
+            for line in lines {
+                add_line(line);
+            }
+            set_text(back, "Cancel");
+        }
+        ImportPhase::Preview { plan, .. } => {
+            let show_list = !plan.skipped.is_empty();
+            show(lb, show_list);
+            show(choose, false);
+            show(confirm, plan.to_add > 0);
+            show(del, false);
+            show(keep, false);
+            let add_word = if plan.to_add == 1 {
+                "account"
+            } else {
+                "accounts"
+            };
+            let skip_msg = if plan.skipped.is_empty() {
+                "skip 0 that already exist".to_owned()
+            } else {
+                format!("skip {} that already exist", plan.skipped.len())
+            };
+            set_text(
+                detail,
+                &format!("Add {} {add_word}, {skip_msg}.", plan.to_add),
+            );
+            Style::PanelMuted.apply(err);
+            if plan.to_add == 0 {
+                set_text(err, "Every row in this file already exists in the vault.");
+            } else {
+                set_text(err, "");
+            }
+            for skipped in &plan.skipped {
+                let ident = if !skipped.email.is_empty() {
+                    skipped.email.as_str()
+                } else if !skipped.username.is_empty() {
+                    skipped.username.as_str()
+                } else {
+                    "(no email or username)"
+                };
+                add_line(&format!("{} — {ident}", skipped.platform.as_str()));
+            }
+            set_text(back, "Cancel");
+        }
+        ImportPhase::Done {
+            added,
+            skipped,
+            deleted,
+            ..
+        } => {
+            show(lb, false);
+            show(choose, false);
+            show(confirm, false);
+            let offer_delete = deleted.is_none();
+            show(del, offer_delete);
+            show(keep, offer_delete);
+            let add_word = if *added == 1 { "account" } else { "accounts" };
+            set_text(
+                detail,
+                &format!("Imported {added} {add_word}, skipped {skipped}."),
+            );
+            match deleted {
+                None => {
+                    Style::PanelMuted.apply(err);
+                    set_text(
+                        err,
+                        "Delete the CSV file? Deleting does not securely erase it, \
+                         and synced folders may keep copies.",
+                    );
+                    set_text(back, "Close");
+                }
+                Some(true) => {
+                    Style::PanelMuted.apply(err);
+                    set_text(err, "The CSV file was deleted.");
+                    set_text(back, "Done");
+                }
+                Some(false) => {
+                    Style::Error.apply(err);
+                    set_text(err, "Could not delete the CSV file.");
+                    set_text(back, "Done");
+                }
+            }
+        }
+    }
+    s.layout();
+    invalidate(s.hwnd());
+}
+
+fn pick_csv_file(owner: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 1024];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf
+        .iter()
+        .position(|&u| u == 0)
+        .unwrap_or(file_buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+}
+
+fn read_file_bounded(path: &std::path::Path) -> std::io::Result<SecretBuf> {
+    let mut file = std::fs::File::open(path)?;
+    let cap = MAX_IMPORT_BYTES + 1;
+    let mut buf = SecretBuf::zeroed(cap);
+    let mut total = 0usize;
+    loop {
+        if total >= cap {
+            break;
+        }
+        let n = file.read(&mut buf.as_mut_slice()[total..cap])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    let trimmed = SecretBuf::from_slice(&buf.as_slice()[..total]);
+    drop(buf);
+    Ok(trimmed)
+}
+
+fn choose_import_file(s: &Surface) {
+    let Some(path) = pick_csv_file(s.hwnd()) else {
+        return;
+    };
+    // Auto-lock can fire while GetOpenFileNameW is open.
+    if app().ctrl.borrow().is_locked() || s.page.get() != Page::Import {
+        return;
+    }
+
+    let raw = match read_file_bounded(&path) {
+        Ok(buf) => buf,
+        Err(_) => {
+            *s.import_state.borrow_mut() = ImportPhase::Problems {
+                total: 1,
+                lines: vec!["Could not read the selected file.".to_owned()],
+            };
+            sync_import_ui(s);
+            return;
+        }
+    };
+
+    let parsed = apocra::import::parse(raw.as_slice());
+    drop(raw);
+
+    match parsed {
+        Err(problems) => {
+            let total = problems.len();
+            let lines: Vec<String> = problems.iter().take(10).map(ToString::to_string).collect();
+            observe::emit(|| Event::ImportRejected { problems: total });
+            *s.import_state.borrow_mut() = ImportPhase::Problems { total, lines };
+            sync_import_ui(s);
+            focus(s.child(ID_IMPORT_CHOOSE));
+        }
+        Ok(rows) => {
+            let plan = match app().ctrl.borrow().plan_import(&rows) {
+                Ok(plan) => plan,
+                Err(msg) => {
+                    *s.import_state.borrow_mut() = ImportPhase::Idle;
+                    sync_import_ui(s);
+                    s.set_message(&msg, true);
+                    return;
+                }
+            };
+            *s.import_state.borrow_mut() = ImportPhase::Preview { path, rows, plan };
+            sync_import_ui(s);
+            focus(s.default_focus());
+        }
+    }
+}
+
+fn confirm_import(s: &Surface) {
+    let taken = std::mem::take(&mut *s.import_state.borrow_mut());
+    let ImportPhase::Preview { path, rows, .. } = taken else {
+        *s.import_state.borrow_mut() = taken;
+        return;
+    };
+    match app().ctrl.borrow_mut().import_csv(rows) {
+        Ok(summary) => {
+            *s.import_state.borrow_mut() = ImportPhase::Done {
+                path,
+                added: summary.added,
+                skipped: summary.skipped,
+                deleted: None,
+            };
+            sync_import_ui(s);
+            focus(s.child(ID_IMPORT_KEEP));
+        }
+        Err(msg) => {
+            sync_import_ui(s);
+            s.set_message(&msg, true);
+        }
+    }
+}
+
+fn delete_import_file(s: &Surface) {
+    let path = match &*s.import_state.borrow() {
+        ImportPhase::Done {
+            path,
+            deleted: None,
+            ..
+        } => path.clone(),
+        _ => return,
+    };
+    let ok = std::fs::remove_file(&path).is_ok();
+    if let ImportPhase::Done { deleted, .. } = &mut *s.import_state.borrow_mut() {
+        *deleted = Some(ok);
+    }
+    sync_import_ui(s);
+    focus(s.child(ID_BACK));
 }

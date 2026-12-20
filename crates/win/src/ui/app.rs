@@ -13,7 +13,9 @@ use super::suggest::{self, SuggestState};
 use super::tray;
 use apocra::observe::{self, Event, Window};
 use apocra::vault::VaultKey;
-use apocra::{AccountId, CloseAction, Error, Result, SecretBuf, TagId, UiPrefs, Vault};
+use apocra::{
+    AccountId, CloseAction, Error, ImportPlan, ImportRow, Result, SecretBuf, TagId, UiPrefs, Vault,
+};
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
 use apocra_app::{Cleared, Controller, CopyKind, CopyOutcome, Platform, Timer, TimerEffect};
 pub use apocra_app::{Page, SettingsSection};
@@ -129,6 +131,29 @@ enum Kind {
     Popup,
 }
 
+/// State held on `Page::Import`. Cleared on finish, cancel, leaving the page,
+/// lock, and when the window hides.
+#[derive(Default)]
+pub enum ImportPhase {
+    #[default]
+    Idle,
+    Problems {
+        total: usize,
+        lines: Vec<String>,
+    },
+    Preview {
+        path: PathBuf,
+        rows: Vec<ImportRow>,
+        plan: ImportPlan,
+    },
+    Done {
+        path: PathBuf,
+        added: usize,
+        skipped: usize,
+        deleted: Option<bool>,
+    },
+}
+
 /// Tag selection state held while editing an account, discarded on Cancel.
 #[derive(Default)]
 pub struct EditTags {
@@ -151,6 +176,8 @@ pub struct Surface {
     pub tag_ids: RefCell<Vec<TagId>>,
     /// Currently selected tag ID on `Page::Tags`.
     pub selected_tag: Cell<Option<TagId>>,
+    /// Parsed CSV rows and preview state while on `Page::Import`.
+    pub import_state: RefCell<ImportPhase>,
     /// Edit controls and the square frames painted around them.
     pub frames: RefCell<Vec<(HWND, RECT)>>,
     /// Filled panels painted behind grouped controls and dividers inside them.
@@ -179,6 +206,7 @@ impl Surface {
             duplicate_target: Cell::new(None),
             tag_ids: RefCell::default(),
             selected_tag: Cell::new(None),
+            import_state: RefCell::new(ImportPhase::Idle),
             frames: RefCell::new(Vec::new()),
             panels: RefCell::new(Vec::new()),
             dividers: RefCell::new(Vec::new()),
@@ -238,9 +266,14 @@ impl Surface {
         }
     }
 
+    pub fn wipe_import_state(&self) {
+        *self.import_state.borrow_mut() = ImportPhase::Idle;
+    }
+
     /// Replaces the window's contents with `page`.
     pub fn goto(&self, page: Page) {
         self.wipe_secret_fields();
+        self.wipe_import_state();
         self.saved_focus.set(null_mut());
         self.list.hwnd.set(null_mut());
         self.suggest.clear();
@@ -883,6 +916,8 @@ impl App {
         self.ctrl.borrow_mut().shutdown(&p);
         self.main.wipe_secret_fields();
         self.popup.wipe_secret_fields();
+        self.main.wipe_import_state();
+        self.popup.wipe_import_state();
         tray::remove(self.main.hwnd());
         observe::emit(|| Event::AppStopping);
         observe::flush();
@@ -1547,6 +1582,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     observe::emit(|| Event::WindowHidden {
                         window: Window::Main,
                     });
+                    s.wipe_import_state();
                     show(hwnd, false);
                 }
                 0

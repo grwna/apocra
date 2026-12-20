@@ -80,6 +80,25 @@ clear suggestions/ids, and send both surfaces to Unlock.
 New entries match → `change_master`: check length, verify current by deriving,
 new salt, derive, re-wrap, update three `meta` rows in one transaction.
 
+## CSV import
+
+1. **Settings → General → Import from CSV** (main window, unlocked) opens
+   `Page::Import`.
+2. **Choose file** opens `GetOpenFileNameW` (`.csv` filter). Afterwards, re-check
+   that the vault is still unlocked and still on `Page::Import` (auto-lock can
+   fire while the dialog is open).
+3. Read up to 1 MiB + 1 byte into a `SecretBuf`, call `apocra::import::parse`,
+   and wipe the raw buffer immediately.
+4. On any parse problem, emit `ImportRejected { problems }`, show the first 10
+   problems (line number and column name only), and import nothing.
+5. On a valid file, call `plan_import` to show `"Add N accounts, skip M that
+   already exist"` and list skipped rows by platform and email/username.
+6. **Import** calls `Vault::import` (single transaction, rechecking duplicates,
+   adopting spellings, wiping cache), emits `ImportFinished { added, skipped }`,
+   and offers **Delete the file** / **Keep** (default **Keep**).
+7. Parsed rows in `Surface::import_state` are wiped on finish, cancel, leaving
+   the page, lock, and when the window hides.
+
 ## Theme change
 
 Preference saved, or Windows' `ImmersiveColorSet` changes → `apply_theme` restyles

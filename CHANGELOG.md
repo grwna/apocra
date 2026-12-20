@@ -21,6 +21,10 @@ Nothing has been released yet. This is what the first release will contain.
   account only, **Cancel** = don't save).
 - A **Tags** page in the main window to add, rename and delete tags with account
   counts.
+- CSV import (**Settings → General → Import from CSV**) for Apocra's four-column
+  format (`platform`, `email`, `username`, `password`) with comma or semicolon
+  separators, full-file validation, duplicate preview, single-transaction
+  import, and an optional prompt to delete the file afterwards (default **Keep**).
 - Two-line account rows with copy icons for email and username (using the same
   clipboard history exclusion and timed clearing as passwords).
 - A collapsible filter panel under the search box in the main window for platform,

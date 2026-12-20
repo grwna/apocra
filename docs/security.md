@@ -62,12 +62,20 @@ fixed 161-byte padding.
 | Decrypted password | `SecretBuf` (cache) | expiry, replacement, edit, delete, settings change, lock |
 | Platforms, emails, usernames, tag names | `Zeroizing<String>` | on drop |
 | Clipboard copy (password, email, username) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+| CSV import file bytes and parsed passwords | `SecretBuf` | raw bytes wiped immediately after parsing; parsed rows wiped on finish, cancel, leaving the page, lock, and window hide |
 
 Email and username copy actions use the same history/cloud exclusion markers and
 auto-clear timer as passwords, without touching the password cache. Suggestion
 and filter controls put additional unwiped copies of platforms and emails in
 native controls. **Start fresh** requires no password, but only renames the
 invalid file (and its journal) aside; it never deletes data.
+
+CSV import operates on a **plaintext file on disk** that Apocra cannot protect.
+The import page warns about this, and after a successful import offers to delete
+the file (default **Keep**), noting that standard deletion does not securely
+erase it and synced folders may keep copies. Parse errors never include values
+from the file, and observability events record only counts (`added`, `skipped`,
+`problems`), never the file path or any field value.
 
 Native edit controls, Windows' clipboard and strings handed to Win32 are outside
 the guarantee.

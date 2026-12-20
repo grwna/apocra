@@ -9,6 +9,7 @@
 //! encrypted too.
 
 use crate::crypto::{self, KdfParams, SALT_LEN};
+use crate::import::ImportRow;
 use crate::observe::{self, AccountRef, Blob, Event};
 use crate::query::normalise;
 use crate::settings::{Settings, UiPrefs};
@@ -103,6 +104,29 @@ impl Default for Rename {
 pub enum Field {
     Platform,
     Email,
+}
+
+/// Identifying metadata for an account skipped during CSV import.
+/// Deliberately carries no password.
+#[derive(Clone)]
+pub struct SkippedAccount {
+    pub platform: Zeroizing<String>,
+    pub email: Zeroizing<String>,
+    pub username: Zeroizing<String>,
+}
+
+/// Preview of what [`Vault::import`] would do for a parsed CSV file.
+#[derive(Clone)]
+pub struct ImportPlan {
+    pub to_add: usize,
+    pub skipped: Vec<SkippedAccount>,
+}
+
+/// Outcome of a completed [`Vault::import`] transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub skipped: usize,
 }
 
 /// Everything needed to derive the vault key, without holding the database.
@@ -1545,6 +1569,203 @@ impl Vault {
         Ok(id)
     }
 
+    /// Computes how many parsed CSV rows would be added and which would be
+    /// skipped as duplicates against the vault or earlier rows in `rows`.
+    /// Never compares passwords.
+    pub fn plan_import(&self, rows: &[ImportRow]) -> Result<ImportPlan> {
+        let state = self.state()?;
+        let mut by_email: HashSet<(String, String)> = HashSet::new();
+        let mut by_user: HashSet<(String, String)> = HashSet::new();
+        for acct in state.accounts.iter().filter(|a| !a.damaged) {
+            let p = normalise(&acct.platform);
+            let e = normalise(&acct.email);
+            if !e.is_empty() {
+                by_email.insert((p, e));
+            } else {
+                by_user.insert((p, normalise(&acct.username)));
+            }
+        }
+
+        let mut to_add = 0usize;
+        let mut skipped = Vec::new();
+        for row in rows {
+            let platform = row.platform.trim();
+            let email = row.email.trim();
+            let username = row.username.trim();
+            let p_norm = normalise(platform);
+            let e_norm = normalise(email);
+            let is_dup = if !e_norm.is_empty() {
+                !by_email.insert((p_norm, e_norm))
+            } else {
+                !by_user.insert((p_norm, normalise(username)))
+            };
+            if is_dup {
+                skipped.push(SkippedAccount {
+                    platform: Zeroizing::new(platform.to_owned()),
+                    email: Zeroizing::new(email.to_owned()),
+                    username: Zeroizing::new(username.to_owned()),
+                });
+            } else {
+                to_add += 1;
+            }
+        }
+        Ok(ImportPlan { to_add, skipped })
+    }
+
+    /// Adds all non-duplicate rows from a parsed CSV import in one transaction,
+    /// adopting existing platform/email spellings (or the first in the file).
+    /// Rechecks duplicates against the vault and earlier rows inside the batch.
+    pub fn import(&mut self, rows: Vec<ImportRow>) -> Result<ImportSummary> {
+        let state = self.state()?;
+        let mut by_email: HashSet<(String, String)> = HashSet::new();
+        let mut by_user: HashSet<(String, String)> = HashSet::new();
+        let mut platform_spellings: HashMap<String, String> = HashMap::new();
+        let mut email_spellings: HashMap<String, String> = HashMap::new();
+
+        for acct in state.accounts.iter().filter(|a| !a.damaged) {
+            let p_norm = normalise(&acct.platform);
+            if !p_norm.is_empty() {
+                platform_spellings
+                    .entry(p_norm.clone())
+                    .or_insert_with(|| acct.platform.as_str().to_owned());
+            }
+            let e_norm = normalise(&acct.email);
+            if !e_norm.is_empty() {
+                email_spellings
+                    .entry(e_norm.clone())
+                    .or_insert_with(|| acct.email.as_str().to_owned());
+                by_email.insert((p_norm, e_norm));
+            } else {
+                by_user.insert((p_norm, normalise(&acct.username)));
+            }
+        }
+
+        // Validate every row before encrypting or opening a transaction.
+        for row in &rows {
+            if row.platform.trim().is_empty() {
+                return Err(Error::Invalid("Enter a platform."));
+            }
+            if row.password.is_empty() {
+                return Err(Error::Invalid("Enter a password."));
+            }
+        }
+
+        struct PendingInsert {
+            account: Account,
+            plat_ct: Vec<u8>,
+            email_ct: Vec<u8>,
+            user_ct: Vec<u8>,
+            pass_ct: Vec<u8>,
+            tags_ct: Vec<u8>,
+            hist_ct: Vec<u8>,
+        }
+
+        let key = &state.key;
+        let mut pending: Vec<PendingInsert> = Vec::new();
+        let mut skipped = 0usize;
+
+        for row in rows {
+            let raw_platform = row.platform.trim();
+            let raw_email = row.email.trim();
+            let username = row.username.trim();
+            let p_norm = normalise(raw_platform);
+            let e_norm = normalise(raw_email);
+
+            let is_dup = if !e_norm.is_empty() {
+                !by_email.insert((p_norm.clone(), e_norm.clone()))
+            } else {
+                !by_user.insert((p_norm.clone(), normalise(username)))
+            };
+            if is_dup {
+                skipped += 1;
+                continue;
+            }
+
+            let platform = platform_spellings
+                .entry(p_norm)
+                .or_insert_with(|| raw_platform.to_owned())
+                .clone();
+            let email = if e_norm.is_empty() {
+                String::new()
+            } else {
+                email_spellings
+                    .entry(e_norm)
+                    .or_insert_with(|| raw_email.to_owned())
+                    .clone()
+            };
+
+            let id: AccountId = crypto::random_bytes()?;
+            let history = AccountHistory::fresh()?;
+            let tags_plain = encode_tags(&[])?;
+            let plat_ct = self.seal_field(key, "platform", &id, platform.as_bytes())?;
+            let email_ct = self.seal_field(key, "email", &id, email.as_bytes())?;
+            let user_ct = self.seal_field(key, "username", &id, username.as_bytes())?;
+            let pass_ct = self.seal_field(key, "password", &id, row.password.as_slice())?;
+            let tags_ct = self.seal_field(key, "tags", &id, &tags_plain)?;
+            let hist_ct = self.seal_field(key, "history", &id, &history.encode())?;
+
+            pending.push(PendingInsert {
+                account: Account {
+                    id,
+                    platform: Zeroizing::new(platform),
+                    email: Zeroizing::new(email),
+                    username: Zeroizing::new(username.to_owned()),
+                    tags: Vec::new(),
+                    damaged: false,
+                },
+                plat_ct,
+                email_ct,
+                user_ct,
+                pass_ct,
+                tags_ct,
+                hist_ct,
+            });
+        }
+
+        let added = pending.len();
+        if added > 0 {
+            let tx = self.conn.transaction()?;
+            for item in &pending {
+                tx.execute(
+                    "INSERT INTO accounts (id, platform, email, username, password, tags, history)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        &item.account.id[..],
+                        item.plat_ct,
+                        item.email_ct,
+                        item.user_ct,
+                        item.pass_ct,
+                        item.tags_ct,
+                        item.hist_ct
+                    ],
+                )?;
+                observe::emit(|| Event::DbWrite {
+                    operation: "INSERT",
+                    target: "accounts",
+                    account: Some(account_ref(&item.account.id)),
+                    bytes: item.plat_ct.len()
+                        + item.email_ct.len()
+                        + item.user_ct.len()
+                        + item.pass_ct.len()
+                        + item.tags_ct.len()
+                        + item.hist_ct.len(),
+                });
+            }
+            tx.commit()?;
+        }
+
+        let state = self.state_mut()?;
+        if added > 0 {
+            for item in pending {
+                state.accounts.push(item.account);
+            }
+            sort_accounts(&mut state.accounts);
+            wipe_cache(state, "accounts imported");
+        }
+        observe::emit(|| Event::ImportFinished { added, skipped });
+        Ok(ImportSummary { added, skipped })
+    }
+
     /// Updates an account (and optionally other accounts sharing the old
     /// platform or email). `draft.password` of `None` keeps the current one.
     pub fn update_account(
@@ -2800,5 +3021,73 @@ mod tests {
         assert!(matches!(v.unlock(MASTER), Err(Error::WrongPassword)));
         v.unlock(b"new-master-password").unwrap();
         assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"pw");
+    }
+
+    #[test]
+    fn import_skips_duplicates_adopts_spellings_and_persists() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let existing_id = v
+            .add_account(draft(
+                "GitHub",
+                "Alice@Example.com",
+                "",
+                Some(b"old-pw"),
+                &[],
+            ))
+            .unwrap();
+
+        let csv = concat!(
+            "platform,email,username,password\n",
+            // Duplicate of existing vault account (different case + different password).
+            "github,alice@example.com,ignored,new-pw-ignored\n",
+            // New account adopting existing platform spelling and establishing a new email spelling.
+            "github,Bob@Example.com,bob,bob-pw\n",
+            // Duplicate of earlier row in the same file.
+            "GITHUB,bob@example.com,bob2,other-pw\n",
+            // New account with no email, adopting existing platform spelling.
+            "GITHUB,,carol,carol-pw\n",
+            // Duplicate by username with no email inside the same file.
+            "github,,CAROL,carol-pw-2\n",
+            // New account with no email and empty username.
+            "Bank,,,bank-pw\n",
+        );
+        let rows = crate::import::parse(csv.as_bytes()).unwrap();
+        let plan = v.plan_import(&rows).unwrap();
+        assert_eq!(plan.to_add, 3);
+        assert_eq!(plan.skipped.len(), 3);
+
+        let summary = v.import(rows).unwrap();
+        assert_eq!(summary.added, 3);
+        assert_eq!(summary.skipped, 3);
+        assert_eq!(v.accounts().len(), 4);
+
+        // Existing password was not overwritten.
+        assert_eq!(password_of(&mut v, &existing_id, 0).unwrap(), b"old-pw");
+
+        // Imported accounts adopted the existing "GitHub" spelling.
+        let bob = v
+            .accounts()
+            .iter()
+            .find(|a| a.username.as_str() == "bob")
+            .unwrap();
+        assert_eq!(bob.platform.as_str(), "GitHub");
+        assert_eq!(bob.email.as_str(), "Bob@Example.com");
+        let bob_id = bob.id;
+        assert_eq!(password_of(&mut v, &bob_id, 0).unwrap(), b"bob-pw");
+
+        // Persist across reopen.
+        drop(v);
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.accounts().len(), 4);
+        assert_eq!(password_of(&mut v, &bob_id, 0).unwrap(), b"bob-pw");
+
+        // Locked vault rejects plan_import and import.
+        v.lock();
+        let rows2 =
+            crate::import::parse(b"platform,email,username,password\nX,x@x.com,,pw\n").unwrap();
+        assert!(matches!(v.plan_import(&rows2), Err(Error::Locked)));
+        assert!(matches!(v.import(rows2), Err(Error::Locked)));
     }
 }

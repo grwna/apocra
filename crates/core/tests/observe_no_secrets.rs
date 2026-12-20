@@ -16,6 +16,10 @@ const USERNAME: &str = "CANARY-username";
 const TAG_NAME: &str = "CANARY-tag-name";
 const PASSWORD: &str = "CANARY-stored-password";
 const NEW_PASSWORD: &str = "CANARY-changed-password";
+const CSV_PLATFORM: &str = "CANARY-csv-platform";
+const CSV_EMAIL: &str = "CANARY-csv-email@example.com";
+const CSV_USERNAME: &str = "CANARY-csv-username";
+const CSV_PASSWORD: &str = "CANARY-csv-password";
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<Event>>>);
@@ -83,6 +87,17 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         .change_master(MASTER.as_bytes(), NEW_MASTER.as_bytes())
         .unwrap();
     vault.delete_account(&id).unwrap();
+
+    // Import valid CSV rows (including one duplicate) and also emit a rejection.
+    let csv = format!(
+        "platform,email,username,password\n{CSV_PLATFORM},{CSV_EMAIL},{CSV_USERNAME},{CSV_PASSWORD}\n{CSV_PLATFORM},{CSV_EMAIL},{CSV_USERNAME},CANARY-dup-password\n"
+    );
+    let rows = apocra::import::parse(csv.as_bytes()).unwrap();
+    let summary = vault.import(rows).unwrap();
+    assert_eq!(summary.added, 1);
+    assert_eq!(summary.skipped, 1);
+    observe::emit(|| Event::ImportRejected { problems: 2 });
+
     drop(vault);
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -99,6 +114,11 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         TAG_NAME,
         PASSWORD,
         NEW_PASSWORD,
+        CSV_PLATFORM,
+        CSV_EMAIL,
+        CSV_USERNAME,
+        CSV_PASSWORD,
+        "CANARY-dup-password",
     ] {
         assert!(!text.contains(secret), "{secret} leaked into the log");
         assert!(
@@ -155,7 +175,7 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
                 ..
             }
         )),
-        1
+        2
     );
     assert_eq!(
         count(|e| matches!(
@@ -169,4 +189,18 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         1
     );
     assert!(count(|e| matches!(e, Event::AuthenticationFailed { .. })) >= 1);
+    assert_eq!(
+        count(|e| matches!(
+            e,
+            Event::ImportFinished {
+                added: 1,
+                skipped: 1
+            }
+        )),
+        1
+    );
+    assert_eq!(
+        count(|e| matches!(e, Event::ImportRejected { problems: 2 })),
+        1
+    );
 }

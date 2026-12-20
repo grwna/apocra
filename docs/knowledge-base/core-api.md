@@ -24,6 +24,8 @@ Public surface of the `apocra` (`crates/core`) library. Signatures are abbreviat
 | `rename_tag(&id, name)` | yes | Renames a tag in the registry |
 | `delete_tag(&id)` | yes | Removes tag from all accounts in one transaction; adds no field revisions |
 | `add_account(draft)` | yes | Validates duplicates, creates new tags, writes row + registry atomically |
+| `plan_import(&rows)` | yes | Counts rows to add and lists skipped duplicates without comparing passwords |
+| `import(rows)` | yes | Inserts non-duplicate rows in one transaction, adopts spellings, wipes cache |
 | `update_account(&id, draft, rename)` | yes | Handles `Scope::This` / `Scope::All` for platform and email atomically |
 | `delete_account(&id)` | yes | Deletes row and inserts tombstone in `deleted` in one transaction |
 | `with_password(&id, now_ms, f)` | yes | Calls `f` with the plaintext; manages the cache |
@@ -39,6 +41,22 @@ Free function:
 - `vault::set_aside(path, stamp) -> Result<PathBuf>` — renames `<file>` (and
   `<file>-journal` if present) to `<file>.invalid-<stamp>`, adding `-2`, `-3`…
   rather than overwriting.
+
+## `import` module
+
+- `MAX_IMPORT_BYTES = 1024 * 1024` (1 MiB), `MAX_IMPORT_ROWS = 5000`.
+- `parse(bytes: &[u8]) -> Result<Vec<ImportRow>, Vec<Problem>>` — parses Apocra's
+  four-column CSV (`platform`, `email`, `username`, `password`) with `,` or `;`
+  separator and optional UTF-8 BOM. Rejects the whole file on any error.
+- `ImportRow { platform, email, username: Zeroizing<String>, password: SecretBuf }`
+  (redacted `Debug`).
+- `Problem { line: usize, column: Option<&'static str>, kind: ProblemKind }` —
+  never contains file text.
+- `ProblemKind`: `FileTooLarge`, `TooManyRows`, `InvalidUtf8`, `EmptyFile`,
+  `InvalidHeader`, `MissingColumn`, `UnknownColumn`, `DuplicateColumn`,
+  `WrongColumnCount`, `UnclosedQuote`, `StrayQuote`, `MissingValue`.
+- `SkippedAccount { platform, email, username }`, `ImportPlan { to_add, skipped }`,
+  `ImportSummary { added, skipped }`.
 
 ## `query` module
 
