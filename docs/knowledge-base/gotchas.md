@@ -3,8 +3,8 @@
 ## Build and test
 
 - `cargo test` and native `clippy` skip `src/ui` entirely, including its tests.
-  The release workflow does too.
-- There is no CI on pushes or pull requests.
+  `tools/check.sh all` lints and builds the Windows target; CI runs the UI tests
+  in its `windows` job.
 - Windows builds print `corrupt .drectve at end of def file`; they still succeed.
 - `_WIN32_WINNT` is set in `.cargo/config.toml`; building outside the repo's Cargo
   config can break the SQLite compile.

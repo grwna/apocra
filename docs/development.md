@@ -12,18 +12,35 @@ Running the app and the end-to-end test needs Windows. Python with Pillow is onl
 needed to regenerate icons.
 
 ```sh
-cargo test                  # core tests, natively
-cargo win                   # release .exe at target/x86_64-pc-windows-gnu/release/
-cargo fmt --check
-cargo clippy --all-targets
-cargo clippy --all-targets --target x86_64-pc-windows-gnu   # the only one that lints src/ui
+tools/check.sh fmt   # formatting only
+tools/check.sh all   # formatting, both clippy commands, core tests and the Windows build
 ```
+
+`tools/check.sh all` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings`, `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D
+warnings`, `cargo test --locked` and `cargo win --locked`, stopping at the first
+failure. It fails with install instructions if the Windows target or mingw-w64 is
+missing.
 
 A `linker stderr: corrupt .drectve at end of def file` warning currently appears
 in Windows builds; the build still succeeds.
 
 A native `cargo test` or `cargo clippy` does **not** compile `src/ui`. Always
 build or lint the Windows target after UI changes.
+
+## Hooks
+
+Enable the tracked git hooks once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+`pre-commit` runs `tools/check.sh fmt`; `pre-push` runs `tools/check.sh all`, then
+warns if the pushed commits change `src/` (or `crates/` later) without changing
+anything in `docs/`. Both check the working tree, not just the commits.
+`git commit --no-verify` and `git push --no-verify` skip them, but CI still runs
+the checks.
 
 ## Conventions
 
@@ -136,8 +153,7 @@ Add the matching `Win32_*` feature to `windows-sys` in `Cargo.toml`.
 
 ## Before you finish
 
-- [ ] `cargo fmt --check`, both `clippy` commands, `cargo test`
-- [ ] `cargo win`
+- [ ] `tools/check.sh all`
 - [ ] Windows-only unit tests, if `src/ui` logic changed ([testing.md](testing.md))
 - [ ] `tests/e2e/run.sh`, if behaviour changed
 - [ ] Docs updated, following

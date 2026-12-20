@@ -14,7 +14,13 @@ on:
 permissions: {}
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -43,9 +49,6 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
           rustup default "$RUST_VERSION"
-
-      - name: Run the tests
-        run: cargo test --locked
 
       - name: Build the Windows app
         run: cargo win --locked

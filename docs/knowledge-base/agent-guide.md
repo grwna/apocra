@@ -29,16 +29,17 @@ is long; search for the section's `Write-Output '...'` heading.
 ## Verifying your work
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets
-cargo clippy --all-targets --target x86_64-pc-windows-gnu
-cargo test
-cargo win
+tools/check.sh all
 ```
 
+`tools/check.sh fmt` runs only `cargo fmt --check`. The `all` mode runs both
+`clippy` commands, `cargo test --locked` and `cargo win --locked`, stopping at the
+first failure.
+
 A native build does not compile `src/ui`, so passing `cargo test` says nothing
-about UI code. Windows-only unit tests need `cargo win-test` and then running the
-printed executable.
+about UI code. CI runs the Windows tests in its `windows` job. Locally,
+Windows-only unit tests need `cargo win-test` and then running the printed
+executable.
 
 Do **not** run `tests/e2e/run.sh` without asking: it opens windows on the user's
 desktop, takes about four minutes and uses their real clipboard. Do not launch the

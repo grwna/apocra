@@ -5,8 +5,6 @@ are descriptions, not commitments to fix.
 
 | Gap | Area | Severity |
 |---|---|---|
-| [ui-tests-not-run-automatically](ui-tests-not-run-automatically.md) | Testing | Medium |
-| [no-ci-before-release](no-ci-before-release.md) | Testing | Medium |
 | [hidden-windows-keep-typed-secrets](hidden-windows-keep-typed-secrets.md) | Security | Medium |
 | [no-schema-migration](no-schema-migration.md) | Storage | Medium (blocks some features) |
 | [no-change-tracking](no-change-tracking.md) | Storage | Blocks sync |

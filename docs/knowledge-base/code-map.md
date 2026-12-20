@@ -28,9 +28,16 @@ tests/
 examples/bench.rs
 assets/             app.rc, app.manifest, app.ico, locked.ico
 build.rs            embeds assets on Windows
-tools/make_icons.py
+tools/
+  check.sh          formatting, lint, test and Windows build checks
+  make_icons.py
+.githooks/
+  pre-commit
+  pre-push
 .cargo/config.toml  `cargo win`, `cargo win-test`, mingw CFLAGS
-.github/workflows/release.yml
+.github/workflows/
+  ci.yml
+  release.yml
 ```
 
 ## Where is…
@@ -58,6 +65,7 @@ tools/make_icons.py
 | Single instance | `app.rs` `run`, `instance_tag` |
 | Default vault path | `ui/options.rs` |
 | Log wording | `observe/format.rs` |
+| Checks and CI | `tools/check.sh`, `.githooks/`, `.github/workflows/ci.yml` |
 
 ## Dependencies
 

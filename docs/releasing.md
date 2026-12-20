@@ -38,16 +38,18 @@ them.
 2. Set `version` in `Cargo.toml`. `assets/app.manifest` also carries a version
    that is updated by hand.
 3. Run the checks in [development.md](development.md#before-you-finish) and the
-   end-to-end test. CI runs only `cargo test`.
+   end-to-end test.
 4. Commit, then tag and push:
 
    ```sh
    git tag v0.1.0 && git push origin v0.1.0
    ```
 
-The workflow tests, builds, and publishes `latchkey-<tag>-windows-x86_64.exe` with
-`SHA256SUMS` and `SHA512SUMS`. A version that differs from `Cargo.toml` only
-warns. An existing release is never overwritten: publish a new tag instead.
+The workflow runs CI (formatting, both `clippy` commands, native tests, the
+Windows build and the Windows UI tests) first, then builds and publishes
+`latchkey-<tag>-windows-x86_64.exe` with `SHA256SUMS` and `SHA512SUMS`. A version
+that differs from `Cargo.toml` only warns. An existing release is never
+overwritten: publish a new tag instead.
 
 The toolchain is pinned by `RUST_VERSION` in `release.yml`; keep it in step with
 what you develop on.

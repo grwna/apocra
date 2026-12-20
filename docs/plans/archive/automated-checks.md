@@ -1,6 +1,6 @@
 # Automated checks: CI and git hooks
 
-Status: agreed. Build first; see the [roadmap](roadmap.md).
+Status: done (local checks and hooks verified; remote CI run awaits push). Build first; see the [roadmap](../roadmap.md).
 
 > **Implementing agent:** updating the docs is part of this task. See
 > [Documentation updates](#documentation-updates).
@@ -10,8 +10,8 @@ Status: agreed. Build first; see the [roadmap](roadmap.md).
 Formatting, lint, test and Windows build problems are caught before they are
 pushed, and again on GitHub. Tests under `src/ui` run automatically.
 
-Closes [no-ci-before-release](../gaps/no-ci-before-release.md) and
-[ui-tests-not-run-automatically](../gaps/ui-tests-not-run-automatically.md).
+Closes the gaps for missing checks before release and UI tests not run
+automatically.
 
 ## Non-goals
 
@@ -34,7 +34,7 @@ Stop at the first failure and say which command failed. If the Windows target or
 mingw-w64 is missing, fail with the install instructions rather than skipping.
 
 Do not set `RUSTFLAGS=-D warnings`: it could turn the known
-[linker warning](../gaps/linker-warning.md) into a build failure.
+[linker warning](../../gaps/linker-warning.md) into a build failure.
 
 ### Git hooks: `.githooks/` (tracked)
 
@@ -71,12 +71,12 @@ owner does by hand.
 
 ## Steps
 
-1. `tools/check.sh`; confirm it passes locally.
-2. Hooks; confirm a badly formatted file blocks a commit.
+1. `tools/check.sh`; confirm it passes locally. (Done locally.)
+2. Hooks; confirm a badly formatted file blocks a commit. (Done locally.)
 3. `ci.yml`; confirm both jobs pass, and that the Windows job lists the
-   `ui::list` tests.
-4. Connect `release.yml`.
-5. Docs.
+   `ui::list` tests. (Written; pending the first remote CI run.)
+4. Connect `release.yml`. (Done; pending the first remote CI run.)
+5. Docs. (Done.)
 
 Steps 3 and 4 need a push to GitHub. Ask the owner before pushing, and do not push
 a `v*` tag to test, as that publishes a release.

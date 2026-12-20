@@ -12,8 +12,8 @@
 
 ### UI unit tests
 
-`cargo test` on Linux does not compile them, and the release workflow does not run
-them either. Build them, then run the `src/main.rs` test executable whose path is
+`cargo test` on Linux does not compile them. CI runs them in its Windows job.
+Locally, build them, then run the `src/main.rs` test executable whose path is
 printed. WSL can launch it directly:
 
 ```sh
@@ -93,6 +93,13 @@ captures only the app's windows.
 
 ## Continuous integration
 
-The only workflow is `release.yml`, which runs `cargo test --locked` when a `v*`
-tag is pushed. Nothing runs automatically on ordinary pushes or pull requests, so
-run the checks locally.
+`.github/workflows/ci.yml` runs on pull requests and pushes to `main`. The `linux`
+job runs `tools/check.sh all`, covering formatting, lint, core tests and the
+Windows build. The `windows` job runs
+`cargo test --locked --target x86_64-pc-windows-gnu`, which compiles and runs the
+`src/ui` tests. The Windows job has been configured and is pending its first
+remote CI run.
+
+`release.yml` calls `ci.yml`, and its release job depends on it. Locally, the
+hooks in `.githooks/` run `tools/check.sh`; see
+[development.md](development.md#hooks).
