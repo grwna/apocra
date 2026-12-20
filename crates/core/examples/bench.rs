@@ -1,7 +1,7 @@
 //! Measures what the user actually waits for. Run with
 //! `cargo run --release --example bench`, or cross-compile it and run it on Windows.
 
-use apocra::{Settings, Vault};
+use apocra::{AccountDraft, Settings, Vault};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -17,12 +17,15 @@ fn main() {
     let started = Instant::now();
     let ids: Vec<_> = (0..1000)
         .map(|i| {
+            let platform = format!("account {i}");
             vault
-                .add_account(
-                    &format!("account {i}"),
-                    "user",
-                    b"correct-horse-battery-staple",
-                )
+                .add_account(AccountDraft {
+                    platform: &platform,
+                    email: "user@example.com",
+                    username: "user",
+                    password: Some(b"correct-horse-battery-staple"),
+                    tags: &[],
+                })
                 .unwrap()
         })
         .collect();

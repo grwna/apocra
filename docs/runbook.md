@@ -50,7 +50,9 @@ contains the Windows user name) and data sizes.
 
 | Symptom | Likely cause and action |
 |---|---|
-| "Could not open the vault at …" at startup | Read the message below it. "not a supported vault": not an Apocra file, damaged header, or a different schema version. Otherwise a database or file error such as a lock or permissions. |
+| "This vault file is invalid" screen at startup | File is not a database, corrupt, wrong application id, older schema version (including v1), or missing a table/column. Choose **Start fresh** to rename it aside to `<file>.invalid-YYYYMMDD-HHMMSS` (plus matching `-journal`) and open setup, or **Leave** to quit. |
+| "Made by a newer version. Update Apocra." screen at startup | Vault schema version is newer than this build supports. Choose **Leave** and update Apocra. |
+| "Could not open the vault at …" at startup | Database or I/O error such as file locked/busy or permissions. |
 | "Wrong master password." with the right one | Keyboard layout or Caps Lock; or the salt, KDF costs or wrapped key were altered. These cannot be told apart. Restore a backup. |
 | An account shows "(damaged entry)" | Its name or username failed authentication. Edit, retype them and save; a blank password keeps the stored one. |
 | "This entry is damaged…" on Copy | The password failed authentication. Edit and enter it again. |
@@ -69,6 +71,8 @@ no built-in export.
 - **Restore:** quit Apocra, put the copy back. It opens with the master password
   in use when the copy was made.
 - **Move to another PC:** copy the file; it is not tied to the machine.
+- **Restore a set-aside file:** quit Apocra, rename `<file>.invalid-YYYYMMDD-HHMMSS`
+  (and any matching `*-journal`) back to `vault.db`.
 - **Start over:** quit, then rename or delete the file. The next launch shows
   setup.
 

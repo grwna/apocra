@@ -15,12 +15,17 @@ pub fn check_passwords_match(new: &[u8], confirm: &[u8]) -> Result<(), &'static 
     }
 }
 
-/// Status line shown after copying a password to the clipboard.
+/// Status line shown after copying a value to the clipboard.
 pub fn copied_status(clipboard_clear_secs: u32) -> String {
+    copied_what_status("Password", clipboard_clear_secs)
+}
+
+/// Status line shown after copying a named account value.
+pub fn copied_what_status(what: &str, clipboard_clear_secs: u32) -> String {
     if clipboard_clear_secs > 0 {
-        format!("Password copied. Clipboard clears in {clipboard_clear_secs} s.")
+        format!("{what} copied. Clipboard clears in {clipboard_clear_secs} s.")
     } else {
-        "Password copied.".to_owned()
+        format!("{what} copied.")
     }
 }
 

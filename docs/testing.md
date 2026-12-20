@@ -24,7 +24,13 @@ cargo win-test
 ```
 
 To get testable UI code, separate the arithmetic from the Win32 calls, as
-`list::wheel_rows` does.
+`list::wheel_rows` and `list::split_second_line_widths` do.
+
+Core and app test coverage includes `query.rs` (`normalise`, `suggest`,
+`Filter::matches`), duplicate rules, bulk rename scopes and conflict rollback,
+tag lifecycle and fixed-length blobs, schema v2 change tracking, open
+classification (`UnsupportedFormat`, `NewerVersion`, busy), `set_aside` journal
+handling, and `copy_email` / `copy_username` leaving the password cache alone.
 
 ## Shared app tests
 

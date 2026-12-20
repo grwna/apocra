@@ -6,12 +6,14 @@
    instance tag from the vault path.
 2. Create the named mutex. If it exists, broadcast the activate message and exit.
 3. Init common controls; in debug mode open the console and install the sink.
-4. If the file exists, `Vault::open` (on error: message box, exit).
+4. If the file exists, `Vault::open`. `UnsupportedFormat` and `NewerVersion`
+   route to `Page::Invalid { newer }` (with `vault = None`, shown even under
+   `--tray`). Other errors show a message box and exit.
 5. Build `App` (with `Controller::new(vault, tick())`), register window classes,
    create main window and popup.
-6. Main shows `Page::initial(has_vault)` (Setup or Unlock); popup shows Unlock.
-   Add the tray icon.
-7. Show the main window unless `--tray` and a vault exists. Run the message loop.
+6. Main shows `Page::Invalid { newer }` or `Page::initial(has_vault)` (Setup or
+   Unlock); popup shows Unlock. Add the tray icon.
+7. Show the main window unless `--tray` and a valid vault opened. Run the message loop.
 
 ## First run
 
@@ -29,23 +31,23 @@ Setup page → both entries match → `Vault::create` (writes `*.db.creating`, r
 
 ## Add or edit
 
-Save → `add_account` / `update_account` (blank password on edit keeps the old) →
-list page → `refresh_lists`. An edit wipes the plaintext cache.
-
-## Delete
-
-Confirmation box (default No) → `delete_account` → `refresh_lists`. The vault may
-have auto-locked while the box was open.
+Save reads platform, email, username and selected/pending tags. If editing and a
+shared non-empty platform or email changed (including case-only), prompt
+Yes/No/Cancel with no vault borrow held, then re-check unlock state and page.
+Read password, call `save_account`. On `Error::Duplicate`, show the reason and
+reveal **Open existing**. On success, return to List and `refresh_lists`. An edit
+wipes the plaintext cache.
 
 ## Copy
 
-1. Row click → `copy_password`.
-2. `with_password`: cache hit restarts the window; otherwise wipe any other
-   plaintext, read the row, decrypt, cache if the window is above 0.
-3. Callback `clipboard::copy_secret`: open (up to 25 tries, 10 ms apart), empty,
+1. Row click → `copy_field` (`Password`, `Email`, or `Username`).
+2. For `Password`, `with_password` checks/fills the cache; for `Email` and
+   `Username`, the account's value is passed directly without touching the cache.
+3. Callback `clipboard::copy_value`: open (up to 25 tries, 10 ms apart), empty,
    write `CF_UNICODETEXT` and the three exclusion formats. If the markers fail,
    empty the clipboard again.
-4. Arm cache and clipboard timers, set the status line, show "Copied" for 1.5 s.
+4. Arm clipboard (and, for passwords, cache) timers, set status line, and show
+   "Copied" or check mark `\u{E73E}` for 1.5 s.
 
 ## Clipboard clear
 
@@ -61,12 +63,12 @@ remainder. Focus changes do not count.
 ## Lock (`App::lock` → `Controller::lock`)
 
 Triggers: Lock button, tray menu, auto-lock. Clear clipboard → `Vault::lock` →
-cancel `AutoLock`, `Cache` and `Feedback` timers → tray icon → both surfaces to
-Unlock.
+cancel `AutoLock`, `Cache` and `Feedback` timers → tray icon → reset filters,
+clear suggestions/ids, and send both surfaces to Unlock.
 
 ## Closing and quitting
 
-- Main X: hide to tray, or quit if `close_action` is `Quit`.
+- Main X: quit on `Page::Invalid`, otherwise hide to tray or quit per `close_action`.
 - Popup X, Esc on unlock or list, or losing focus: hide the popup.
 - Main window Esc: back from Edit, Settings or Change password; clears search.
 - Quit (button, tray menu, console close or Ctrl+C) → `shutdown`: clear

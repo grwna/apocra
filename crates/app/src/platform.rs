@@ -52,6 +52,10 @@ pub trait Platform {
     fn cancel_timer(&self, timer: Timer);
     /// Writes a plaintext secret to the clipboard with OS exclusion markers.
     fn copy_secret(&self, bytes: &[u8]) -> Result<(), &'static str>;
+    /// Writes a named value (password, email, or username) to the clipboard.
+    fn copy_value(&self, _what: &'static str, bytes: &[u8]) -> Result<(), &'static str> {
+        self.copy_secret(bytes)
+    }
     /// Clears the clipboard only if this app still owns its contents.
     fn clear_clipboard_if_ours(&self) -> Cleared;
 }

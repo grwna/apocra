@@ -104,6 +104,8 @@ impl fmt::Display for Event {
                 };
                 write!(f, "vault opened, locked (theme {theme}, X button {close})")
             }
+            Event::VaultRejected { reason } => write!(f, "vault rejected: {reason}"),
+            Event::VaultSetAside => f.write_str("invalid vault moved aside"),
             Event::Unlocked { accounts, damaged } => {
                 write!(f, "unlocked: {accounts} accounts, {damaged} damaged")
             }
@@ -214,9 +216,9 @@ impl fmt::Display for Event {
             }
             Event::CacheWiped { reason } => write!(f, "plaintext wiped: {reason}"),
 
-            Event::ClipboardWritten { bytes } => write!(
+            Event::ClipboardWritten { what, bytes } => write!(
                 f,
-                "password written, {bytes} B, excluded from history and cloud sync"
+                "{what} written, {bytes} B, excluded from history and cloud sync"
             ),
             Event::ClipboardCleared => f.write_str("emptied"),
             Event::ClipboardLeftAlone => f.write_str("left alone: something else was copied since"),

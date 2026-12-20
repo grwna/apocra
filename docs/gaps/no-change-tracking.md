@@ -15,7 +15,10 @@ copies share the vault key, and a master password change on one leaves the other
 on the old password. The unlocked account list is not reloaded if the file
 changes underneath.
 
-**Status.** A design has been agreed. None of it is built.
+**Status.** Schema version 2 now records random per-field revisions (`History`),
+account deletion tombstones (`deleted`), deleted tag revisions (`meta.tags`), and
+`meta.key_history`. Merging between copies and reloading on external changes are
+not built yet.
 
 **Possible fix.** Per-row revision and device metadata, tombstones for deletes,
 a defined conflict rule and a reload path. Depends on

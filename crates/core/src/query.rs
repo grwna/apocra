@@ -1,0 +1,191 @@
+//! Portable search, suggestion and filter helpers.
+
+use crate::vault::{Account, TagId};
+
+/// Canonical comparison key for platform, email, username and tag names.
+pub fn normalise(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
+/// Suggests existing values matching `typed`.
+///
+/// Prefix matches come before substring matches, each group ordered
+/// alphabetically ignoring case. Returns an empty list when nothing matches or
+/// when the only match already equals the typed text.
+pub fn suggest(values: &[String], typed: &str) -> Vec<String> {
+    let needle = normalise(typed);
+    let mut prefix: Vec<String> = Vec::new();
+    let mut contains: Vec<String> = Vec::new();
+
+    for value in values {
+        let key = normalise(value);
+        if key.is_empty() {
+            continue;
+        }
+        if needle.is_empty() || key.starts_with(&needle) {
+            prefix.push(value.clone());
+        } else if key.contains(&needle) {
+            contains.push(value.clone());
+        }
+    }
+
+    prefix.sort_by_cached_key(|v| normalise(v));
+    contains.sort_by_cached_key(|v| normalise(v));
+    prefix.extend(contains);
+
+    if prefix.len() == 1 && normalise(&prefix[0]) == needle {
+        return Vec::new();
+    }
+    prefix
+}
+
+/// Combined search and facet filter for the account list.
+///
+/// An account must satisfy `text` AND `platform` AND `email` AND `tags`.
+/// Within `tags`, matching any selected tag is enough.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub text: String,
+    pub platform: Option<String>,
+    pub email: Option<String>,
+    pub tags: Vec<TagId>,
+}
+
+impl Filter {
+    pub fn is_active(&self) -> bool {
+        self.platform.is_some() || self.email.is_some() || !self.tags.is_empty()
+    }
+
+    pub fn clear_facets(&mut self) {
+        self.platform = None;
+        self.email = None;
+        self.tags.clear();
+    }
+
+    pub fn matches(&self, account: &Account) -> bool {
+        let text = normalise(&self.text);
+        if !text.is_empty()
+            && !normalise(&account.platform).contains(&text)
+            && !normalise(&account.email).contains(&text)
+            && !normalise(&account.username).contains(&text)
+        {
+            return false;
+        }
+
+        if let Some(platform) = &self.platform
+            && normalise(&account.platform) != normalise(platform)
+        {
+            return false;
+        }
+
+        if let Some(email) = &self.email
+            && normalise(&account.email) != normalise(email)
+        {
+            return false;
+        }
+
+        self.tags.is_empty() || self.tags.iter().any(|t| account.tags.contains(t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    fn acct(platform: &str, email: &str, username: &str, tags: &[TagId]) -> Account {
+        Account {
+            id: [0; 16],
+            platform: Zeroizing::new(platform.to_owned()),
+            email: Zeroizing::new(email.to_owned()),
+            username: Zeroizing::new(username.to_owned()),
+            tags: tags.to_vec(),
+            damaged: false,
+        }
+    }
+
+    #[test]
+    fn normalise_trims_and_lowercases() {
+        assert_eq!(normalise("  GitHub  "), "github");
+        assert_eq!(normalise("\tAlice@Example.COM "), "alice@example.com");
+    }
+
+    #[test]
+    fn suggest_orders_prefix_before_substring_and_hides_exact_only_match() {
+        let values = vec![
+            "MyGit".to_owned(),
+            "GitLab".to_owned(),
+            "github".to_owned(),
+            "Bitbucket".to_owned(),
+        ];
+
+        assert_eq!(
+            suggest(&values, ""),
+            vec!["Bitbucket", "github", "GitLab", "MyGit"]
+        );
+        assert_eq!(suggest(&values, "git"), vec!["github", "GitLab", "MyGit"]);
+        assert_eq!(
+            suggest(&values, "  GIT "),
+            vec!["github", "GitLab", "MyGit"]
+        );
+        assert!(suggest(&values, "github").is_empty());
+        assert!(suggest(&values, "zzz").is_empty());
+    }
+
+    #[test]
+    fn filter_combines_text_platform_email_and_any_tag() {
+        let t1 = [1u8; 16];
+        let t2 = [2u8; 16];
+        let t3 = [3u8; 16];
+        let gh = acct("GitHub", "alice@x.com", "ali", &[t1]);
+        let gl = acct("GitLab", "alice@x.com", "ali", &[t2]);
+        let notes = acct("Notes", "bob@x.com", "bobby", &[t3]);
+
+        let all = Filter::default();
+        assert!(!all.is_active());
+        assert!(all.matches(&gh));
+        assert!(all.matches(&gl));
+        assert!(all.matches(&notes));
+
+        let by_text = Filter {
+            text: "  BOB ".to_owned(),
+            ..Filter::default()
+        };
+        assert!(!by_text.matches(&gh));
+        assert!(by_text.matches(&notes));
+
+        let by_platform = Filter {
+            platform: Some("github".to_owned()),
+            ..Filter::default()
+        };
+        assert!(by_platform.is_active());
+        assert!(by_platform.matches(&gh));
+        assert!(!by_platform.matches(&gl));
+
+        let by_email = Filter {
+            email: Some("ALICE@X.COM".to_owned()),
+            ..Filter::default()
+        };
+        assert!(by_email.matches(&gh));
+        assert!(by_email.matches(&gl));
+        assert!(!by_email.matches(&notes));
+
+        let by_tags = Filter {
+            tags: vec![t1, t3],
+            ..Filter::default()
+        };
+        assert!(by_tags.matches(&gh));
+        assert!(!by_tags.matches(&gl));
+        assert!(by_tags.matches(&notes));
+
+        let combined = Filter {
+            text: "git".to_owned(),
+            platform: Some("GitHub".to_owned()),
+            email: Some("alice@x.com".to_owned()),
+            tags: vec![t1, t2],
+        };
+        assert!(combined.matches(&gh));
+        assert!(!combined.matches(&gl));
+        assert!(!combined.matches(&notes));
+    }
+}

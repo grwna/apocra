@@ -87,12 +87,18 @@ public static class W {
 $ID_OK = 1; $ID_BACK = 2; $ID_ERR = 12; $ID_STATUS = 13; $ID_TITLE = 10
 $ID_MASTER = 20; $ID_CONFIRM = 21; $ID_CURRENT = 22
 $ID_SEARCH = 30; $ID_ADD = 31; $ID_SETTINGS = 32; $ID_LOCK = 33; $ID_OPEN = 34; $ID_QUIT = 35; $ID_CHANGE = 36
-$ID_NAME = 40; $ID_USER = 41; $ID_PASS = 42; $ID_SHOW = 43
-$ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_LIST = 60
+$ID_FILTER = 37; $ID_TAGS = 38
+$ID_PLATFORM = 40; $ID_USER = 41; $ID_PASS = 42; $ID_SHOW = 43
+$ID_EMAIL = 44; $ID_TAG_PICK = 45; $ID_TAG_NEW = 46; $ID_TAG_ADD = 47; $ID_OPEN_EXISTING = 48
+$ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_LIST = 60; $ID_SUGGEST = 61
+$ID_FILTER_PLATFORM = 80; $ID_FILTER_EMAIL = 81; $ID_FILTER_TAGS = 82; $ID_FILTER_CLEAR = 83
+$ID_START_FRESH = 90; $ID_LEAVE = 91
+$ID_TAGS_LIST = 100; $ID_TAG_NAME = 101; $ID_TAG_SAVE = 102; $ID_TAG_DELETE = 103
 $ID_NAV_GENERAL = 160; $ID_NAV_SECURITY = 161; $ID_NAV_APPEARANCE = 162
 $ID_THEME_SYSTEM = 163; $ID_THEME_LIGHT = 164; $ID_THEME_DARK = 165
 $ID_CLOSE_TRAY = 166; $ID_CLOSE_QUIT = 167
-$ROW_BASE = 1000; $S_NAME = 0; $S_USER = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
+$ROW_BASE = 1000; $S_PLATFORM = 0; $S_EMAIL = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
+$S_COPY_EMAIL = 5; $S_COPY_USER = 6; $S_SEP = 7; $S_USER = 8
 $WM_TRAY = 0x8001; $NIN_SELECT = 0x400
 
 $script:pass = 0; $script:fail = 0
@@ -207,10 +213,11 @@ function SetClip([string]$s) {
         try { [Windows.Forms.Clipboard]::SetText($s); return } catch { Start-Sleep -Milliseconds 50 }
     }
 }
-function AddAccount([string]$name, [string]$user, [string]$password) {
+function AddAccount([string]$name, [string]$user, [string]$password, [string]$email = '') {
     Click $main $ID_ADD
     if (-not (WaitFor { Has $main $ID_PASS })) { throw 'add page did not open' }
-    Type-Into $main $ID_NAME $name
+    Type-Into $main $ID_PLATFORM $name
+    if ($email) { Type-Into $main $ID_EMAIL $email }
     Type-Into $main $ID_USER $user
     Type-Into $main $ID_PASS $password
     Click $main $ID_OK
@@ -219,7 +226,7 @@ function AddAccount([string]$name, [string]$user, [string]$password) {
 function VisibleRows([IntPtr]$surface) {
     $out = @()
     for ($i = 0; $i -lt 40; $i++) {
-        $c = RowCtl $surface $i $S_NAME
+        $c = RowCtl $surface $i $S_PLATFORM
         if ($c -eq [IntPtr]::Zero) { break }
         if ([W]::IsWindowVisible($c)) { $out += [W]::Text($c) }
     }
@@ -263,7 +270,7 @@ try {
     Write-Output 'Accounts'
     Click $main $ID_ADD
     Check 'new-account page opens' (WaitFor { Has $main $ID_PASS })
-    Type-Into $main $ID_NAME 'NoPassword'; Click $main $ID_OK
+    Type-Into $main $ID_PLATFORM 'NoPassword'; Click $main $ID_OK
     Check 'account without a password refused' (WaitFor { (Txt $main $ID_ERR) -match 'Enter a password' })
     Type-Into $main $ID_PASS 'typed-secret-value'
     Check 'other processes cannot read a masked field' ((Txt $main $ID_PASS) -ne 'typed-secret-value')
@@ -306,7 +313,7 @@ try {
 
     Write-Output 'Edit never reveals'
     ClickRow $main 2 $S_EDIT
-    Check 'edit page opens with details' (WaitFor { (Has $main $ID_PASS) -and (Txt $main $ID_NAME) -eq 'GitHub' })
+    Check 'edit page opens with details' (WaitFor { (Has $main $ID_PASS) -and (Txt $main $ID_PLATFORM) -eq 'GitHub' })
     Click $main $ID_SHOW
     Check 'Show on edit reveals no stored password' (WaitFor { (Txt $main $ID_SHOW) -eq 'Hide' })
     Check 'password field starts empty' ((Txt $main $ID_PASS) -eq '')
@@ -492,9 +499,9 @@ try {
     foreach ($i in 1..40) { AddAccount ("bulk {0:d2}" -f $i) "user$i" "pw-bulk-$i" }
     $list = Ctl $main $ID_LIST
     $firstBefore = (VisibleRows $main)[0]
-    # Two statics per row, plus the empty-list message. Rows never exceed what the
-    # window can show, however many accounts exist. Row height is 56 at 96 DPI.
-    $rowsNow = ((([W]::Children($list) | Where-Object { [W]::Cls($_) -eq 'Static' }).Count) - 1) / 2
+    # Four statics per row (platform, email, separator, username), plus the empty-list message.
+    # Rows never exceed what the window can show, however many accounts exist. Row height is 56 at 96 DPI.
+    $rowsNow = ((([W]::Children($list) | Where-Object { [W]::Cls($_) -eq 'Static' }).Count) - 1) / 4
     $lr = New-Object W+RECT; [void][W]::GetClientRect($list, [ref]$lr)
     $fits = [int][math]::Floor($lr.B * 96 / [W]::GetDpiForWindow($list) / 56) + 1
     Check "row controls are pooled ($rowsNow rows for a window fitting $fits)" ($rowsNow -le $fits)
@@ -957,6 +964,71 @@ if ($CloseWindow) {
     $exited = $proc.WaitForExit(6000)
     Check 'the app still exits' $exited
     Check 'the password is not left on the clipboard' ($exited -and (Clip) -eq '')
+
+    Write-Output 'Connected accounts: suggestions, duplicates, tags, filters, copy icons'
+    Launch @()
+    [void](WaitFor { Has $main $ID_MASTER } 5000)
+    Type-Into $main $ID_MASTER $NEW_MASTER
+    Click $main $ID_OK
+    if (-not (WaitFor { Has $main $ID_SEARCH } 8000)) { throw 'unlock failed' }
+    Check 'popup has no filter arrow' (-not (Has $popup $ID_FILTER))
+    Check 'popup has no tags button' (-not (Has $popup $ID_TAGS))
+    AddAccount 'ConnSvc' 'connuser' 'pw-conn-1' 'conn@example.test'
+
+    Click $main $ID_ADD
+    if (-not (WaitFor { Has $main $ID_PLATFORM })) { throw 'add page did not open' }
+    Type-Into $main $ID_PLATFORM 'Conn'
+    Check 'suggestion listbox shows for matching platform' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_SUGGEST)) } 2000)
+    PressKey (Ctl $main $ID_PLATFORM) 0x1B <#VK_ESCAPE#>
+    Check 'Esc closes suggestion listbox without leaving Edit' (WaitFor { (-not [W]::IsWindowVisible((Ctl $main $ID_SUGGEST))) -and (Has $main $ID_PLATFORM) } 2000)
+
+    Type-Into $main $ID_PLATFORM 'ConnSvc'
+    Type-Into $main $ID_EMAIL 'conn@example.test'
+    Type-Into $main $ID_PASS 'pw-dup'
+    Click $main $ID_OK
+    Check 'duplicate save shows Open existing button' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_OPEN_EXISTING)) } 2000)
+    Click $main $ID_OPEN_EXISTING
+    Check 'Open existing navigates to existing account' (WaitFor { (Has $main $ID_PLATFORM) -and (Txt $main $ID_EMAIL) -eq 'conn@example.test' } 2000)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    Click $main $ID_TAGS
+    Check 'tags page opens' (WaitFor { Has $main $ID_TAGS_LIST } 2000)
+    Type-Into $main $ID_TAG_NAME 'work'
+    Click $main $ID_TAG_SAVE
+    [void](WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -ge 1 } 2000)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    Click $main $ID_FILTER
+    Check 'filter panel opens' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_FILTER_PLATFORM)) } 2000)
+    Click $main $ID_FILTER_CLEAR
+    Click $main $ID_FILTER
+
+    Type-Into $main $ID_SEARCH 'ConnSvc'
+    [void](WaitFor { (VisibleRows $main).Count -eq 1 })
+    ClickRow $main 0 $S_COPY_EMAIL
+    Check 'copy email icon writes email to clipboard' (WaitFor { (Clip) -eq 'conn@example.test' } 2000)
+    ClickRow $main 0 $S_COPY_USER
+    Check 'copy username icon writes username to clipboard' (WaitFor { (Clip) -eq 'connuser' } 2000)
+    [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$proc.WaitForExit(6000)
+
+    Write-Output 'Invalid vault screen'
+    $BAD_VAULT = Join-Path $WORK 'bad-vault.db'
+    [IO.File]::WriteAllText($BAD_VAULT, 'not a sqlite database')
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList @('--vault', "`"$BAD_VAULT`"", '--tray') -PassThru
+    if (-not (WaitFor { (Windows).Count -ge 2 })) { throw 'invalid vault windows did not appear' }
+    $tops = Windows
+    $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
+    $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
+    Check 'invalid vault screen shows even with --tray' (WaitFor { (Has $main $ID_START_FRESH) -and (Has $main $ID_LEAVE) -and [W]::IsWindowVisible($main) } 3000)
+    Click $main $ID_START_FRESH
+    Check 'Start fresh goes to setup' (WaitFor { Has $main $ID_CONFIRM } 3000)
+    $moved = @(Get-ChildItem $WORK -Filter 'bad-vault.db.invalid-*')
+    Check 'Start fresh sets aside invalid file' ($moved.Count -eq 1)
+    [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$proc.WaitForExit(6000)
 }
 catch {
     $script:fail++

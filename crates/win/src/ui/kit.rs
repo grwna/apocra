@@ -5,7 +5,7 @@
 //! null handle makes a call fail harmlessly rather than touch invalid memory.
 //! Pointers passed are to locals or NUL-terminated buffers that outlive the call.
 
-use apocra::{SecretBuf, ThemeChoice};
+use apocra::{SecretBuf, Tag, TagId, ThemeChoice};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -23,6 +23,10 @@ use zeroize::{Zeroize, Zeroizing};
 pub use windows_sys::Win32::System::SystemServices::{
     SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX,
 };
+
+pub const ICON_COPY: &str = "\u{E8C8}";
+pub const ICON_CHECK: &str = "\u{E73E}";
+pub const ICON_CHEVRON_DOWN: &str = "\u{E70D}";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -579,6 +583,7 @@ pub enum Style {
     PanelMuted,
     PanelStrong,
     PanelSmall,
+    IconActive,
 }
 
 impl Style {
@@ -606,6 +611,7 @@ impl Style {
             20 => Style::PanelMuted,
             21 => Style::PanelStrong,
             22 => Style::PanelSmall,
+            23 => Style::IconActive,
             _ => Style::Body,
         }
     }
@@ -640,6 +646,7 @@ pub struct Fonts {
     pub button: HFONT,
     pub small: HFONT,
     pub mono: HFONT,
+    pub icon: HFONT,
 }
 
 fn create_font(face: &str, px: i32, weight: u32, dpi: i32) -> HFONT {
@@ -673,6 +680,7 @@ impl Fonts {
             button: create_font("Inter", 13, FW_SEMIBOLD, dpi),
             small: create_font("Inter", 12, FW_NORMAL, dpi),
             mono: create_font("JetBrains Mono", 13, FW_NORMAL, dpi),
+            icon: create_font("Segoe MDL2 Assets", 13, FW_NORMAL, dpi),
         }
     }
 
@@ -682,6 +690,7 @@ impl Fonts {
             Style::Section => self.section,
             Style::Muted | Style::PanelMuted => self.secondary,
             Style::Small | Style::PanelSmall => self.small,
+            Style::Icon | Style::IconActive => self.icon,
             Style::Strong
             | Style::PanelStrong
             | Style::Primary
@@ -689,7 +698,6 @@ impl Fonts {
             | Style::Outline
             | Style::Danger
             | Style::DangerSolid
-            | Style::Icon
             | Style::NavActive
             | Style::SegmentActive => self.button,
             Style::Body
@@ -713,6 +721,7 @@ impl Drop for Fonts {
             DeleteObject(self.button);
             DeleteObject(self.small);
             DeleteObject(self.mono);
+            DeleteObject(self.icon);
         }
     }
 }
@@ -907,17 +916,18 @@ pub fn draw_button(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
         ),
         Style::Danger => (theme.panel_brush(), theme.border_pen(), theme.danger),
 
-        Style::Outline | Style::Icon if disabled => {
+        Style::Outline | Style::Icon | Style::IconActive if disabled => {
             (theme.panel_brush(), theme.border_pen(), theme.muted)
         }
-        Style::Outline | Style::Icon if pressed => {
+        Style::Outline | Style::Icon | Style::IconActive if pressed => {
             (theme.selected_brush(), theme.border_pen(), theme.text)
         }
-        Style::Outline | Style::Icon if hovered => {
+        Style::Outline | Style::Icon | Style::IconActive if hovered => {
             (theme.control_hover_brush(), theme.border_pen(), theme.text)
         }
         Style::Outline => (theme.page_brush(), theme.border_pen(), theme.text),
-        Style::Icon => (theme.panel_brush(), theme.border_pen(), theme.text),
+        Style::Icon => (theme.panel_brush(), theme.border_pen(), theme.muted),
+        Style::IconActive => (theme.selected_brush(), theme.accent_pen(), theme.text),
 
         _ if disabled => (theme.input_brush(), theme.border_pen(), theme.muted),
         _ if pressed => (theme.selected_brush(), theme.border_pen(), theme.text),
@@ -951,12 +961,14 @@ pub fn draw_button(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
             } else if hovered {
                 theme.control_hover_brush()
             } else {
-                theme.bar_brush()
+                theme.panel_brush()
             };
             FillRect(dc, &area, bg);
             if focused && !disabled {
                 frame_rect_pen(dc, &area, theme.accent_pen());
             }
+        } else if style == Style::IconActive {
+            flat_rect(dc, &area, theme.selected_brush(), theme.accent_pen());
         } else {
             flat_rect(dc, &area, fill_brush, border_pen);
         }
@@ -1341,4 +1353,66 @@ pub fn subclass_combo(hwnd: HWND) {
     unsafe {
         SetWindowSubclass(hwnd, Some(combo_subclass_proc), 1, 0);
     }
+}
+
+/// Shows a checkable popup menu of tags anchored below `anchor`.
+/// Returns the toggled tag's id, or `None` if dismissed or no tags exist.
+pub fn show_tag_menu(owner: HWND, anchor: HWND, tags: &[Tag], selected: &[TagId]) -> Option<TagId> {
+    if tags.is_empty() {
+        return None;
+    }
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return None;
+    }
+    for (idx, tag) in tags.iter().enumerate() {
+        let mut flags = MF_STRING;
+        if selected.contains(&tag.id) {
+            flags |= MF_CHECKED;
+        } else {
+            flags |= MF_UNCHECKED;
+        }
+        unsafe { AppendMenuW(menu, flags, idx + 1, wide(&tag.name).as_ptr()) };
+    }
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetWindowRect(anchor, &mut rc) };
+    let cmd = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+            rc.left,
+            rc.bottom,
+            0,
+            owner,
+            null(),
+        )
+    };
+    unsafe { DestroyMenu(menu) };
+    if cmd > 0 {
+        tags.get((cmd - 1) as usize).map(|t| t.id)
+    } else {
+        None
+    }
+}
+
+/// Measures the pixel width of `text` drawn with `font` on `hwnd`.
+pub fn measure_str_width(hwnd: HWND, text: &str, f: HFONT) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let units = wide(text);
+    let mut size = SIZE { cx: 0, cy: 0 };
+    unsafe {
+        let dc = GetDC(hwnd);
+        let old = SelectObject(dc, f);
+        GetTextExtentPoint32W(dc, units.as_ptr(), (units.len() - 1) as i32, &mut size);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+    }
+    size.cx
 }

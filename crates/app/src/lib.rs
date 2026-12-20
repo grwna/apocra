@@ -9,7 +9,7 @@ pub mod presets;
 pub mod text;
 
 pub use apocra;
-pub use controller::{Controller, CopyOutcome, SettingChange, TimerEffect, UiPrefChange};
+pub use controller::{Controller, CopyKind, CopyOutcome, SettingChange, TimerEffect, UiPrefChange};
 pub use options::{Options, resolve_default_vault};
 pub use page::{BackAction, Page, SettingsSection};
 pub use platform::{

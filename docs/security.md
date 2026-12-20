@@ -46,8 +46,11 @@ inside it also opens current data.
 
 ## What is visible without the password
 
-The number of accounts, ciphertext lengths (and so password and name lengths),
-random ids, the KDF costs and salt, and the theme and X-button preferences.
+The number of accounts and deleted accounts, ciphertext lengths (and so
+password, platform, email and username lengths, which can hint at shared values
+by equal length), the tag registry's total size, random ids, the KDF costs and
+salt, and the theme and X-button preferences. Account tag counts are hidden by
+fixed 161-byte padding.
 
 ## Secret handling in code
 
@@ -57,8 +60,14 @@ random ids, the KDF costs and salt, and the theme and X-button preferences.
 | Master password read out | `SecretBuf` | on drop |
 | Wrapping and vault keys | `SecretBuf` | on drop; vault key on lock |
 | Decrypted password | `SecretBuf` (cache) | expiry, replacement, edit, delete, settings change, lock |
-| Account names and usernames | `Zeroizing<String>` | on drop |
-| Clipboard copy | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+| Platforms, emails, usernames, tag names | `Zeroizing<String>` | on drop |
+| Clipboard copy (password, email, username) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+
+Email and username copy actions use the same history/cloud exclusion markers and
+auto-clear timer as passwords, without touching the password cache. Suggestion
+and filter controls put additional unwiped copies of platforms and emails in
+native controls. **Start fresh** requires no password, but only renames the
+invalid file (and its journal) aside; it never deletes data.
 
 Native edit controls, Windows' clipboard and strings handed to Win32 are outside
 the guarantee.

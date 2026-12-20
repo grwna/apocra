@@ -119,10 +119,11 @@ Only for things that reveal nothing and are harmless if tampered with.
 
 1. An unused `ID_*` in `crates/win/src/ui/pages.rs` (see [ui.md](knowledge-base/ui.md)
    for the ranges).
-2. Create it in `build` with `self.button`, `field`, `combo` or `label`.
+2. Create it in `build` with `self.button`, `field`, `dropdown_combo` or `label`.
 3. Place it: a `Slot` in `layout`, or `layout_list`.
-4. Handle it in `on_click` and add a fixed label to `button_name`. Edit-control
-   notifications are handled under `WM_COMMAND` in `crates/win/src/ui/app.rs`.
+4. Handle it in `on_click` and add a fixed label to `button_name`.
+5. In `crates/win/src/ui/app.rs`, remember that `CBN_SELCHANGE` and
+   `LBN_SELCHANGE` share numeric code `1`, so always route strictly by control ID.
 
 ### Add a column to accounts, or other schema change
 

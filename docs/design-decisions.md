@@ -110,6 +110,24 @@ sections from resetting stored values. **Cost:** extra Win32 non-client and
 owner-draw code, and GDI fallback fonts until Inter/JetBrains Mono `.ttf` files
 are bundled.
 
+### Connected accounts decisions
+- **Per-account platforms and emails (no separate tables):** gives connected
+  suggestions and bulk rename without extra management screens.
+- **Tag registry with IDs:** tags persist when unused and renaming rewrites one
+  registry entry rather than every account.
+- **Random revisions per field now (schema v2):** avoids another format change
+  once vaults hold real passwords.
+- **Duplicate key (platform + email, or platform + username when neither has an
+  email):** usernames can repeat on some services; without an email, username
+  distinguishes accounts. Passwords are never compared.
+- **No migration from version 1:** no users yet.
+- **Invalid file renamed, never deleted:** `--vault` may point at an unrelated
+  or recoverable file.
+- **Custom `EDIT` + `LISTBOX` suggestions:** native editable combos overwrite
+  typed text when repopulated.
+- **Checkable popup menu for tags:** a multi-select list does not fit the edit
+  page at minimum window size.
+
 ### Pages are destroyed and rebuilt
 No stale state, and secret fields are wiped on the way out. **Cost:** input is
 lost on navigation, and clicks must be deferred (`WM_APP_CLICK`) because handling

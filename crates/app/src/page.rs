@@ -36,8 +36,13 @@ pub enum Page {
     List,
     /// `None` is a new account.
     Edit(Option<AccountId>),
+    Tags,
     Settings(SettingsSection),
     ChangeMaster,
+    /// Shown at startup when the vault file is invalid or from a newer version.
+    Invalid {
+        newer: bool,
+    },
 }
 
 /// What the Back action (Esc or Cancel/Done) should do on a given page.
@@ -58,12 +63,15 @@ impl Page {
             Page::List => "account list",
             Page::Edit(None) => "new account",
             Page::Edit(Some(_)) => "edit account",
+            Page::Tags => "tags",
             Page::Settings(section) => match section {
                 SettingsSection::General => "settings (general)",
                 SettingsSection::Security => "settings (security)",
                 SettingsSection::Appearance => "settings (appearance)",
             },
             Page::ChangeMaster => "change master password",
+            Page::Invalid { newer: true } => "newer vault",
+            Page::Invalid { newer: false } => "invalid vault",
         }
     }
 
@@ -74,14 +82,14 @@ impl Page {
             Page::Unlock => "Unlock",
             Page::Edit(_) => "Save",
             Page::ChangeMaster => "Change password",
-            Page::List | Page::Settings(_) => "Enter",
+            Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => "Enter",
         }
     }
 
     /// Decides what navigating back does from this page.
     pub fn back(self, is_popup: bool, has_search: bool) -> BackAction {
         match self {
-            Page::Edit(_) | Page::Settings(_) => BackAction::Goto(Page::List),
+            Page::Edit(_) | Page::Tags | Page::Settings(_) => BackAction::Goto(Page::List),
             Page::ChangeMaster => BackAction::Goto(Page::Settings(SettingsSection::Security)),
             _ if is_popup => BackAction::HidePopup,
             Page::List if has_search => BackAction::ClearSearch,

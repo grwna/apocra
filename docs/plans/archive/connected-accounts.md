@@ -1,7 +1,7 @@
 # Connected accounts: platform, email, tags, filters and invalid-vault handling
 
-Status: agreed. Order: see the [roadmap](roadmap.md). The later
-[profiles](profiles.md) plan changes the invalid-vault screen's **Leave** action;
+Status: done (end-to-end run awaits user). Order: see the [roadmap](../roadmap.md). The later
+[profiles](../profiles.md) plan changes the invalid-vault screen's **Leave** action;
 build this plan as written.
 
 > **Implementing agent: updating the docs is part of this task.** Follow

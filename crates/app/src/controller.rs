@@ -1,20 +1,38 @@
 //! Platform-independent application controller owning the [`Vault`].
 
-use crate::filter::filter_accounts;
+use crate::filter::{filter_accounts, filter_accounts_with};
 use crate::platform::{
     CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, Timer,
 };
-use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_status};
+use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_what_status};
 use apocra::observe::{self, Event};
 use apocra::vault::{UnlockRequest, VaultKey};
 use apocra::{
-    Account, AccountId, CloseAction, Error, Result as CoreResult, Settings, ThemeChoice, UiPrefs,
-    Vault,
+    Account, AccountDraft, AccountId, CloseAction, Error, Field, Filter, Rename,
+    Result as CoreResult, Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
 };
 use std::path::Path;
 use std::time::Duration;
 
-/// Result of attempting to copy an account's password.
+/// Which account value is copied to the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyKind {
+    Password,
+    Email,
+    Username,
+}
+
+impl CopyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CopyKind::Password => "Password",
+            CopyKind::Email => "Email",
+            CopyKind::Username => "Username",
+        }
+    }
+}
+
+/// Result of attempting to copy an account's password, email or username.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopyOutcome {
     Copied { status: String },
@@ -120,6 +138,49 @@ impl Controller {
         filter_accounts(self.accounts(), query)
     }
 
+    pub fn filter_accounts_with(&self, filter: &Filter) -> Vec<AccountId> {
+        filter_accounts_with(self.accounts(), filter)
+    }
+
+    pub fn platforms(&self) -> Vec<String> {
+        self.vault.as_ref().map_or_else(Vec::new, Vault::platforms)
+    }
+
+    pub fn emails(&self) -> Vec<String> {
+        self.vault.as_ref().map_or_else(Vec::new, Vault::emails)
+    }
+
+    pub fn tags(&self) -> &[Tag] {
+        self.vault.as_ref().map_or(&[], Vault::tags)
+    }
+
+    pub fn others_sharing(&self, id: &AccountId, field: Field) -> usize {
+        self.vault
+            .as_ref()
+            .map_or(0, |v| v.others_sharing(id, field))
+    }
+
+    pub fn add_tag(&mut self, name: &str) -> Result<TagId, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Err(Error::Locked.to_string());
+        };
+        vault.add_tag(name).map_err(|e| e.to_string())
+    }
+
+    pub fn rename_tag(&mut self, id: &TagId, name: &str) -> Result<(), String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Err(Error::Locked.to_string());
+        };
+        vault.rename_tag(id, name).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_tag(&mut self, id: &TagId) -> Result<(), String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Err(Error::Locked.to_string());
+        };
+        vault.delete_tag(id).map_err(|e| e.to_string())
+    }
+
     pub fn unlock_request(&self) -> Option<UnlockRequest> {
         self.vault.as_ref().map(Vault::unlock_request)
     }
@@ -214,12 +275,44 @@ impl Controller {
     /// Decrypts (or hits cache) and copies the account's password, arming the
     /// cache, clipboard-clear and button-feedback timers.
     pub fn copy_password(&mut self, platform: &dyn Platform, account: &AccountId) -> CopyOutcome {
+        self.copy_field(platform, account, CopyKind::Password)
+    }
+
+    /// Copies the account's email without disturbing the plaintext password cache.
+    pub fn copy_email(&mut self, platform: &dyn Platform, account: &AccountId) -> CopyOutcome {
+        self.copy_field(platform, account, CopyKind::Email)
+    }
+
+    /// Copies the account's username without disturbing the plaintext password cache.
+    pub fn copy_username(&mut self, platform: &dyn Platform, account: &AccountId) -> CopyOutcome {
+        self.copy_field(platform, account, CopyKind::Username)
+    }
+
+    /// Copies an account value. Only [`CopyKind::Password`] touches the
+    /// plaintext password cache; all kinds arm clipboard clearing and feedback.
+    pub fn copy_field(
+        &mut self,
+        platform: &dyn Platform,
+        account: &AccountId,
+        kind: CopyKind,
+    ) -> CopyOutcome {
         let now = platform.now_ms();
         let outcome = {
             let Some(vault) = self.vault.as_mut() else {
                 return CopyOutcome::NoVault;
             };
-            vault.with_password(account, now, |plain| platform.copy_secret(plain))
+            match kind {
+                CopyKind::Password => vault
+                    .with_password(account, now, |plain| platform.copy_value("password", plain)),
+                CopyKind::Email => match vault.account(account) {
+                    Some(acct) => Ok(platform.copy_value("email", acct.email.as_bytes())),
+                    None => Err(Error::NotFound),
+                },
+                CopyKind::Username => match vault.account(account) {
+                    Some(acct) => Ok(platform.copy_value("username", acct.username.as_bytes())),
+                    None => Err(Error::NotFound),
+                },
+            }
         };
         match outcome {
             Ok(Ok(())) => self.clip_pending = true,
@@ -233,7 +326,7 @@ impl Controller {
                 };
             }
             Err(e) => {
-                report_failure("reading the password", &e);
+                report_failure("reading the account value", &e);
                 return CopyOutcome::Failed {
                     message: e.to_string(),
                 };
@@ -248,9 +341,11 @@ impl Controller {
                     .map_or(0, |s| s.clipboard_clear_secs),
             )
         };
-        match deadline {
-            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
-            None => platform.cancel_timer(Timer::Cache),
+        if kind == CopyKind::Password {
+            match deadline {
+                Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
+                None => platform.cancel_timer(Timer::Cache),
+            }
         }
         if clear_secs > 0 {
             Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
@@ -260,7 +355,7 @@ impl Controller {
         Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
 
         CopyOutcome::Copied {
-            status: copied_status(clear_secs),
+            status: copied_what_status(kind.label(), clear_secs),
         }
     }
 
@@ -336,25 +431,21 @@ impl Controller {
     pub fn save_account(
         &mut self,
         account: Option<AccountId>,
-        name: &str,
-        username: &str,
-        password: &[u8],
-    ) -> Result<bool, String> {
+        draft: AccountDraft<'_>,
+        rename: Rename,
+    ) -> Result<bool, Error> {
         let Some(vault) = self.vault.as_mut() else {
             return Ok(false);
         };
         let result = match account {
-            None => vault.add_account(name, username, password).map(|_| ()),
-            Some(id) => {
-                let new_password = (!password.is_empty()).then_some(password);
-                vault.update_account(&id, name, username, new_password)
-            }
+            None => vault.add_account(draft).map(|_| ()),
+            Some(id) => vault.update_account(&id, draft, rename),
         };
         match result {
             Ok(()) => Ok(true),
             Err(e) => {
                 report_failure("saving the account", &e);
-                Err(e.to_string())
+                Err(e)
             }
         }
     }

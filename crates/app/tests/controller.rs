@@ -1,4 +1,4 @@
-use apocra::{CloseAction, Settings, ThemeChoice, UiPrefs, Vault};
+use apocra::{AccountDraft, CloseAction, Filter, Rename, Settings, ThemeChoice, UiPrefs, Vault};
 use apocra_app::filter::{RowButton, empty_list_message, filter_accounts};
 use apocra_app::presets::{
     CACHE_PRESETS, CLIP_PRESETS, CLOSE_PRESETS, LOCK_PRESETS, THEME_PRESETS, close_action_from_id,
@@ -6,9 +6,9 @@ use apocra_app::presets::{
 };
 use apocra_app::text::{ERR_PASSWORDS_MISMATCH, copied_status, delete_confirm_message};
 use apocra_app::{
-    BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyOutcome, FEEDBACK_MS, Options, Page,
-    Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange, SettingsSection, Timer, TimerEffect,
-    UiPrefChange,
+    BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyKind, CopyOutcome, FEEDBACK_MS,
+    Options, Page, Platform, SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange, SettingsSection, Timer,
+    TimerEffect, UiPrefChange,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -114,6 +114,28 @@ fn make_controller(dir: &TempDir, p: &FakePlatform) -> Controller {
     ctrl
 }
 
+fn add(
+    ctrl: &mut Controller,
+    platform: &str,
+    email: &str,
+    username: &str,
+    password: &[u8],
+    tags: &[&str],
+) {
+    ctrl.save_account(
+        None,
+        AccountDraft {
+            platform,
+            email,
+            username,
+            password: Some(password),
+            tags,
+        },
+        Rename::default(),
+    )
+    .expect("add account");
+}
+
 #[test]
 fn auto_lock_arms_postpones_and_locks_on_deadline() {
     let dir = TempDir::new();
@@ -173,8 +195,7 @@ fn copy_password_arms_timers_and_feedback_respects_pending_clear() {
     let dir = TempDir::new();
     let p = FakePlatform::new(5_000);
     let mut ctrl = make_controller(&dir, &p);
-    ctrl.save_account(None, "GitHub", "octocat", b"s3cr3t")
-        .expect("add account");
+    add(&mut ctrl, "GitHub", "", "octocat", b"s3cr3t", &[]);
     let id = ctrl.accounts()[0].id;
 
     let outcome = ctrl.copy_password(&p, &id);
@@ -222,8 +243,7 @@ fn copy_password_with_clear_never_drops_status_on_feedback_expiry() {
         &p,
     )
     .expect("set settings");
-    ctrl.save_account(None, "Mail", "me@example.com", b"pw")
-        .expect("add");
+    add(&mut ctrl, "Mail", "me@example.com", "", b"pw", &[]);
     let id = ctrl.accounts()[0].id;
 
     assert_eq!(
@@ -245,7 +265,7 @@ fn copy_password_failure_does_not_arm_timers_or_mark_pending() {
     let dir = TempDir::new();
     let p = FakePlatform::new(1_000);
     let mut ctrl = make_controller(&dir, &p);
-    ctrl.save_account(None, "Bank", "", b"pw").expect("add");
+    add(&mut ctrl, "Bank", "", "", b"pw", &[]);
     let id = ctrl.accounts()[0].id;
 
     p.copy_result.set(Err("Clipboard busy"));
@@ -266,7 +286,7 @@ fn clipboard_busy_retries_and_shutdown_bounds_attempts() {
     let dir = TempDir::new();
     let p = FakePlatform::new(1_000);
     let mut ctrl = make_controller(&dir, &p);
-    ctrl.save_account(None, "Site", "", b"pw").expect("add");
+    add(&mut ctrl, "Site", "", "", b"pw", &[]);
     let id = ctrl.accounts()[0].id;
     ctrl.copy_password(&p, &id);
 
@@ -293,7 +313,7 @@ fn cache_timer_purges_and_rearms_when_not_yet_expired() {
     let dir = TempDir::new();
     let p = FakePlatform::new(1_000);
     let mut ctrl = make_controller(&dir, &p);
-    ctrl.save_account(None, "Site", "", b"pw").expect("add");
+    add(&mut ctrl, "Site", "", "", b"pw", &[]);
     let id = ctrl.accounts()[0].id;
     ctrl.copy_password(&p, &id);
 
@@ -313,7 +333,7 @@ fn lock_tears_down_timers_clipboard_and_is_idempotent() {
     let dir = TempDir::new();
     let p = FakePlatform::new(1_000);
     let mut ctrl = make_controller(&dir, &p);
-    ctrl.save_account(None, "Site", "", b"pw").expect("add");
+    add(&mut ctrl, "Site", "", "", b"pw", &[]);
     let id = ctrl.accounts()[0].id;
     ctrl.copy_password(&p, &id);
     p.clear_log();
@@ -337,11 +357,16 @@ fn search_filtering_matches_name_and_username_case_insensitively() {
     let dir = TempDir::new();
     let p = FakePlatform::new(0);
     let mut ctrl = make_controller(&dir, &p);
-    ctrl.save_account(None, "GitHub", "Alice@Example.com", b"pw1")
-        .expect("add 1");
-    ctrl.save_account(None, "GitLab", "bob", b"pw2")
-        .expect("add 2");
-    ctrl.save_account(None, "Notes", "", b"pw3").expect("add 3");
+    add(
+        &mut ctrl,
+        "GitHub",
+        "alice@example.com",
+        "ali",
+        b"pw1",
+        &["work"],
+    );
+    add(&mut ctrl, "GitLab", "", "bob", b"pw2", &["personal"]);
+    add(&mut ctrl, "Notes", "", "", b"pw3", &[]);
 
     let all = ctrl.accounts();
     assert_eq!(filter_accounts(all, "").len(), 3);
@@ -351,6 +376,20 @@ fn search_filtering_matches_name_and_username_case_insensitively() {
     assert_eq!(filter_accounts(all, "missing").len(), 0);
     assert_eq!(empty_list_message(false), "No accounts yet.");
     assert_eq!(empty_list_message(true), "No matching accounts.");
+
+    let work_id = ctrl
+        .tags()
+        .iter()
+        .find(|t| t.name.as_str() == "work")
+        .unwrap()
+        .id;
+    let filtered = ctrl.filter_accounts_with(&Filter {
+        text: "git".to_owned(),
+        platform: Some("github".to_owned()),
+        email: Some("ALICE@EXAMPLE.COM".to_owned()),
+        tags: vec![work_id],
+    });
+    assert_eq!(filtered.len(), 1);
 }
 
 #[test]
@@ -370,15 +409,25 @@ fn form_validation_and_actions_match_expected_messages() {
     assert!(ctrl.has_vault());
     assert!(!ctrl.is_locked());
 
-    assert_eq!(ctrl.save_account(None, "Acme", "user", b"pw1"), Ok(true));
+    add(&mut ctrl, "Acme", "user@acme.test", "user", b"pw1", &[]);
     let id = ctrl.accounts()[0].id;
 
     // Blank password on edit keeps the existing password.
-    assert_eq!(
-        ctrl.save_account(Some(id), "Acme Renamed", "user2", b""),
-        Ok(true)
+    assert!(
+        ctrl.save_account(
+            Some(id),
+            AccountDraft {
+                platform: "Acme Renamed",
+                email: "user@acme.test",
+                username: "user2",
+                password: None,
+                tags: &[],
+            },
+            Rename::default(),
+        )
+        .unwrap()
     );
-    assert_eq!(ctrl.account(&id).unwrap().name.as_str(), "Acme Renamed");
+    assert_eq!(ctrl.account(&id).unwrap().platform.as_str(), "Acme Renamed");
     assert_eq!(ctrl.account(&id).unwrap().username.as_str(), "user2");
     let copied = ctrl.copy_password(&p, &id);
     assert!(matches!(copied, CopyOutcome::Copied { .. }));
@@ -416,6 +465,14 @@ fn page_navigation_and_labels() {
         Page::Edit(None).back(false, false),
         BackAction::Goto(Page::List)
     );
+    assert_eq!(Page::Tags.back(false, false), BackAction::Goto(Page::List));
+    assert_eq!(
+        Page::Invalid { newer: false }.back(false, false),
+        BackAction::None
+    );
+    assert_eq!(Page::Invalid { newer: false }.name(), "invalid vault");
+    assert_eq!(Page::Invalid { newer: true }.name(), "newer vault");
+    assert_eq!(Page::Tags.name(), "tags");
     assert_eq!(
         Page::Settings(SettingsSection::General).back(false, false),
         BackAction::Goto(Page::List)
@@ -576,4 +633,55 @@ fn options_parsing_handles_flags_and_defaults() {
     assert!(parsed.vault.is_absolute());
     assert!(parsed.log_file.as_ref().unwrap().ends_with("out.log"));
     assert!(parsed.log_file.as_ref().unwrap().is_absolute());
+}
+
+#[test]
+fn copy_email_and_username_do_not_disturb_password_cache() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    add(&mut ctrl, "GitHub", "alice@x.com", "ali", b"s3cr3t", &[]);
+    let id = ctrl.accounts()[0].id;
+
+    // Warm password cache: Timer::Cache armed for 5 s from t = 1_000.
+    assert!(matches!(
+        ctrl.copy_password(&p, &id),
+        CopyOutcome::Copied { .. }
+    ));
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+
+    // Advance clock and copy email; Cache timer must stay untouched.
+    p.advance(2_000);
+    let email_outcome = ctrl.copy_field(&p, &id, CopyKind::Email);
+    assert_eq!(
+        email_outcome,
+        CopyOutcome::Copied {
+            status: "Email copied. Clipboard clears in 30 s.".to_owned(),
+        }
+    );
+    assert_eq!(
+        p.copied.borrow().last().map(Vec::as_slice),
+        Some(b"alice@x.com".as_slice())
+    );
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+    assert_eq!(p.timer(Timer::Clipboard), Some(Duration::from_secs(30)));
+    assert_eq!(
+        p.timer(Timer::Feedback),
+        Some(Duration::from_millis(FEEDBACK_MS))
+    );
+    assert!(ctrl.is_clip_pending());
+
+    // Copy username; Cache timer still untouched.
+    let user_outcome = ctrl.copy_username(&p, &id);
+    assert_eq!(
+        user_outcome,
+        CopyOutcome::Copied {
+            status: "Username copied. Clipboard clears in 30 s.".to_owned(),
+        }
+    );
+    assert_eq!(
+        p.copied.borrow().last().map(Vec::as_slice),
+        Some(b"ali".as_slice())
+    );
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
 }

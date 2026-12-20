@@ -45,7 +45,8 @@ security-relevant code be tested on Linux.
 
 | Module | Responsibility |
 |---|---|
-| `vault` | The encrypted store and unlocked session: schema, key hierarchy, account CRUD, plaintext cache, settings. The only public way to reach data. |
+| `vault` | The encrypted store and unlocked session: schema v2, key hierarchy, account/tag CRUD, duplicate checks, rename scopes, change tracking, `set_aside`, plaintext cache, settings. |
+| `query` | Portable `normalise`, `suggest`, and `Filter` for search, suggestions and facets. |
 | `crypto` | Argon2id and XChaCha20-Poly1305, KDF parameter bounds, randomness. No knowledge of accounts or files. |
 | `secret` | `SecretBuf`: a page-locked (on Windows), wiped buffer that never prints its contents. |
 | `settings` | `Settings` (encrypted) and `UiPrefs` (plaintext) with their byte encodings. |
@@ -70,9 +71,10 @@ security-relevant code be tested on Linux.
 |---|---|
 | `app` | Process startup, global `App` state (`RefCell<Controller>`), `WinPlatform`, the two windows (`Surface`), window procedure, message loop, timer dispatch. |
 | `pages` | What each page contains, its layout, and wiring controls to `Controller`. |
-| `list` | The virtualised account list: a small pool of real controls rebound on scroll. |
-| `kit` | Safe wrappers over Win32, theme, fonts, DPI scaling, owner-drawn buttons. |
-| `clipboard` | Writing a password with history/cloud exclusion markers, and clearing it (`Cleared`). |
+| `suggest` | Overlay listbox for Platform and Email suggestions on the Edit page. |
+| `list` | The virtualised two-line account list and facet filter state. |
+| `kit` | Safe wrappers over Win32, theme, fonts, DPI scaling, checkable tag menu, owner-drawn buttons. |
+| `clipboard` | Writing a password, email or username with history/cloud exclusion markers, and clearing it (`Cleared`). |
 | `tray` | Notification-area icon and its menu. |
 | `options` | Supplies Windows' `%APPDATA%\Latchkey\vault.db` default to `latchkey_app::Options`. |
 | `debug_console` | Opens the debug terminal and installs the log sink. |
@@ -107,17 +109,19 @@ per vault. A second launch asks the first to show its window, then exits.
 
 ## Data model
 
-One SQLite file holds a `meta` key/value table and an `accounts` table. Account
-names, usernames, passwords and security settings are encrypted individually.
-Exact schema and encodings: [data-format.md](knowledge-base/data-format.md).
+One SQLite file (schema version 2) holds `meta`, `accounts`, `deleted`, and
+placeholder `secrets` / `deleted_secrets` tables. Platform, email, username,
+password, tags, change history, tag registry, `key_history`, and security
+settings are encrypted individually. Exact schema and encodings:
+[data-format.md](knowledge-base/data-format.md).
 
 ```
 master password ──Argon2id(salt)──▶ wrapping key ──unwraps──▶ vault key ──encrypts──▶ each field
 ```
 
-While unlocked, memory holds the vault key, every account's decrypted name and
-username (for listing and search), the settings, and at most one cached password.
-Passwords are decrypted only when copied.
+While unlocked, memory holds the vault key, every account's decrypted platform,
+email, username and tag ids, the tag registry, the settings, and at most one
+cached password. Passwords are decrypted only when copied.
 
 ## Main flows
 
@@ -151,7 +155,8 @@ Worth knowing before designing around it:
 
 - No networking of any kind, so no sync, accounts or telemetry.
 - No import or export.
-- No schema migration: a vault with any other `user_version` is refused.
-- Rows carry no timestamps, revision numbers or deletion markers. Deletes are
-  real deletes.
+- No schema migration: version 1 vaults are set aside via the invalid-vault
+  screen instead of migrated; newer versions show a Leave-only screen.
+- Schema v2 records per-field random revisions and deletion tombstones, but
+  merging between copies and reloading on external changes do not exist yet.
 - No background service; everything stops when the process exits.

@@ -12,7 +12,14 @@
 
 ## UI
 
-- Holding `app().vault.borrow_mut()` across a message box, `goto`, `SetFocus` or
+- **`CBN_SELCHANGE` and `LBN_SELCHANGE` share numeric value `1`.** Route
+  `WM_COMMAND` notifications strictly by control ID: save Settings only for the
+  three settings combo IDs (`ID_AUTOLOCK`, `ID_CACHE`, `ID_CLIPCLEAR`), filter
+  combos for `80`/`81`, and `LBN_SELCHANGE` for `ID_SUGGEST` (61) and
+  `ID_TAGS_LIST` (100).
+- `set_aside` must move `<file>-journal` alongside `<file>` or SQLite can
+  replay the old journal into a newly created vault.
+- Holding `app().ctrl.borrow_mut()` across a message box, `goto`, `SetFocus` or
   `set_text` can re-enter the window procedure and panic the `RefCell`.
 - Handle button actions from `WM_APP_CLICK`, not `WM_COMMAND`: the action usually
   destroys the button.
@@ -42,8 +49,8 @@
 
 ## End-to-end test
 
-- Control ids, message numbers, row height (56) and some UI strings and log lines
-  are duplicated in `e2e.ps1`.
+- Control ids, message numbers, row height (56), static count per row (4), and
+  some UI strings and log lines are duplicated in `e2e.ps1`.
 - Sections depend on state left by earlier ones.
 - PowerShell variables are case insensitive, hence the `$ID_`/`$S_` prefixes.
 - Real input to the test's windows postpones auto-lock and fails that section.
@@ -56,8 +63,9 @@ Facts about today's design that any sync feature would have to deal with:
   interchangeable.
 - A master password change rewrites only `salt`, `kdf` and `wrapped_key`; copies
   then open with different passwords while sharing a key.
-- No timestamps, revisions or tombstones, so two copies cannot be merged reliably
-  and a delete cannot be told from a row never seen.
+- Per-field random revisions and deletion tombstones now exist (schema v2,
+  including deleted tags in `meta.tags`), but merging and reloading on external
+  changes do not.
 - Rollback of rows or files is not detected.
 - The unlocked account list is loaded once; changes made to the file by someone
   else are not picked up until the next unlock.

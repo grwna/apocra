@@ -10,8 +10,8 @@
 //! * a [`Blob`], a summary of bytes as stored in the database, which only this
 //!   crate can create and only from data already on disk in the clear.
 //!
-//! Account names and usernames are absent too: they are encrypted at rest, and a
-//! terminal's scrollback is not.
+//! Account names, platforms, emails, usernames and tag names are absent too:
+//! they are encrypted at rest, and a terminal's scrollback is not.
 //!
 //! Adding a `String` or `Vec<u8>` field here would undo this. Don't.
 
@@ -172,6 +172,10 @@ pub enum Event {
     VaultOpened {
         prefs: UiPrefs,
     },
+    VaultRejected {
+        reason: &'static str,
+    },
+    VaultSetAside,
     Unlocked {
         accounts: usize,
         damaged: usize,
@@ -245,6 +249,7 @@ pub enum Event {
 
     // The clipboard.
     ClipboardWritten {
+        what: &'static str,
         bytes: usize,
     },
     ClipboardCleared,
@@ -268,6 +273,8 @@ impl Event {
             Event::AutoLockPostponed { .. } => (App, Timer),
             Event::VaultCreated
             | Event::VaultOpened { .. }
+            | Event::VaultRejected { .. }
+            | Event::VaultSetAside
             | Event::Unlocked { .. }
             | Event::UnlockRejected
             | Event::Locked { .. }

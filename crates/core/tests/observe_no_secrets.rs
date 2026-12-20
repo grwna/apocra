@@ -5,13 +5,15 @@
 //! test in it.
 
 use apocra::observe::{self, Event, Sink};
-use apocra::{Settings, Vault};
+use apocra::{AccountDraft, Rename, Settings, Vault};
 use std::sync::{Arc, Mutex};
 
 const MASTER: &str = "CANARY-master-password";
 const NEW_MASTER: &str = "CANARY-second-master";
-const NAME: &str = "CANARY-account-name";
+const PLATFORM: &str = "CANARY-platform";
+const EMAIL: &str = "CANARY-email@example.com";
 const USERNAME: &str = "CANARY-username";
+const TAG_NAME: &str = "CANARY-tag-name";
 const PASSWORD: &str = "CANARY-stored-password";
 const NEW_PASSWORD: &str = "CANARY-changed-password";
 
@@ -45,7 +47,13 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         })
         .unwrap();
     let id = vault
-        .add_account(NAME, USERNAME, PASSWORD.as_bytes())
+        .add_account(AccountDraft {
+            platform: PLATFORM,
+            email: EMAIL,
+            username: USERNAME,
+            password: Some(PASSWORD.as_bytes()),
+            tags: &[TAG_NAME],
+        })
         .unwrap();
 
     // Press twice within the window, then once after it has expired.
@@ -56,7 +64,17 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     vault.with_password(&id, 12_000, read).unwrap();
 
     vault
-        .update_account(&id, NAME, USERNAME, Some(NEW_PASSWORD.as_bytes()))
+        .update_account(
+            &id,
+            AccountDraft {
+                platform: PLATFORM,
+                email: EMAIL,
+                username: USERNAME,
+                password: Some(NEW_PASSWORD.as_bytes()),
+                tags: &[TAG_NAME],
+            },
+            Rename::default(),
+        )
         .unwrap();
     vault.lock();
     assert!(vault.unlock(b"CANARY-wrong-password").is_err());
@@ -72,7 +90,16 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     let text: String = events.iter().map(|e| format!("{e}\n{e:?}\n")).collect();
 
     // No secret, in the clear or as hex, in either rendering of any event.
-    for secret in [MASTER, NEW_MASTER, NAME, USERNAME, PASSWORD, NEW_PASSWORD] {
+    for secret in [
+        MASTER,
+        NEW_MASTER,
+        PLATFORM,
+        EMAIL,
+        USERNAME,
+        TAG_NAME,
+        PASSWORD,
+        NEW_PASSWORD,
+    ] {
         assert!(!text.contains(secret), "{secret} leaked into the log");
         assert!(
             !text.contains(&hex(secret.as_bytes())),
@@ -124,6 +151,7 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
             e,
             Event::DbWrite {
                 operation: "INSERT",
+                target: "accounts",
                 ..
             }
         )),
@@ -134,6 +162,7 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
             e,
             Event::DbWrite {
                 operation: "DELETE",
+                target: "accounts",
                 ..
             }
         )),

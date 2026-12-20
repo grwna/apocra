@@ -8,6 +8,7 @@ mod kit;
 mod list;
 mod options;
 mod pages;
+mod suggest;
 mod tray;
 
 pub fn run() {

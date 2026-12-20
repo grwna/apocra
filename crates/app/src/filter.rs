@@ -1,21 +1,28 @@
 //! Account list filtering and fixed UI/log labels.
 
-use apocra::{Account, AccountId};
+use apocra::{Account, AccountId, Filter};
 
 pub const COPY_LABEL: &str = "Copy";
 pub const COPIED_LABEL: &str = "Copied";
+pub const COPY_EMAIL_LABEL: &str = "Copy email";
+pub const COPY_USERNAME_LABEL: &str = "Copy username";
 pub const EDIT_LABEL: &str = "Edit";
 pub const DELETE_LABEL: &str = "Delete";
 
 pub const BTN_BACK: &str = "Back";
 pub const BTN_ADD: &str = "Add account";
+pub const BTN_TAGS: &str = "Tags";
+pub const BTN_FILTER: &str = "Filter";
 pub const BTN_SETTINGS: &str = "Settings";
 pub const BTN_LOCK: &str = "Lock";
 pub const BTN_OPEN: &str = "Open window";
 pub const BTN_QUIT: &str = "Quit";
 pub const BTN_CHANGE_MASTER: &str = "Change master password";
-pub const BTN_SHOW_HIDE: &str = "Show/Hide";
+pub const BTN_START_FRESH: &str = "Start fresh";
+pub const BTN_LEAVE: &str = "Leave";
+pub const BTN_OPEN_EXISTING: &str = "Open existing";
 pub const BTN_UNKNOWN: &str = "unknown button";
+pub const BTN_SHOW_HIDE: &str = "Show/Hide";
 
 /// Actions exposed on each account row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,16 +43,20 @@ impl RowButton {
     }
 }
 
-/// Case-insensitive substring match against account name and username.
+/// Case-insensitive substring match against platform, email and username.
 pub fn filter_accounts(accounts: &[Account], query: &str) -> Vec<AccountId> {
-    let query = query.trim().to_lowercase();
+    let filter = Filter {
+        text: query.to_owned(),
+        ..Filter::default()
+    };
+    filter_accounts_with(accounts, &filter)
+}
+
+/// Filters accounts using a combined search and facet [`Filter`].
+pub fn filter_accounts_with(accounts: &[Account], filter: &Filter) -> Vec<AccountId> {
     accounts
         .iter()
-        .filter(|a| {
-            query.is_empty()
-                || a.name.to_lowercase().contains(&query)
-                || a.username.to_lowercase().contains(&query)
-        })
+        .filter(|a| filter.matches(a))
         .map(|a| a.id)
         .collect()
 }

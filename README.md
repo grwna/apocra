@@ -6,8 +6,20 @@ One quiet, zero-bloat vault for all your local passwords. It runs as a normal
 window or from the system tray, where clicking the icon opens a small popup
 listing your accounts with a "Copy" button on each, which copies that password.
 
+Accounts have a platform, an optional email, an optional username, a password
+and optional tags. The app suggests existing platforms and emails as you type,
+blocks duplicate emails on the same platform (or duplicate usernames when neither
+account has an email), lets you filter the main list by platform, email and tags,
+and lets you copy email and username directly from each row with the same
+clipboard-clearing rules as passwords.
+
 Passwords are write-only: once saved they can never be viewed in the app, only
 copied to the clipboard.
+
+If the vault file at startup is invalid, from an older schema version, or from a
+newer version, Apocra shows an invalid-vault screen instead of exiting. Invalid
+files can be set aside (`<file>.invalid-YYYYMMDD-HHMMSS`) with **Start fresh** so
+you can begin a new vault without deleting the old file.
 
 ## Build and run
 
@@ -76,17 +88,19 @@ Win32 front end (`crates/win`, package `apocra-win`, binary `apocra`).
 256-bit vault key, which encrypts each field. Changing the master password rewrites
 one small blob, atomically.
 
-**What's on disk.** Everything sensitive is encrypted: passwords, account names,
-usernames and the security settings. Each ciphertext is bound to its vault, row and
-field, so it can't be swapped into another row. A stolen file reveals only how many
-accounts exist, plus the theme and X button choices. Those two are deliberately
-unencrypted, because they have to apply before the vault is unlocked.
+**What's on disk.** Everything sensitive is encrypted: passwords, platforms,
+emails, usernames, tags, change history and the security settings. Each ciphertext
+is bound to its vault, row and field, so it can't be swapped into another row. A
+stolen file reveals how many accounts and deleted accounts exist, field lengths,
+total tag-registry size, plus the theme and X button choices. Those two are
+deliberately unencrypted, because they have to apply before the vault is unlocked.
 
-**Copying.** Each press decrypts, unless a press within the configured window
-already did. Each press restarts that window, at most one plaintext is cached, and
-a timer wipes it on expiry. Passwords are marked to stay out of Windows clipboard
-history and cloud sync. The clipboard is emptied after a configurable delay, on lock
-and on quit, but only if it still holds what Apocra put there.
+**Copying.** Each press decrypts a password, unless a press within the configured
+window already did. Each press restarts that window, at most one plaintext is
+cached, and a timer wipes it on expiry. Email and username copy icons bypass the
+password cache. Passwords, emails and usernames are marked to stay out of Windows
+clipboard history and cloud sync. The clipboard is emptied after a configurable
+delay, on lock and on quit, but only if it still holds what Apocra put there.
 
 **Auto-lock.** Counts time since you last used Apocra itself, not the computer, so
 it locks even if you are busy in other apps. It is timer-driven, with no polling.

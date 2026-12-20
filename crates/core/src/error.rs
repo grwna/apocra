@@ -1,6 +1,18 @@
+use crate::vault::AccountId;
 use std::fmt;
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why saving an account conflicted with an existing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateReason {
+    /// Another account on the same platform already uses this email.
+    SameEmail,
+    /// Neither account has an email and both share the same username.
+    SameUsername,
+    /// Neither account has an email or a username.
+    NoIdentifier,
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -12,6 +24,13 @@ pub enum Error {
     Corrupt,
     /// The file is not a vault this version understands.
     UnsupportedFormat,
+    /// The vault was written by a newer version of Latchkey.
+    NewerVersion,
+    /// Saving would duplicate another account on the same platform.
+    Duplicate {
+        existing: AccountId,
+        reason: DuplicateReason,
+    },
     AlreadyExists,
     NotFound,
     /// Rejected user input; the message is safe to display.
@@ -28,6 +47,20 @@ impl fmt::Display for Error {
             Error::Locked => f.write_str("The vault is locked."),
             Error::Corrupt => f.write_str("This entry is damaged or has been tampered with."),
             Error::UnsupportedFormat => f.write_str("This file is not a supported vault."),
+            Error::NewerVersion => {
+                f.write_str("This vault was made by a newer version. Update Latchkey.")
+            }
+            Error::Duplicate { reason, .. } => f.write_str(match reason {
+                DuplicateReason::SameEmail => {
+                    "Another account on this platform already uses this email."
+                }
+                DuplicateReason::SameUsername => {
+                    "Another account on this platform without an email already uses this username."
+                }
+                DuplicateReason::NoIdentifier => {
+                    "Another account on this platform already has no email or username."
+                }
+            }),
             Error::AlreadyExists => f.write_str("A vault already exists at this location."),
             Error::NotFound => f.write_str("That account no longer exists."),
             Error::Invalid(msg) => f.write_str(msg),
@@ -47,6 +80,8 @@ impl Error {
             Error::Locked => "locked",
             Error::Corrupt => "failed authentication",
             Error::UnsupportedFormat => "unsupported format",
+            Error::NewerVersion => "newer version",
+            Error::Duplicate { .. } => "duplicate account",
             Error::AlreadyExists => "already exists",
             Error::NotFound => "not found",
             Error::Invalid(_) => "invalid input",

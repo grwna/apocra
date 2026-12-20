@@ -12,8 +12,21 @@ Nothing has been released yet. This is what the first release will contain.
 
 - An offline password manager for Windows in a single `.exe`, with one vault
   protected by a master password.
-- Accounts with a name, an optional username and a password: add, edit, delete and
-  search them.
+- Accounts with a platform, an optional email, an optional username, a password
+  and optional tags (up to 10 per account, 100 tags total).
+- Inline suggestions for existing platforms and emails while typing.
+- Duplicate protection per platform (same email, or same username when neither
+  account has an email), with an **Open existing** button when blocked.
+- Shared platform/email rename prompt (**Yes** = all accounts, **No** = this
+  account only, **Cancel** = don't save).
+- A **Tags** page in the main window to add, rename and delete tags with account
+  counts.
+- Two-line account rows with copy icons for email and username (using the same
+  clipboard history exclusion and timed clearing as passwords).
+- A collapsible filter panel under the search box in the main window for platform,
+  email and tags.
+- An invalid-vault screen at startup for corrupt, unsupported or newer vault
+  files, with **Start fresh** (renames the file aside) and **Leave**.
 - Passwords are write-only. They can be copied but never shown once saved.
 - A main window, and a tray popup for copying a password quickly.
 - Changing the master password.

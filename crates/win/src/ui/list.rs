@@ -6,7 +6,9 @@
 
 use super::app::{Surface, app, surface_of};
 use super::kit::*;
-use apocra::AccountId;
+use apocra::query::normalise;
+use apocra::{AccountId, Filter};
+use apocra_app::CopyKind;
 use apocra_app::filter::{COPIED_LABEL, COPY_LABEL, DELETE_LABEL, EDIT_LABEL, empty_list_message};
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
@@ -20,24 +22,44 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const ROW_BASE: i32 = 1000;
 const ROW_SLOTS: i32 = 10;
-const SLOT_NAME: i32 = 0;
-const SLOT_USER: i32 = 1;
+const SLOT_PLATFORM: i32 = 0;
+const SLOT_EMAIL: i32 = 1;
 pub const SLOT_COPY: i32 = 2;
 pub const SLOT_EDIT: i32 = 3;
 pub const SLOT_DELETE: i32 = 4;
+pub const SLOT_COPY_EMAIL: i32 = 5;
+pub const SLOT_COPY_USER: i32 = 6;
+const SLOT_SEP: i32 = 7;
+const SLOT_USER: i32 = 8;
 const ID_EMPTY: i32 = 999;
 pub const LIST_CLASS: &str = "ApocraList";
 
 pub const ROW_HEIGHT: i32 = 56;
 
+const ALL_SLOTS: [i32; 9] = [
+    SLOT_PLATFORM,
+    SLOT_EMAIL,
+    SLOT_COPY,
+    SLOT_EDIT,
+    SLOT_DELETE,
+    SLOT_COPY_EMAIL,
+    SLOT_COPY_USER,
+    SLOT_SEP,
+    SLOT_USER,
+];
+
 pub struct ListState {
     pub hwnd: Cell<HWND>,
-    /// Accounts passing the search filter, in display order.
+    /// Accounts passing the search and facet filters, in display order.
     pub ids: RefCell<Vec<AccountId>>,
     pub top: Cell<usize>,
     pub pool: Cell<usize>,
-    /// The account whose button currently reads "Copied".
-    pub copied: Cell<Option<AccountId>>,
+    /// The account and value whose copy control currently shows feedback.
+    pub copied: Cell<Option<(AccountId, CopyKind)>>,
+    /// Active search text and facet filter.
+    pub filter: RefCell<Filter>,
+    /// Whether the main window's filter panel is open.
+    pub filter_open: Cell<bool>,
     /// Currently hovered pool row index, if any.
     pub hovered_row: Cell<Option<usize>>,
     /// Wheel movement not yet worth a whole row. Trackpads send many tiny deltas.
@@ -55,10 +77,21 @@ impl ListState {
             top: Cell::new(0),
             pool: Cell::new(0),
             copied: Cell::new(None),
+            filter: RefCell::default(),
+            filter_open: Cell::new(false),
             hovered_row: Cell::new(None),
             wheel_remainder: Cell::new(0),
             painted: Cell::new((0, 0, 0, 0)),
         }
+    }
+
+    pub fn reset_filter(&self) {
+        *self.filter.borrow_mut() = Filter::default();
+        self.filter_open.set(false);
+    }
+
+    pub fn is_filter_active(&self) -> bool {
+        self.filter.borrow().is_active()
     }
 }
 
@@ -70,6 +103,46 @@ fn row_id(row: usize, slot: i32) -> i32 {
 pub fn split_row_id(id: i32) -> (usize, i32) {
     let n = id - ROW_BASE;
     ((n / ROW_SLOTS) as usize, n % ROW_SLOTS)
+}
+
+/// Computes the widths allocated to the email and username text statics on the
+/// second line of an account row. When both are present and together exceed
+/// `available`, each is guaranteed at least half of the remaining space.
+pub fn split_second_line_widths(
+    total_w: i32,
+    email_w: Option<i32>,
+    user_w: Option<i32>,
+    icon_w: i32,
+    sep_w: i32,
+    gap: i32,
+) -> (i32, i32) {
+    match (email_w, user_w) {
+        (None, None) => (0, 0),
+        (Some(ew), None) => {
+            let avail = (total_w - icon_w - gap).max(0);
+            (ew.min(avail), 0)
+        }
+        (None, Some(uw)) => {
+            let avail = (total_w - icon_w - gap).max(0);
+            (0, uw.min(avail))
+        }
+        (Some(ew), Some(uw)) => {
+            let fixed = icon_w * 2 + sep_w + gap * 4;
+            let avail = (total_w - fixed).max(0);
+            if ew + uw <= avail {
+                (ew, uw)
+            } else {
+                let half = avail / 2;
+                if ew < half {
+                    (ew, (avail - ew).max(0))
+                } else if uw < half {
+                    ((avail - uw).max(0), uw)
+                } else {
+                    (half, avail - half)
+                }
+            }
+        }
+    }
 }
 
 pub fn create(s: &Surface, parent: HWND) -> HWND {
@@ -99,9 +172,46 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
     list
 }
 
-/// Recomputes which accounts match the search box and redraws.
+/// Drops selected facet filter values that no longer exist in the vault.
+pub fn prune_filter(s: &Surface) {
+    let (platforms, emails, tag_ids) = {
+        let ctrl = app().ctrl.borrow();
+        (
+            ctrl.platforms(),
+            ctrl.emails(),
+            ctrl.tags().iter().map(|t| t.id).collect::<Vec<_>>(),
+        )
+    };
+    let mut filter = s.list.filter.borrow_mut();
+    if let Some(p) = &filter.platform {
+        let key = normalise(p);
+        if !platforms.iter().any(|existing| normalise(existing) == key) {
+            filter.platform = None;
+        }
+    }
+    if let Some(e) = &filter.email {
+        let key = normalise(e);
+        if !emails.iter().any(|existing| normalise(existing) == key) {
+            filter.email = None;
+        }
+    }
+    filter.tags.retain(|id| tag_ids.contains(id));
+}
+
+/// Recomputes which accounts match the search box and facet filters, and redraws.
 pub fn refilter(s: &Surface, query: &str) {
-    let ids = app().ctrl.borrow().filter_accounts(query);
+    if s.is_main() {
+        prune_filter(s);
+    }
+    let filter = {
+        let mut f = s.list.filter.borrow_mut();
+        f.text = query.to_owned();
+        if s.is_popup() {
+            f.clear_facets();
+        }
+        f.clone()
+    };
+    let ids = app().ctrl.borrow().filter_accounts_with(&filter);
     *s.list.ids.borrow_mut() = ids;
     bind(s);
 }
@@ -123,6 +233,12 @@ fn make_button(s: &Surface, list: HWND, row: usize, slot: i32, text: &str, style
     set_font(b, s.fonts.borrow().for_style(style));
 }
 
+fn make_static(s: &Surface, list: HWND, row: usize, slot: i32, style: Style, flags: u32) {
+    let h = make(list, "STATIC", "", flags, 0, row_id(row, slot));
+    style.apply(h);
+    set_font(h, s.fonts.borrow().for_style(style));
+}
+
 /// Grows the row pool to cover the current height. It never shrinks: a few
 /// hidden controls cost nothing, and it keeps resizing free of churn.
 fn ensure_pool(s: &Surface) {
@@ -130,31 +246,46 @@ fn ensure_pool(s: &Surface) {
     let (_, h) = client_size(list);
     let want = (h / row_h(s).max(1) + 1).max(1) as usize;
     for row in s.list.pool.get()..want {
-        let name = make(
+        make_static(
+            s,
             list,
-            "STATIC",
-            "",
+            row,
+            SLOT_PLATFORM,
+            Style::PanelStrong,
             SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
-            0,
-            row_id(row, SLOT_NAME),
         );
-        Style::PanelStrong.apply(name);
-        set_font(name, s.fonts.borrow().for_style(Style::PanelStrong));
-        let user = make(
+        make_static(
+            s,
             list,
-            "STATIC",
-            "",
+            row,
+            SLOT_EMAIL,
+            Style::PanelSmall,
             SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
-            0,
-            row_id(row, SLOT_USER),
         );
-        Style::PanelSmall.apply(user);
-        set_font(user, s.fonts.borrow().for_style(Style::PanelSmall));
         make_button(s, list, row, SLOT_COPY, COPY_LABEL, Style::Primary);
         if s.is_main() {
             make_button(s, list, row, SLOT_EDIT, EDIT_LABEL, Style::Outline);
             make_button(s, list, row, SLOT_DELETE, DELETE_LABEL, Style::Danger);
         }
+        make_button(s, list, row, SLOT_COPY_EMAIL, ICON_COPY, Style::Icon);
+        make_button(s, list, row, SLOT_COPY_USER, ICON_COPY, Style::Icon);
+        make_static(
+            s,
+            list,
+            row,
+            SLOT_SEP,
+            Style::PanelSmall,
+            SS_CENTER | SS_NOPREFIX,
+        );
+        set_text(dlg(list, row_id(row, SLOT_SEP)), "\u{00B7}");
+        make_static(
+            s,
+            list,
+            row,
+            SLOT_USER,
+            Style::PanelSmall,
+            SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+        );
     }
     s.list.pool.set(want.max(s.list.pool.get()));
 }
@@ -163,8 +294,11 @@ fn ensure_pool(s: &Surface) {
 pub fn reset_pool(s: &Surface) {
     let list = s.list.hwnd.get();
     for row in 0..s.list.pool.get() {
-        for slot in [SLOT_NAME, SLOT_USER, SLOT_COPY, SLOT_EDIT, SLOT_DELETE] {
-            unsafe { DestroyWindow(dlg(list, row_id(row, slot))) };
+        for slot in ALL_SLOTS {
+            let h = dlg(list, row_id(row, slot));
+            if !h.is_null() {
+                unsafe { DestroyWindow(h) };
+            }
         }
     }
     s.list.pool.set(0);
@@ -211,9 +345,18 @@ pub fn bind(s: &Surface) {
     let copied = s.list.copied.get();
     let pad = d(16);
     let btn_h = d(32);
+    let icon_s = d(20);
+    let sep_w = d(10);
+    let gap = d(4);
+    let small_font = s.fonts.borrow().for_style(Style::PanelSmall);
+
     for row in 0..s.list.pool.get() {
-        let name = dlg(list, row_id(row, SLOT_NAME));
-        let user = dlg(list, row_id(row, SLOT_USER));
+        let platform_lbl = dlg(list, row_id(row, SLOT_PLATFORM));
+        let email_lbl = dlg(list, row_id(row, SLOT_EMAIL));
+        let user_lbl = dlg(list, row_id(row, SLOT_USER));
+        let sep_lbl = dlg(list, row_id(row, SLOT_SEP));
+        let copy_email_btn = dlg(list, row_id(row, SLOT_COPY_EMAIL));
+        let copy_user_btn = dlg(list, row_id(row, SLOT_COPY_USER));
         let buttons = [
             (dlg(list, row_id(row, SLOT_COPY)), d(72)),
             (dlg(list, row_id(row, SLOT_EDIT)), d(60)),
@@ -223,13 +366,25 @@ pub fn bind(s: &Surface) {
         let account = id.and_then(|id| {
             let ctrl = app().ctrl.borrow();
             let a = ctrl.account(&id)?;
-            Some((a.name.clone(), a.username.clone()))
+            Some((a.platform.clone(), a.email.clone(), a.username.clone()))
         });
-        let Some((name_text, user_text)) = account else {
-            show_if_changed(name, false);
-            show_if_changed(user, false);
+        let Some((platform_text, email_text, user_text)) = account else {
+            for h in [
+                platform_lbl,
+                email_lbl,
+                user_lbl,
+                sep_lbl,
+                copy_email_btn,
+                copy_user_btn,
+            ] {
+                if !h.is_null() {
+                    show_if_changed(h, false);
+                }
+            }
             for (b, _) in buttons {
-                show_if_changed(b, false);
+                if !b.is_null() {
+                    show_if_changed(b, false);
+                }
             }
             continue;
         };
@@ -246,20 +401,76 @@ pub fn bind(s: &Surface) {
             right -= d(8);
         }
         let label_w = (right - pad - d(4)).max(0);
-        if user_text.is_empty() {
-            place_if_changed(name, pad, y + (rh - d(20)) / 2, label_w, d(20));
-            show_if_changed(user, false);
-        } else {
-            place_if_changed(name, pad, y + d(9), label_w, d(20));
-            place_if_changed(user, pad, y + d(30), label_w, d(18));
-            set_text_if_changed(user, &user_text);
-            show_if_changed(user, true);
-        }
-        set_text_if_changed(name, &name_text);
-        show_if_changed(name, true);
+        let has_email = !email_text.is_empty();
+        let has_user = !user_text.is_empty();
 
-        let is_copied = id.is_some() && id == copied;
-        let label = if is_copied { COPIED_LABEL } else { COPY_LABEL };
+        if !has_email && !has_user {
+            place_if_changed(platform_lbl, pad, y + (rh - d(20)) / 2, label_w, d(20));
+            for h in [email_lbl, user_lbl, sep_lbl, copy_email_btn, copy_user_btn] {
+                show_if_changed(h, false);
+            }
+        } else {
+            place_if_changed(platform_lbl, pad, y + d(9), label_w, d(20));
+            let line_y = y + d(30);
+            let line_h = d(18);
+            let icon_y = line_y + (line_h - icon_s) / 2;
+
+            let raw_email_w =
+                has_email.then(|| measure_str_width(email_lbl, &email_text, small_font));
+            let raw_user_w = has_user.then(|| measure_str_width(user_lbl, &user_text, small_font));
+            let (ew, uw) =
+                split_second_line_widths(label_w, raw_email_w, raw_user_w, icon_s, sep_w, gap);
+
+            let mut x = pad;
+            if has_email {
+                place_if_changed(email_lbl, x, line_y, ew, line_h);
+                set_text_if_changed(email_lbl, &email_text);
+                show_if_changed(email_lbl, true);
+                x += ew + gap;
+                place_if_changed(copy_email_btn, x, icon_y, icon_s, icon_s);
+                let email_copied = id.is_some() && copied == id.map(|i| (i, CopyKind::Email));
+                let glyph = if email_copied { ICON_CHECK } else { ICON_COPY };
+                if set_text_if_changed(copy_email_btn, glyph) {
+                    invalidate(copy_email_btn);
+                }
+                show_if_changed(copy_email_btn, true);
+                x += icon_s;
+            } else {
+                show_if_changed(email_lbl, false);
+                show_if_changed(copy_email_btn, false);
+            }
+
+            if has_email && has_user {
+                x += gap;
+                place_if_changed(sep_lbl, x, line_y, sep_w, line_h);
+                show_if_changed(sep_lbl, true);
+                x += sep_w + gap;
+            } else {
+                show_if_changed(sep_lbl, false);
+            }
+
+            if has_user {
+                place_if_changed(user_lbl, x, line_y, uw, line_h);
+                set_text_if_changed(user_lbl, &user_text);
+                show_if_changed(user_lbl, true);
+                x += uw + gap;
+                place_if_changed(copy_user_btn, x, icon_y, icon_s, icon_s);
+                let user_copied = id.is_some() && copied == id.map(|i| (i, CopyKind::Username));
+                let glyph = if user_copied { ICON_CHECK } else { ICON_COPY };
+                if set_text_if_changed(copy_user_btn, glyph) {
+                    invalidate(copy_user_btn);
+                }
+                show_if_changed(copy_user_btn, true);
+            } else {
+                show_if_changed(user_lbl, false);
+                show_if_changed(copy_user_btn, false);
+            }
+        }
+        set_text_if_changed(platform_lbl, &platform_text);
+        show_if_changed(platform_lbl, true);
+
+        let pw_copied = id.is_some() && copied == id.map(|i| (i, CopyKind::Password));
+        let label = if pw_copied { COPIED_LABEL } else { COPY_LABEL };
         if set_text_if_changed(buttons[0].0, label) {
             invalidate(buttons[0].0);
         }
@@ -340,7 +551,7 @@ fn set_hovered_row(s: &Surface, hwnd: HWND, next: Option<usize>) {
                 bottom: y + rh,
             };
             unsafe { InvalidateRect(hwnd, &rc, 1) };
-            for slot in [SLOT_NAME, SLOT_USER] {
+            for slot in [SLOT_PLATFORM, SLOT_EMAIL, SLOT_SEP, SLOT_USER] {
                 let c = dlg(hwnd, row_id(row, slot));
                 if !c.is_null() {
                     invalidate(c);
@@ -547,7 +758,7 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::wheel_rows;
+    use super::{split_second_line_widths, wheel_rows};
 
     #[test]
     fn small_wheel_deltas_add_up_to_a_row() {
@@ -574,5 +785,32 @@ mod tests {
     #[test]
     fn turning_back_drops_the_leftover() {
         assert_eq!(wheel_rows(90, -3, 3), (0, -9));
+    }
+
+    #[test]
+    fn second_line_gives_each_value_at_least_half_when_both_long() {
+        let (ew, uw) = split_second_line_widths(260, Some(200), Some(200), 20, 10, 4);
+        assert_eq!(ew + uw, 260 - (40 + 10 + 16));
+        assert_eq!(ew, uw);
+    }
+
+    #[test]
+    fn second_line_shares_unused_space_with_the_longer_value() {
+        let (ew, uw) = split_second_line_widths(260, Some(40), Some(200), 20, 10, 4);
+        assert_eq!(ew, 40);
+        assert_eq!(uw, 260 - (40 + 10 + 16) - 40);
+    }
+
+    #[test]
+    fn second_line_single_value_takes_available_width() {
+        assert_eq!(
+            split_second_line_widths(200, Some(300), None, 20, 10, 4),
+            (176, 0)
+        );
+        assert_eq!(
+            split_second_line_widths(200, None, Some(120), 20, 10, 4),
+            (0, 120)
+        );
+        assert_eq!(split_second_line_widths(200, None, None, 20, 10, 4), (0, 0));
     }
 }

@@ -60,8 +60,15 @@ unsafe fn put(format: u32, bytes: *const u8, len: usize) -> bool {
 
 /// Copies a password to the clipboard, marked so that Windows clipboard history
 /// (Win+V), cloud sync and well-behaved clipboard monitors skip it.
+#[allow(dead_code)]
 pub fn copy_secret(owner: HWND, utf8: &[u8]) -> Result<(), &'static str> {
-    let text = std::str::from_utf8(utf8).map_err(|_| "This password could not be read.")?;
+    copy_value(owner, "password", utf8)
+}
+
+/// Copies a named account value (password, email or username) to the clipboard
+/// with history, cloud sync and monitor exclusion markers.
+pub fn copy_value(owner: HWND, what: &'static str, utf8: &[u8]) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(utf8).map_err(|_| "This value could not be read.")?;
     // Sized up front so the buffer never reallocates and strands a copy.
     let mut utf16 = Zeroizing::new(Vec::with_capacity(text.encode_utf16().count() + 1));
     utf16.extend(text.encode_utf16());
@@ -104,6 +111,7 @@ pub fn copy_secret(owner: HWND, utf8: &[u8]) -> Result<(), &'static str> {
         return Err("Could not write to the clipboard.");
     }
     observe::emit(|| Event::ClipboardWritten {
+        what,
         bytes: utf16.len() * 2,
     });
     Ok(())

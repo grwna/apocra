@@ -5,32 +5,37 @@ Break one only deliberately, with the owner's agreement and updated docs.
 ## Secrets
 
 1. A stored password is never displayed or placed in any control's text.
-2. `Account` carries no password; plaintext leaves `vault` only as a borrowed
-   slice inside `with_password`'s callback.
-3. Keys and plaintext live in `SecretBuf`; names and usernames in `Zeroizing`.
+2. `Account` carries no password; plaintext password leaves `vault` only as a
+   borrowed slice inside `with_password`'s callback. (Email and username are not
+   passwords and are stored on `Account`.)
+3. Keys and plaintext live in `SecretBuf`; platforms, emails, usernames and tag
+   names in `Zeroizing`.
 4. At most one decrypted password is cached, and it is wiped on expiry,
-   replacement, edit, delete, settings change and lock.
+   replacement, edit, delete, settings change and lock. Email and username copies
+   do not use or disturb this cache.
 5. Secret edit fields are listed in `SECRET_FIELDS` and wiped when their page
    goes.
-6. Nothing secret, and no account name or username, can be expressed in an
-   `Event`.
-7. A password goes on the clipboard only with the history, cloud and monitor
-   exclusion formats.
-8. The clipboard is cleared only if Latchkey still owns it, and clearing is
-   retried if it is busy. This relies on passwords being the only thing the app
-   ever writes to it: adding any other clipboard write breaks the ownership test.
+6. Nothing secret, and no platform, email, username or tag name, can be expressed
+   in an `Event`.
+7. Passwords, emails and usernames go on the clipboard only with the history,
+   cloud and monitor exclusion formats.
+8. The clipboard is cleared only if Apocra still owns it, and clearing is
+   retried if it is busy. The app writes only three kinds of value to it:
+   passwords, emails and usernames.
 
 ## Storage
 
 9. Every sensitive value is encrypted before it reaches SQLite.
 10. Each ciphertext's AAD identifies vault, field and row.
 11. Each encryption uses a fresh random nonce.
-12. Multi-value updates that must agree are one transaction.
+12. Multi-value updates that must agree (bulk renames, tag deletions, account
+    deletions with tombstones, master-password changes with `key_history`) are
+    one transaction.
 13. `secure_delete` and `synchronous = FULL` stay on.
 14. Unauthenticated values from the file are bounded before use (KDF costs).
 15. Damaged or forged security settings fall back to the defaults.
 16. One damaged row does not stop the others loading.
-17. `create` never overwrites an existing file.
+17. `create` and `set_aside` never overwrite an existing file.
 
 ## Behaviour
 
@@ -48,3 +53,7 @@ Break one only deliberately, with the owner's agreement and updated docs.
 25. The core has no UI dependency and builds on Linux.
 26. App code talks to the debug log only through `observe::emit`.
 27. No network access.
+28. Duplicates are blocked when another non-damaged account on the same platform
+    has the same non-empty email, or when neither has an email and both have the
+    same username (including two empty usernames).
+29. Passwords are never compared for duplicate detection or change tracking.

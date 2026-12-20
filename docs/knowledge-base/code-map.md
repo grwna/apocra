@@ -12,7 +12,8 @@ crates/
       crypto.rs         Argon2id, XChaCha20-Poly1305
       secret.rs         SecretBuf
       settings.rs       Settings, UiPrefs, ThemeChoice, CloseAction
-      error.rs          Error, Result
+      error.rs          Error, DuplicateReason, Result
+      query.rs          normalise, suggest, Filter
       observe/          mod.rs (emit, Sink), event.rs, format.rs, writer.rs
     tests/
       observe_no_secrets.rs
@@ -36,9 +37,10 @@ crates/
         mod.rs          module list, run()
         app.rs          App, WinPlatform, Surface, window_proc, message loop
         pages.rs        control ids, build, layout, wiring to Controller
-        list.rs         account list
-        kit.rs          Win32 helpers, Theme, Style, Fonts, draw_button
-        clipboard.rs    copy_secret, clear_if_ours (returns Cleared)
+        suggest.rs      Edit-page suggestion listbox overlay
+        list.rs         two-line pooled account list and filter state
+        kit.rs          Win32 helpers, Theme, Style, Fonts, tag popup menu, draw_button
+        clipboard.rs    copy_value, copy_secret, clear_if_ours (returns Cleared)
         tray.rs         notification icon and menu
         options.rs      Windows default vault path -> latchkey_app::Options
         debug_console.rs
@@ -76,7 +78,9 @@ tools/
 | What counts as activity | `crates/win/src/ui/app.rs` `on_loop_message`, `WM_COMMAND` |
 | Copy and clipboard | `crates/app/src/controller.rs` `copy_password`, `clear_clipboard`; `crates/win/src/ui/clipboard.rs` |
 | Lock and quit | `crates/app/src/controller.rs` `lock`, `shutdown`; `crates/win/src/ui/app.rs` `lock`, `quit`, `shutdown` |
-| Search | `crates/app/src/filter.rs` `filter_accounts`; `crates/win/src/ui/list.rs` `refilter` |
+| Search and filters | `crates/core/src/query.rs` `Filter`, `suggest`; `crates/app/src/filter.rs` `filter_accounts_with`; `crates/win/src/ui/list.rs` `refilter` |
+| Suggestion overlay | `crates/win/src/ui/suggest.rs` |
+| Invalid vault handling | `crates/core/src/vault.rs` `Vault::open`, `set_aside`; `crates/win/src/ui/app.rs`, `pages.rs` |
 | Page identity and back nav | `crates/app/src/page.rs` `Page`, `BackAction` |
 | Theme colours and fonts | `crates/win/src/ui/kit.rs` `Theme`, `Fonts` |
 | Tray behaviour | `crates/win/src/ui/tray.rs`; `crates/win/src/ui/app.rs` `on_tray_click`, `on_tray_menu`, `position_popup` |

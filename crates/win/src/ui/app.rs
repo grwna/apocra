@@ -6,13 +6,16 @@ use super::debug_console;
 use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
-use super::pages::{self, ID_MASTER, ID_OK, ID_SEARCH};
+use super::pages::{
+    self, ID_EMAIL, ID_MASTER, ID_OK, ID_PLATFORM, ID_SEARCH, ID_SUGGEST, ID_TAGS_LIST,
+};
+use super::suggest::{self, SuggestState};
 use super::tray;
 use apocra::observe::{self, Event, Window};
 use apocra::vault::VaultKey;
-use apocra::{AccountId, CloseAction, Result, SecretBuf, UiPrefs, Vault};
-use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING, delete_confirm_message};
-use apocra_app::{Cleared, Controller, CopyOutcome, Platform, Timer, TimerEffect};
+use apocra::{AccountId, CloseAction, Error, Result, SecretBuf, TagId, UiPrefs, Vault};
+use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
+use apocra_app::{Cleared, Controller, CopyKind, CopyOutcome, Platform, Timer, TimerEffect};
 pub use apocra_app::{Page, SettingsSection};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -104,7 +107,15 @@ impl Platform for WinPlatform {
     }
 
     fn copy_secret(&self, bytes: &[u8]) -> std::result::Result<(), &'static str> {
-        clipboard::copy_secret(self.hwnd, bytes)
+        clipboard::copy_value(self.hwnd, "password", bytes)
+    }
+
+    fn copy_value(
+        &self,
+        what: &'static str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), &'static str> {
+        clipboard::copy_value(self.hwnd, what, bytes)
     }
 
     fn clear_clipboard_if_ours(&self) -> Cleared {
@@ -118,6 +129,13 @@ enum Kind {
     Popup,
 }
 
+/// Tag selection state held while editing an account, discarded on Cancel.
+#[derive(Default)]
+pub struct EditTags {
+    pub selected: Vec<TagId>,
+    pub pending: Vec<String>,
+}
+
 /// A top-level window, either the main window or the tray popup.
 pub struct Surface {
     kind: Kind,
@@ -126,6 +144,13 @@ pub struct Surface {
     pub dpi: Cell<i32>,
     pub fonts: RefCell<Fonts>,
     pub list: ListState,
+    pub suggest: SuggestState,
+    pub edit_tags: RefCell<EditTags>,
+    pub duplicate_target: Cell<Option<AccountId>>,
+    /// Tag IDs corresponding to rows in `ID_TAGS_LIST`.
+    pub tag_ids: RefCell<Vec<TagId>>,
+    /// Currently selected tag ID on `Page::Tags`.
+    pub selected_tag: Cell<Option<TagId>>,
     /// Edit controls and the square frames painted around them.
     pub frames: RefCell<Vec<(HWND, RECT)>>,
     /// Filled panels painted behind grouped controls and dividers inside them.
@@ -149,6 +174,11 @@ impl Surface {
             dpi: Cell::new(96),
             fonts: RefCell::new(Fonts::new(96)),
             list: ListState::new(),
+            suggest: SuggestState::new(),
+            edit_tags: RefCell::default(),
+            duplicate_target: Cell::new(None),
+            tag_ids: RefCell::default(),
+            selected_tag: Cell::new(None),
             frames: RefCell::new(Vec::new()),
             panels: RefCell::new(Vec::new()),
             dividers: RefCell::new(Vec::new()),
@@ -213,6 +243,11 @@ impl Surface {
         self.wipe_secret_fields();
         self.saved_focus.set(null_mut());
         self.list.hwnd.set(null_mut());
+        self.suggest.clear();
+        *self.edit_tags.borrow_mut() = EditTags::default();
+        self.duplicate_target.set(None);
+        self.tag_ids.borrow_mut().clear();
+        self.selected_tag.set(None);
         self.frames.borrow_mut().clear();
         self.panels.borrow_mut().clear();
         self.dividers.borrow_mut().clear();
@@ -234,6 +269,9 @@ impl Surface {
         self.build(page);
         self.layout();
         if page == Page::List {
+            if self.is_main() {
+                pages::populate_filter_combos(self);
+            }
             list::refilter(self, "");
         }
         if self.is_active() {
@@ -761,13 +799,15 @@ impl App {
         for s in [&self.main, &self.popup] {
             s.list.copied.set(None);
             s.list.ids.borrow_mut().clear();
+            s.list.reset_filter();
+            s.suggest.clear();
             s.goto(Page::Unlock);
         }
     }
 
-    pub fn copy_password(&self, s: &Surface, account: AccountId) {
+    pub fn copy_field(&self, s: &Surface, account: AccountId, kind: CopyKind) {
         let p = self.platform();
-        let outcome = self.ctrl.borrow_mut().copy_password(&p, &account);
+        let outcome = self.ctrl.borrow_mut().copy_field(&p, &account, kind);
         match outcome {
             CopyOutcome::NoVault => {}
             CopyOutcome::Failed { message } => s.set_status(&message, true),
@@ -776,7 +816,7 @@ impl App {
                 for each in [&self.main, &self.popup] {
                     each.list.copied.set(None);
                 }
-                s.list.copied.set(Some(account));
+                s.list.copied.set(Some((account, kind)));
                 list::bind(s);
             }
         }
@@ -786,6 +826,9 @@ impl App {
     pub fn refresh_lists(&self) {
         for s in [&self.main, &self.popup] {
             if s.page.get() == Page::List {
+                if s.is_main() {
+                    pages::populate_filter_combos(s);
+                }
                 let query = get_text(s.child(ID_SEARCH));
                 list::refilter(s, &query);
             }
@@ -805,6 +848,8 @@ impl App {
                 for s in [&self.main, &self.popup] {
                     s.list.copied.set(None);
                     s.list.ids.borrow_mut().clear();
+                    s.list.reset_filter();
+                    s.suggest.clear();
                     s.goto(Page::Unlock);
                 }
             }
@@ -926,9 +971,9 @@ impl App {
     }
 }
 
-/// Shows a custom themed confirmation modal for account deletion.
-/// Returns `true` only if the user explicitly confirms deletion.
-pub fn confirm_delete(owner: HWND, account_name: &str) -> bool {
+/// Shows a custom themed confirmation modal for destructive actions.
+/// Returns `true` only if the user explicitly confirms.
+pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) -> bool {
     let app = app();
     let dpi = dpi_of(owner);
     let d = |v| scale(v, dpi);
@@ -949,7 +994,7 @@ pub fn confirm_delete(owner: HWND, account_name: &str) -> bool {
         CreateWindowExW(
             WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
             wide(MODAL_CLASS).as_ptr(),
-            wide("Delete account").as_ptr(),
+            wide(title).as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
@@ -974,10 +1019,9 @@ pub fn confirm_delete(owner: HWND, account_name: &str) -> bool {
     unsafe { SetWindowLongPtrW(modal, GWLP_USERDATA, state_ptr as isize) };
 
     let fonts = app.main.fonts.borrow();
-    let text = delete_confirm_message(account_name);
     let pad = d(24);
     let msg_h = d(56);
-    let lbl = make(modal, "STATIC", &text, SS_LEFT | SS_NOPREFIX, 0, 10);
+    let lbl = make(modal, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 10);
     Style::PanelLabel.apply(lbl);
     set_font(lbl, fonts.body);
     place(lbl, pad, pad, w - pad * 2, msg_h);
@@ -1003,7 +1047,7 @@ pub fn confirm_delete(owner: HWND, account_name: &str) -> bool {
     let del_btn = make(
         modal,
         "BUTTON",
-        "Delete",
+        confirm_label,
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         0,
         IDYES,
@@ -1302,6 +1346,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let code = hiword(w);
                 // Only deliberate actions count as activity. Focus notifications
                 // must not: switching to another app would postpone auto-lock.
+                // Note: CBN_SELCHANGE and LBN_SELCHANGE share numeric value 1,
+                // so always route strictly by control ID.
                 match code {
                     BN_CLICKED if id == ID_OK || id == pages::ID_BACK || l != 0 => {
                         app.touch();
@@ -1312,7 +1358,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         s.list.top.set(0);
                         list::refilter(s, &query);
                     }
+                    EN_CHANGE if id == ID_PLATFORM || id == ID_EMAIL => {
+                        suggest::refresh(s, id);
+                    }
+                    EN_SETFOCUS if id == ID_PLATFORM || id == ID_EMAIL => {
+                        invalidate(hwnd);
+                        suggest::refresh(s, id);
+                    }
+                    EN_KILLFOCUS if id == ID_PLATFORM || id == ID_EMAIL => {
+                        invalidate(hwnd);
+                        suggest::on_kill_focus(s, id);
+                    }
                     EN_SETFOCUS | EN_KILLFOCUS => invalidate(hwnd),
+                    CBN_SELCHANGE if id == ID_SUGGEST || id == ID_TAGS_LIST => {
+                        app.touch();
+                        pages::on_listbox_selchange(s, id);
+                    }
                     CBN_SELCHANGE => {
                         app.touch();
                         pages::on_combo_changed(s, id);
@@ -1478,7 +1539,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_CLOSE => {
                 if s.is_popup() {
                     app.hide_popup();
-                } else if app.ui_prefs().close_action == CloseAction::Quit {
+                } else if matches!(s.page.get(), Page::Invalid { .. })
+                    || app.ui_prefs().close_action == CloseAction::Quit
+                {
                     app.quit();
                 } else {
                     observe::emit(|| Event::WindowHidden {
@@ -1638,18 +1701,24 @@ pub fn run() {
         vault_exists: Vault::exists(&path),
     });
 
-    let vault = if Vault::exists(&path) {
+    let (vault, invalid_newer) = if Vault::exists(&path) {
         match Vault::open(&path) {
-            Ok(vault) => Some(vault),
+            Ok(vault) => (Some(vault), None),
+            Err(Error::UnsupportedFormat) => (None, Some(false)),
+            Err(Error::NewerVersion) => (None, Some(true)),
             Err(e) => fatal(&format!(
                 "Could not open the vault at {}.\n\n{e}",
                 path.display()
             )),
         }
     } else {
-        None
+        (None, None)
     };
     let has_vault = vault.is_some();
+    let initial_page = match invalid_newer {
+        Some(newer) => Page::Invalid { newer },
+        None => Page::initial(has_vault),
+    };
     let theme_choice = vault
         .as_ref()
         .map(Vault::ui_prefs)
@@ -1700,13 +1769,13 @@ pub fn run() {
         );
     }
 
-    state.main.goto(Page::initial(has_vault));
+    state.main.goto(initial_page);
     state.popup.goto(Page::Unlock);
     tray::add(state.main.hwnd(), WM_APP_TRAY, true);
     MAIN_WINDOW.store(state.main.hwnd() as isize, Ordering::Release);
 
-    // Setup can't happen in the tray, so a new vault always opens the window.
-    if !start_in_tray || !has_vault {
+    // Setup and invalid-vault screens can't happen in the tray, so always show the window.
+    if !start_in_tray || !has_vault || invalid_newer.is_some() {
         state.show_main();
     }
 
@@ -1714,9 +1783,17 @@ pub fn run() {
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         state.on_loop_message(&msg);
         let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
-        let handled = !root.is_null()
-            && surface_of(root).is_some()
-            && unsafe { IsDialogMessageW(root, &msg) } != 0;
+        let surface = if !root.is_null() {
+            surface_of(root)
+        } else {
+            None
+        };
+        if let Some(s) = surface
+            && suggest::handle_key(s, &msg)
+        {
+            continue;
+        }
+        let handled = surface.is_some() && unsafe { IsDialogMessageW(root, &msg) } != 0;
         if !handled {
             unsafe {
                 TranslateMessage(&msg);
