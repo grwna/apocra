@@ -351,15 +351,22 @@ try {
     $btn = RowCtl $main $idx $S_DELETE
     PostClick $main $btn
     $dialog = $null
-    [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' } | Select-Object -First 1; $null -ne $script:dialog })
+    [void](WaitFor {
+        $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' } | Select-Object -First 1
+        ($null -ne $script:dialog) -and [W]::IsWindowVisible($script:dialog) -and (CanClick (Ctl $script:dialog 2))
+    })
     Check 'delete asks for confirmation' ($null -ne $script:dialog)
     PostClick $script:dialog (Ctl $script:dialog 2)  # Cancel
     [void](WaitFor { -not [W]::IsWindow($script:dialog) })
     Check 'answering Cancel keeps it' ((VisibleRows $main) -contains 'to-delete')
     PostClick $main $btn
     $script:dialog = $null
-    [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' } | Select-Object -First 1; $null -ne $script:dialog })
+    [void](WaitFor {
+        $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' } | Select-Object -First 1
+        ($null -ne $script:dialog) -and [W]::IsWindowVisible($script:dialog) -and (CanClick (Ctl $script:dialog 6))
+    })
     PostClick $script:dialog (Ctl $script:dialog 6)  # Delete
+    [void](WaitFor { -not [W]::IsWindow($script:dialog) })
     Check 'answering Delete removes it' (WaitFor { -not ((VisibleRows $main) -contains 'to-delete') })
 
     Write-Output 'Settings'

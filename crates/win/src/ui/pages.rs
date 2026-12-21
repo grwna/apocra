@@ -155,11 +155,10 @@ impl Surface {
     }
 
     fn radio_segment(&self, id: i32, text: &str, active: bool, first_in_group: bool) -> HWND {
-        let mut flags = BS_AUTORADIOBUTTON as u32
-            | BS_PUSHLIKE as u32
-            | BS_OWNERDRAW as u32
-            | WS_TABSTOP
-            | WS_CLIPSIBLINGS;
+        // Manual radio button (not BS_AUTORADIOBUTTON) so focusing the control
+        // never silently clicks it and overwrites the stored preference; we
+        // update BM_SETCHECK explicitly on click.
+        let mut flags = BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32 | WS_TABSTOP | WS_CLIPSIBLINGS;
         if first_in_group {
             flags |= WS_GROUP;
         }
@@ -171,8 +170,13 @@ impl Surface {
         };
         style.apply(h);
         set_font(h, self.font(style));
-        if active {
-            unsafe { SendMessageW(h, BM_SETCHECK, BST_CHECKED as usize, 0) };
+        unsafe {
+            SendMessageW(
+                h,
+                BM_SETCHECK,
+                if active { BST_CHECKED } else { BST_UNCHECKED } as usize,
+                0,
+            );
         }
         h
     }
@@ -863,9 +867,9 @@ impl Surface {
             },
             Page::Invalid { newer: false } => &[ID_START_FRESH, ID_LEAVE],
             Page::Invalid { newer: true } => &[ID_LEAVE],
-            Page::Settings(SettingsSection::General) => &[ID_CLOSE_TRAY, ID_QUIT],
+            Page::Settings(SettingsSection::General) => &[ID_BACK, ID_QUIT],
             Page::Settings(SettingsSection::Security) => &[ID_AUTOLOCK],
-            Page::Settings(SettingsSection::Appearance) => &[ID_THEME_SYSTEM],
+            Page::Settings(SettingsSection::Appearance) => &[ID_BACK],
             Page::ChangeMaster => &[ID_CURRENT],
         };
         candidates
@@ -1108,15 +1112,9 @@ impl Surface {
         }));
 
         let title = self.child(ID_TITLE);
-        let tw = text_width(title, self.font(Style::Title));
+        let tw = (text_width(title, self.font(Style::Title)) + d(12)).min(panel_w);
         let title_y = start_y + shield_s + d(12);
-        place(
-            title,
-            (w - tw.min(panel_w)) / 2,
-            title_y,
-            tw.min(panel_w),
-            title_h,
-        );
+        place(title, (w - tw) / 2, title_y, tw, title_h);
 
         let panel_y = title_y + title_h + d(20);
         self.panels.borrow_mut().push(RECT {
@@ -1783,6 +1781,11 @@ pub fn on_click(s: &'static Surface, id: i32) {
     if id == ID_OK && click_focused_button(s) {
         return;
     }
+    // WM_APP_CLICK is posted asynchronously; ignore stale clicks from a page
+    // that has already been torn down.
+    if id < list::ROW_BASE && id != ID_OK && id != ID_BACK && s.child(id).is_null() {
+        return;
+    }
     if id < list::ROW_BASE {
         report_press(s, button_name(s, id), None);
     }
@@ -2037,6 +2040,14 @@ fn set_secret_level(s: &Surface, level: SecretLevel) {
             };
             style.apply(c);
             set_font(c, s.font(style));
+            unsafe {
+                SendMessageW(
+                    c,
+                    BM_SETCHECK,
+                    if selected { BST_CHECKED } else { BST_UNCHECKED } as usize,
+                    0,
+                );
+            }
             invalidate(c);
         }
     }
@@ -2657,6 +2668,14 @@ fn update_close_action(s: &Surface, action: CloseAction) {
                     };
                     style.apply(c);
                     set_font(c, s.font(style));
+                    unsafe {
+                        SendMessageW(
+                            c,
+                            BM_SETCHECK,
+                            if selected { BST_CHECKED } else { BST_UNCHECKED } as usize,
+                            0,
+                        );
+                    }
                     invalidate(c);
                 }
             }
@@ -2688,6 +2707,14 @@ fn update_theme(s: &Surface, choice: ThemeChoice) {
                     };
                     style.apply(c);
                     set_font(c, s.font(style));
+                    unsafe {
+                        SendMessageW(
+                            c,
+                            BM_SETCHECK,
+                            if selected { BST_CHECKED } else { BST_UNCHECKED } as usize,
+                            0,
+                        );
+                    }
                     invalidate(c);
                 }
             }

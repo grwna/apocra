@@ -1515,6 +1515,52 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app.on_timer(w);
                 0
             }
+            WM_NOTIFY => {
+                let hdr = &*(l as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW {
+                    let cd = &*(l as *const NMCUSTOMDRAW);
+                    let style = Style::of(cd.hdr.hwndFrom);
+                    if matches!(style, Style::Segment | Style::SegmentActive)
+                        && cd.dwDrawStage == CDDS_PREPAINT
+                    {
+                        let mut state = 0u32;
+                        if cd.uItemState & CDIS_SELECTED != 0 {
+                            state |= ODS_SELECTED;
+                        }
+                        if cd.uItemState & CDIS_FOCUS != 0 {
+                            state |= ODS_FOCUS;
+                        }
+                        if cd.uItemState & CDIS_DISABLED != 0 {
+                            state |= ODS_DISABLED;
+                        }
+                        if cd.uItemState & CDIS_SHOWKEYBOARDCUES == 0 {
+                            state |= ODS_NOFOCUSRECT;
+                        }
+                        let item = DRAWITEMSTRUCT {
+                            CtlType: ODT_BUTTON,
+                            CtlID: cd.hdr.idFrom as u32,
+                            itemID: 0,
+                            itemAction: ODA_DRAWENTIRE,
+                            itemState: state,
+                            hwndItem: cd.hdr.hwndFrom,
+                            hDC: cd.hdc,
+                            rcItem: cd.rc,
+                            itemData: 0,
+                        };
+                        let theme = app.theme.borrow();
+                        let fonts = s.fonts.borrow();
+                        draw_button(
+                            &item,
+                            &theme,
+                            &fonts,
+                            app.hover.get() == cd.hdr.hwndFrom,
+                            s.dpi.get(),
+                        );
+                        return CDRF_SKIPDEFAULT as LRESULT;
+                    }
+                }
+                0
+            }
             WM_DRAWITEM => {
                 let item = &*(l as *const DRAWITEMSTRUCT);
                 let theme = app.theme.borrow();
