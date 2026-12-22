@@ -1,7 +1,7 @@
 # Linux app
 
 Status: **deferred**; do not build until the owner asks. It would be built last; see the [roadmap](roadmap.md). Needs
-[platform split](platform-split.md).
+[platform split](archive/platform-split.md).
 
 > **Implementing agent:** updating the docs is part of this task, including the
 > [required README section](#required-readme-section). Re-read the earlier plans
@@ -49,11 +49,11 @@ Vault files are interchangeable between the two apps.
 
 | Plan | On Linux |
 |---|---|
-| [Restyle](restyle.md) | The design guide as GTK CSS, with the embedded font |
-| [New settings](new-settings.md) | Lock on logind `Lock`/`PrepareForSleep` and screen-saver activation. "Start when I sign in" writes `~/.config/autostart/latchkey.desktop`, honouring `Hidden=true`; with no tray it starts **minimised**, which a compositor may ignore. Compact rows and accent colour as on Windows |
+| [Restyle](archive/restyle.md) | The design guide as GTK CSS, with the embedded font |
+| [New settings](new-settings.md) | Lock on logind `Lock`/`PrepareForSleep` and screen-saver activation. "Start when I sign in" writes `~/.config/autostart/latchkey.desktop`, honouring `Hidden=true`; with no tray it starts **minimised**, which a compositor may ignore. Compact rows and the same fixed blue accent as on Windows |
 | [Password generator](password-generator.md), [encrypted backup](encrypted-backup.md) | Same behaviour |
-| [Secrets](secrets.md) | Same behaviour, with tabs on the list |
-| [CSV import](csv-import.md) | Same format and behaviour, with a GTK file chooser |
+| [Secrets](archive/secrets.md) | Same behaviour, with tabs on the list |
+| [CSV import](archive/csv-import.md) | Same format and behaviour, with a GTK file chooser |
 
 ## Design
 

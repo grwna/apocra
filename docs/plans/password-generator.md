@@ -1,6 +1,6 @@
 # Password generator
 
-Status: agreed. Build after [connected accounts](connected-accounts.md); see the
+Status: agreed. Build after [connected accounts](archive/connected-accounts.md); see the
 [roadmap](roadmap.md).
 
 > **Implementing agent:** updating the docs is part of this task.

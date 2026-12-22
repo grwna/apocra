@@ -1,6 +1,6 @@
 # Profiles: several people, one Windows login
 
-Status: agreed. Build after [connected-accounts](connected-accounts.md); see the
+Status: agreed. Build after [connected-accounts](archive/connected-accounts.md); see the
 [roadmap](roadmap.md).
 
 > **Implementing agent: updating the docs is part of this task.** Follow
@@ -42,7 +42,7 @@ they pick their name and type their own master password.
 ### Invalid vault, with profiles
 
 This changes the screen defined in
-[connected-accounts](connected-accounts.md#invalid-vault-file), which appears
+[connected-accounts](archive/connected-accounts.md#invalid-vault-file), which appears
 when the selected profile's file is classified as invalid or newer:
 
 - **Leave** returns to the lock screen with another profile selected. It quits
@@ -116,11 +116,11 @@ fn adopt_single_vault(&self) -> Result<()>
   `UnlockDone` and drop a result that does not match.
 - The picker is a `CBS_DROPDOWNLIST`. Route its `CBN_SELCHANGE` by id; it must not
   reach the settings handler (see the
-  [routing trap](connected-accounts.md#ui-srcui)).
+  [routing trap](archive/connected-accounts.md#ui-srcui)).
 - Pages: `Setup` gains a name field and Cancel (profiles mode); new
   `Page::RemoveProfile` (type the name).
 - Settings gets a **Profile** section in the side navigation added by
-  [restyle](restyle.md), holding rename and delete. Hidden under `--vault`.
+  [restyle](archive/restyle.md), holding rename and delete. Hidden under `--vault`.
 - Control ids: 120 picker, 121 add, 122 remove, 123 name field, 124 Profile
   navigation item, 125 rename, 126 delete.
 - Single instance: in profiles mode, derive the mutex name from the data

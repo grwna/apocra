@@ -1,7 +1,8 @@
 # Device sync: PC to PC on the local network
 
-Status: agreed. Build after [profiles](profiles.md); see the
-[roadmap](roadmap.md).
+Status: **deferred**; do not build until the owner asks. It depends on
+[connected accounts](connected-accounts.md), [secrets](secrets.md) and
+[profiles](profiles.md); see the [roadmap](roadmap.md).
 
 > **Implementing agent: updating the docs is part of this task**, including the
 > [notes the owner asked for](#required-notes-for-users). This is the app's first
