@@ -3,11 +3,13 @@
 
 use super::clipboard;
 use super::debug_console;
+use super::filter_popup::{self, FilterPopupState};
 use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
 use super::pages::{
     self, ID_EMAIL, ID_MASTER, ID_OK, ID_PLATFORM, ID_SEARCH, ID_SUGGEST, ID_TAGS_LIST,
+    ID_TAGS_SEARCH,
 };
 use super::suggest::{self, SuggestState};
 use super::tray;
@@ -58,7 +60,15 @@ const WINDOW_CLASS: &str = "ApocraWindow";
 const MODAL_CLASS: &str = "ApocraModal";
 const POPUP_W: i32 = 340;
 const POPUP_H: i32 = 460;
-pub const TITLEBAR_HEIGHT: i32 = 36;
+/// Title-bar height in logical pixels (96 DPI). Adjust alongside `TITLEBAR_ICON_PX`
+/// and `kit::TITLEBAR_TEXT_PX` to tune title-bar proportions.
+pub const TITLEBAR_HEIGHT: i32 = 40;
+/// Title-bar shield icon size in logical pixels (96 DPI). Roughly 1.3x the previous 18 px icon.
+pub const TITLEBAR_ICON_PX: i32 = 24;
+/// Lock/setup screen shield icon size in logical pixels (96 DPI) for the main window.
+pub const LOCK_SHIELD_MAIN_PX: i32 = 56;
+/// Lock/setup screen shield icon size in logical pixels (96 DPI) for the tray popup.
+pub const LOCK_SHIELD_POPUP_PX: i32 = 44;
 const TITLEBAR_BTN_W: i32 = 46;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -197,6 +207,10 @@ pub struct Surface {
     pub shield_rect: Cell<Option<RECT>>,
     shield_icon: Cell<HICON>,
     title_icon: Cell<HICON>,
+    /// Vertical scroll offset and bounds for `Page::Edit`.
+    pub edit_scroll: Cell<i32>,
+    pub edit_max_scroll: Cell<i32>,
+    pub edit_page_h: Cell<i32>,
     saved_focus: Cell<HWND>,
 }
 
@@ -224,6 +238,9 @@ impl Surface {
             shield_rect: Cell::new(None),
             shield_icon: Cell::new(null_mut()),
             title_icon: Cell::new(null_mut()),
+            edit_scroll: Cell::new(0),
+            edit_max_scroll: Cell::new(0),
+            edit_page_h: Cell::new(0),
             saved_focus: Cell::new(null_mut()),
         }
     }
@@ -268,11 +285,18 @@ impl Surface {
         if !old_title.is_null() {
             unsafe { DestroyIcon(old_title) };
         }
+        let shield_px = if self.is_popup() {
+            LOCK_SHIELD_POPUP_PX
+        } else {
+            LOCK_SHIELD_MAIN_PX
+        };
         self.shield_icon
-            .set(load_icon_sized(tray::ICON_SHIELD, scale(48, dpi)));
+            .set(load_icon_sized(tray::ICON_SHIELD, scale(shield_px, dpi)));
         if self.is_main() {
-            self.title_icon
-                .set(load_icon_sized(tray::ICON_SHIELD_HOLLOW, scale(16, dpi)));
+            self.title_icon.set(load_icon_sized(
+                tray::ICON_SHIELD_HOLLOW,
+                scale(TITLEBAR_ICON_PX, dpi),
+            ));
         }
     }
 
@@ -310,19 +334,27 @@ impl Surface {
         *self.edit_tags.borrow_mut() = EditTags::default();
         self.duplicate_target.set(None);
         self.secret_level.set(SecretLevel::Secret);
+        self.edit_scroll.set(0);
+        self.edit_max_scroll.set(0);
+        self.edit_page_h.set(0);
         self.tag_ids.borrow_mut().clear();
         self.selected_tag.set(None);
+        filter_popup::close();
         self.frames.borrow_mut().clear();
         self.panels.borrow_mut().clear();
         self.dividers.borrow_mut().clear();
         self.bars.borrow_mut().clear();
         self.shield_rect.set(None);
+        unsafe { SendMessageW(self.hwnd(), WM_SETREDRAW, 0, 0) };
         unsafe {
             let mut child = GetWindow(self.hwnd(), GW_CHILD);
             while !child.is_null() {
                 let next = GetWindow(child, GW_HWNDNEXT);
                 DestroyWindow(child);
                 child = next;
+            }
+            if !matches!(page, Page::Edit(_)) {
+                ShowScrollBar(self.hwnd(), SB_VERT, 0);
             }
         }
         self.page.set(page);
@@ -334,12 +366,37 @@ impl Surface {
         self.layout();
         if page == Page::List {
             if self.is_main() {
-                pages::populate_filter_combos(self);
+                pages::refresh_filter_buttons(self);
             }
             list::refilter(self, "");
         }
         if self.is_active() {
             pages::focus(self.default_focus());
+        }
+        unsafe {
+            SendMessageW(self.hwnd(), WM_SETREDRAW, 1, 0);
+            RedrawWindow(
+                self.hwnd(),
+                null(),
+                null_mut(),
+                RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+    }
+
+    fn set_edit_scroll(&self, next: i32) {
+        let clamped = next.clamp(0, self.edit_max_scroll.get());
+        if clamped != self.edit_scroll.get() {
+            self.edit_scroll.set(clamped);
+            self.layout();
+            unsafe {
+                RedrawWindow(
+                    self.hwnd(),
+                    null(),
+                    null_mut(),
+                    RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
         }
     }
 
@@ -412,7 +469,7 @@ impl Surface {
 
             // Left: hollow shield icon + Apocra title.
             let icon = self.title_icon.get();
-            let icon_s = d(16);
+            let icon_s = d(TITLEBAR_ICON_PX);
             let mut tx = d(12);
             if !icon.is_null() {
                 DrawIconEx(
@@ -429,7 +486,7 @@ impl Surface {
                 tx += icon_s + d(8);
             }
             let fonts = self.fonts.borrow();
-            let old_font = SelectObject(dc, fonts.button);
+            let old_font = SelectObject(dc, fonts.titlebar);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, theme.text);
             let title_text = wide("Apocra");
@@ -607,6 +664,7 @@ pub struct App {
     pub theme: RefCell<Theme>,
     pub main: Surface,
     pub popup: Surface,
+    pub filter_popup: FilterPopupState,
     unlocking: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     hover: Cell<HWND>,
@@ -914,11 +972,30 @@ impl App {
         for s in [&self.main, &self.popup] {
             if s.page.get() == Page::List {
                 if s.is_main() {
-                    pages::populate_filter_combos(s);
+                    pages::refresh_filter_buttons(s);
+                    filter_popup::refresh_if_open(s);
                 }
                 let query = get_text(s.child(ID_SEARCH));
                 list::refilter(s, &query);
             }
+        }
+    }
+
+    /// Re-reads account data into the other surface's list only, used after
+    /// `s.goto(Page::List)` has already populated and refiltered `s`.
+    pub fn refresh_other_list(&self, current: &Surface) {
+        let other = if current.is_main() {
+            &self.popup
+        } else {
+            &self.main
+        };
+        if other.page.get() == Page::List {
+            if other.is_main() {
+                pages::refresh_filter_buttons(other);
+                filter_popup::refresh_if_open(other);
+            }
+            let query = get_text(other.child(ID_SEARCH));
+            list::refilter(other, &query);
         }
     }
 
@@ -1021,6 +1098,7 @@ impl App {
                 );
             }
         }
+        filter_popup::on_theme_changed();
     }
 
     fn set_hover(&self, hwnd: HWND) {
@@ -1459,6 +1537,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         s.list.top.set(0);
                         list::refilter(s, &query);
                     }
+                    EN_CHANGE if id == ID_TAGS_SEARCH => {
+                        pages::populate_tags_list(s);
+                    }
                     EN_CHANGE if id == ID_PLATFORM || id == ID_EMAIL => {
                         suggest::refresh(s, id);
                     }
@@ -1575,6 +1656,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     );
                 } else if item.CtlType == ODT_COMBOBOX {
                     draw_combo_item(item, &theme, &fonts, s.dpi.get());
+                } else if item.CtlType == ODT_STATIC {
+                    draw_required_label(item, &theme, &fonts);
                 }
                 1
             }
@@ -1625,6 +1708,42 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 s.layout();
                 0
             }
+            WM_VSCROLL if matches!(s.page.get(), Page::Edit(_)) => {
+                let cur = s.edit_scroll.get();
+                let step = scale(28, s.dpi.get());
+                let page = s.edit_page_h.get().max(step);
+                let next = match loword(w) as i32 {
+                    x if x == SB_LINEUP => cur - step,
+                    x if x == SB_LINEDOWN => cur + step,
+                    x if x == SB_PAGEUP => cur - page,
+                    x if x == SB_PAGEDOWN => cur + page,
+                    x if x == SB_TOP => 0,
+                    x if x == SB_BOTTOM => s.edit_max_scroll.get(),
+                    x if x == SB_THUMBTRACK || x == SB_THUMBPOSITION => {
+                        let mut info = SCROLLINFO {
+                            cbSize: size_of::<SCROLLINFO>() as u32,
+                            fMask: SIF_TRACKPOS,
+                            nMin: 0,
+                            nMax: 0,
+                            nPage: 0,
+                            nPos: 0,
+                            nTrackPos: 0,
+                        };
+                        GetScrollInfo(hwnd, SB_VERT, &mut info);
+                        info.nTrackPos
+                    }
+                    _ => cur,
+                };
+                s.set_edit_scroll(next);
+                0
+            }
+            WM_MOUSEWHEEL if matches!(s.page.get(), Page::Edit(_)) => {
+                let delta = hiword(w) as u16 as i16 as i32;
+                let step = scale(48, s.dpi.get());
+                let move_px = (delta * step) / WHEEL_DELTA as i32;
+                s.set_edit_scroll(s.edit_scroll.get() - move_px);
+                0
+            }
             WM_GETMINMAXINFO if s.is_main() => {
                 let info = &mut *(l as *mut MINMAXINFO);
                 let dpi = dpi_of(hwnd);
@@ -1670,6 +1789,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     if s.is_popup() {
                         app.hide_popup();
                     }
+                } else if s.is_main() {
+                    filter_popup::on_main_activated();
                 }
                 DefWindowProcW(hwnd, msg, w, l)
             }
@@ -1694,6 +1815,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     observe::emit(|| Event::WindowHidden {
                         window: Window::Main,
                     });
+                    filter_popup::close();
                     s.mask_revealed();
                     s.wipe_import_state();
                     show(hwnd, false);
@@ -1812,6 +1934,8 @@ fn instance_tag(path: &std::path::Path) -> String {
 }
 
 pub fn run() {
+    // Before any window or `Fonts::new`; on failure the fonts fall back to Segoe UI.
+    super::kit::load_embedded_fonts();
     let options = options::from_args();
     let path = options.vault;
     let start_in_tray = options.start_in_tray;
@@ -1880,6 +2004,7 @@ pub fn run() {
         theme: RefCell::new(Theme::new(theme_choice)),
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
+        filter_popup: FilterPopupState::new(),
         unlocking: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
@@ -1892,6 +2017,7 @@ pub fn run() {
 
     register_window_class();
     list::register();
+    filter_popup::register();
     create_window(
         &state.main,
         "Apocra",
@@ -1940,6 +2066,9 @@ pub fn run() {
         if let Some(s) = surface
             && suggest::handle_key(s, &msg)
         {
+            continue;
+        }
+        if filter_popup::handle_key(&msg) {
             continue;
         }
         let handled = surface.is_some() && unsafe { IsDialogMessageW(root, &msg) } != 0;

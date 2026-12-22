@@ -42,23 +42,26 @@ pub fn suggest(values: &[String], typed: &str) -> Vec<String> {
 /// Combined search and facet filter for the account list.
 ///
 /// An account must satisfy `text` AND `platform` AND `email` AND `tags`.
-/// Within `tags`, matching any selected tag is enough.
+/// Within each of `platform`, `email` and `tags`, matching any selected
+/// value is enough; an empty list means no restriction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub text: String,
-    pub platform: Option<String>,
-    pub email: Option<String>,
+    /// Empty means all; otherwise any listed platform matches.
+    pub platform: Vec<String>,
+    /// Empty means all; otherwise any listed email matches.
+    pub email: Vec<String>,
     pub tags: Vec<TagId>,
 }
 
 impl Filter {
     pub fn is_active(&self) -> bool {
-        self.platform.is_some() || self.email.is_some() || !self.tags.is_empty()
+        !self.platform.is_empty() || !self.email.is_empty() || !self.tags.is_empty()
     }
 
     pub fn clear_facets(&mut self) {
-        self.platform = None;
-        self.email = None;
+        self.platform.clear();
+        self.email.clear();
         self.tags.clear();
     }
 
@@ -72,16 +75,18 @@ impl Filter {
             return false;
         }
 
-        if let Some(platform) = &self.platform
-            && normalise(&account.platform) != normalise(platform)
-        {
-            return false;
+        if !self.platform.is_empty() {
+            let own = normalise(&account.platform);
+            if !self.platform.iter().any(|p| normalise(p) == own) {
+                return false;
+            }
         }
 
-        if let Some(email) = &self.email
-            && normalise(&account.email) != normalise(email)
-        {
-            return false;
+        if !self.email.is_empty() {
+            let own = normalise(&account.email);
+            if !self.email.iter().any(|e| normalise(e) == own) {
+                return false;
+            }
         }
 
         self.tags.is_empty() || self.tags.iter().any(|t| account.tags.contains(t))
@@ -173,7 +178,7 @@ mod tests {
         assert!(by_text.matches(&notes));
 
         let by_platform = Filter {
-            platform: Some("github".to_owned()),
+            platform: vec!["github".to_owned()],
             ..Filter::default()
         };
         assert!(by_platform.is_active());
@@ -181,12 +186,31 @@ mod tests {
         assert!(!by_platform.matches(&gl));
 
         let by_email = Filter {
-            email: Some("ALICE@X.COM".to_owned()),
+            email: vec!["ALICE@X.COM".to_owned()],
             ..Filter::default()
         };
         assert!(by_email.matches(&gh));
         assert!(by_email.matches(&gl));
         assert!(!by_email.matches(&notes));
+
+        let multi_platform = Filter {
+            platform: vec!["github".to_owned(), " NOTES ".to_owned()],
+            ..Filter::default()
+        };
+        assert!(multi_platform.matches(&gh));
+        assert!(!multi_platform.matches(&gl));
+        assert!(multi_platform.matches(&notes));
+
+        let multi_email = Filter {
+            email: vec!["bob@x.com".to_owned(), "ALICE@x.com".to_owned()],
+            ..Filter::default()
+        };
+        assert!(multi_email.matches(&gh));
+        assert!(multi_email.matches(&gl));
+        assert!(multi_email.matches(&notes));
+        let mut cleared = multi_email;
+        cleared.clear_facets();
+        assert!(!cleared.is_active());
 
         let by_tags = Filter {
             tags: vec![t1, t3],
@@ -198,8 +222,8 @@ mod tests {
 
         let combined = Filter {
             text: "git".to_owned(),
-            platform: Some("GitHub".to_owned()),
-            email: Some("alice@x.com".to_owned()),
+            platform: vec!["GitHub".to_owned()],
+            email: vec!["alice@x.com".to_owned()],
             tags: vec![t1, t2],
         };
         assert!(combined.matches(&gh));
@@ -234,8 +258,8 @@ mod tests {
 
         let by_val = Filter {
             text: "example.test".to_owned(),
-            platform: Some("ignored".to_owned()),
-            email: Some("ignored@x.com".to_owned()),
+            platform: vec!["ignored".to_owned()],
+            email: vec!["ignored@x.com".to_owned()],
             tags: vec![t1],
         };
         assert!(by_val.matches_secret(&visible));

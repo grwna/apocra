@@ -8,10 +8,13 @@ ROOT = Path(__file__).resolve().parent.parent
 BRANDING = ROOT / "assets" / "branding"
 ASSETS = ROOT / "crates" / "win" / "assets"
 
+# Transparent padding is cropped away, keeping this fraction as a margin.
+CROP_MARGIN = 0.04
+
 ICONS = [
     ("apocra.png", "app.ico", [16, 24, 32, 48, 256]),
-    ("apocra_icon_nobg.png", "tray.ico", [16, 24, 32, 48, 256]),
-    ("apocra_icon_lock_nobg.png", "locked.ico", [16, 24, 32, 48, 256]),
+    ("apocra_shield_hollow.png", "tray.ico", [16, 24, 32, 48, 256]),
+    ("apocra_shield_hollow_locked.png", "locked.ico", [16, 24, 32, 48, 256]),
     ("apocra_shield.png", "shield.ico", [32, 48, 64, 96, 128]),
     ("apocra_shield_hollow.png", "shield_hollow.ico", [16, 20, 24, 32, 48]),
 ]
@@ -20,6 +23,18 @@ ICONS = [
 def fit_square(src: Image.Image, size: int) -> Image.Image:
     """Scales `src` to fit inside a transparent square canvas, preserving aspect ratio."""
     rgba = src.convert("RGBA")
+    bbox = rgba.getbbox()
+    if bbox is not None:
+        left, top, right, bottom = bbox
+        margin = round(max(right - left, bottom - top) * CROP_MARGIN)
+        rgba = rgba.crop(
+            (
+                max(0, left - margin),
+                max(0, top - margin),
+                min(rgba.width, right + margin),
+                min(rgba.height, bottom + margin),
+            )
+        )
     w, h = rgba.size
     if w == 0 or h == 0:
         raise ValueError("source image has zero dimension")

@@ -97,6 +97,10 @@ $ID_TAGS_LIST = 100; $ID_TAG_NAME = 101; $ID_TAG_SAVE = 102; $ID_TAG_DELETE = 10
 $ID_NAV_GENERAL = 160; $ID_NAV_SECURITY = 161; $ID_NAV_APPEARANCE = 162
 $ID_THEME_SYSTEM = 163; $ID_THEME_LIGHT = 164; $ID_THEME_DARK = 165
 $ID_CLOSE_TRAY = 166; $ID_CLOSE_QUIT = 167
+$ID_TAB_ACCOUNTS = 217; $ID_TAB_SECRETS = 218
+$ID_SECRET_NAME = 219; $ID_SECRET_KEY = 220; $ID_SECRET_VALUE = 221
+$ID_SECRET_VISIBLE = 222; $ID_SECRET_HIDDEN = 223; $ID_SECRET_SECRET = 224
+$ID_REQUIRED_NOTE = 230; $ID_FILTER_POPUP_SEARCH = 231; $ID_FILTER_POPUP_LIST = 232; $ID_TAGS_SEARCH = 233
 $ROW_BASE = 1000; $S_PLATFORM = 0; $S_EMAIL = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
 $S_COPY_EMAIL = 5; $S_COPY_USER = 6; $S_SEP = 7; $S_USER = 8
 $WM_TRAY = 0x8001; $NIN_SELECT = 0x400
@@ -1004,13 +1008,44 @@ if ($CloseWindow) {
     Type-Into $main $ID_TAG_NAME 'work'
     Click $main $ID_TAG_SAVE
     [void](WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -ge 1 } 2000)
+    Type-Into $main $ID_TAG_NAME 'personal'
+    Click $main $ID_TAG_SAVE
+    [void](WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -ge 2 } 2000)
+    Type-Into $main $ID_TAGS_SEARCH 'work'
+    Check 'tags search filters tag list' (WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -eq 1 } 2000)
+    Type-Into $main $ID_TAGS_SEARCH ''
+    Check 'clearing tags search restores tag list' (WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -eq 2 } 2000)
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
 
     Click $main $ID_FILTER
     Check 'filter panel opens' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_FILTER_PLATFORM)) } 2000)
+    Click $main $ID_FILTER_PLATFORM
+    $filterPopup = $null
+    [void](WaitFor {
+        $script:filterPopup = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraFilterPopup' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+        ($null -ne $script:filterPopup) -and (Has $script:filterPopup $ID_FILTER_POPUP_SEARCH) -and (Has $script:filterPopup $ID_FILTER_POPUP_LIST)
+    } 2000)
+    Check 'filter button opens custom ApocraFilterPopup' ($null -ne $script:filterPopup)
+    if ($null -ne $script:filterPopup) {
+        Click $main $ID_FILTER_PLATFORM
+        Check 'clicking filter button again closes popup' (WaitFor { -not [W]::IsWindowVisible($script:filterPopup) } 2000)
+    }
     Click $main $ID_FILTER_CLEAR
     Click $main $ID_FILTER
+
+    Click $main $ID_TAB_SECRETS
+    Check 'secrets tab opens' (WaitFor { Has $main $ID_ADD } 2000)
+    Click $main $ID_ADD
+    Check 'new secret page opens' (WaitFor { Has $main $ID_SECRET_VALUE } 2000)
+    Type-Into $main $ID_SECRET_NAME 'E2E API Key'
+    Type-Into $main $ID_SECRET_KEY 'API_KEY'
+    Type-Into $main $ID_SECRET_VALUE 'secret-value-e2e'
+    Click $main $ID_OK
+    Check 'saving a secret returns to list without crashing' (WaitFor { (-not $proc.HasExited) -and (Has $main $ID_SEARCH) } 3000)
+    Check 'saved secret appears in secrets list' (WaitFor { (VisibleRows $main) -contains 'E2E API Key' } 2000)
+    Click $main $ID_TAB_ACCOUNTS
+    [void](WaitFor { (VisibleRows $main).Count -ge 1 } 2000)
 
     Type-Into $main $ID_SEARCH 'ConnSvc'
     [void](WaitFor { (VisibleRows $main).Count -eq 1 })

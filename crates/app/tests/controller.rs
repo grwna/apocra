@@ -390,11 +390,30 @@ fn search_filtering_matches_name_and_username_case_insensitively() {
         .id;
     let filtered = ctrl.filter_accounts_with(&Filter {
         text: "git".to_owned(),
-        platform: Some("github".to_owned()),
-        email: Some("ALICE@EXAMPLE.COM".to_owned()),
+        platform: vec!["github".to_owned()],
+        email: vec!["ALICE@EXAMPLE.COM".to_owned()],
         tags: vec![work_id],
     });
     assert_eq!(filtered.len(), 1);
+
+    let multi = ctrl.filter_accounts_with(&Filter {
+        platform: vec!["github".to_owned(), "notes".to_owned()],
+        email: vec![
+            "ALICE@EXAMPLE.COM".to_owned(),
+            "other@example.com".to_owned(),
+        ],
+        ..Filter::default()
+    });
+    assert!(multi.len() >= filtered.len());
+    let platform_only = ctrl.filter_accounts_with(&Filter {
+        platform: vec!["github".to_owned(), "notes".to_owned()],
+        ..Filter::default()
+    });
+    let github_only = ctrl.filter_accounts_with(&Filter {
+        platform: vec!["github".to_owned()],
+        ..Filter::default()
+    });
+    assert!(platform_only.len() > github_only.len());
 }
 
 #[test]
@@ -763,8 +782,8 @@ fn secrets_controller_save_copy_reveal_filter_and_delete() {
         .id;
     let matched = ctrl.filter_secrets_with(&Filter {
         text: "deploy".to_owned(),
-        platform: Some("nonexistent".to_owned()),
-        email: Some("none@x.test".to_owned()),
+        platform: vec!["nonexistent".to_owned()],
+        email: vec!["none@x.test".to_owned()],
         tags: vec![ops_tag],
     });
     assert_eq!(matched, vec![hidden_id]);

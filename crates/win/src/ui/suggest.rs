@@ -20,6 +20,9 @@ pub struct SuggestState {
     pub active_field: Cell<i32>,
     /// True while updating the field text from an accepted suggestion.
     pub suppress: Cell<bool>,
+    /// Field ID and value just accepted, so follow-up focus/change events keep the list closed
+    /// until the user edits the field again.
+    dismissed: RefCell<Option<(i32, String)>>,
     pub items: RefCell<Vec<String>>,
 }
 
@@ -28,6 +31,7 @@ impl SuggestState {
         Self {
             active_field: Cell::new(0),
             suppress: Cell::new(false),
+            dismissed: RefCell::new(None),
             items: RefCell::new(Vec::new()),
         }
     }
@@ -35,6 +39,7 @@ impl SuggestState {
     pub fn clear(&self) {
         self.active_field.set(0);
         self.suppress.set(false);
+        self.dismissed.borrow_mut().take();
         self.items.borrow_mut().clear();
     }
 }
@@ -93,6 +98,21 @@ pub fn refresh(s: &Surface, field_id: i32) {
     }
 
     let typed = get_text(field);
+    let keep_closed = {
+        let mut dismissed = s.suggest.dismissed.borrow_mut();
+        match dismissed.as_ref() {
+            Some((id, val)) if *id == field_id && val == typed.as_str() => true,
+            Some((id, _)) if *id == field_id => {
+                dismissed.take();
+                false
+            }
+            _ => false,
+        }
+    };
+    if keep_closed {
+        hide(s);
+        return;
+    }
     let values = {
         let ctrl = app().ctrl.borrow();
         if field_id == ID_PLATFORM {
@@ -179,6 +199,7 @@ pub fn accept(s: &Surface) {
     if let Some(value) = text {
         let field = s.child(field_id);
         if !field.is_null() {
+            *s.suggest.dismissed.borrow_mut() = Some((field_id, value.clone()));
             s.suggest.suppress.set(true);
             set_text(field, &value);
             let len = value.encode_utf16().count();

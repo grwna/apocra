@@ -4,14 +4,14 @@
 
 A Cargo workspace with three crates:
 
-- **Core** (`crates/core`, package `latchkey`, `src/lib.rs`, `src/*.rs`,
+- **Core** (`crates/core`, package `apocra`, `src/lib.rs`, `src/*.rs`,
   `src/observe/`): everything that touches secrets or the file. No UI. Builds and
   tests on any platform.
-- **Shared app** (`crates/app`, package `latchkey-app`): platform-independent
+- **Shared app** (`crates/app`, package `apocra-app`): platform-independent
   behaviour shared by front ends (`Controller`, `Platform` trait, `Page`,
   `Options`, presets, search filtering, validation and status texts), with no
   UI toolkit and no OS calls.
-- **Windows front end** (`crates/win`, package `latchkey-win`, binary `latchkey`,
+- **Windows front end** (`crates/win`, package `apocra-win`, binary `apocra`,
   `src/main.rs` and `src/ui/`): Win32 windows, clipboard and tray. Compiled only
   for Windows.
 
@@ -22,12 +22,12 @@ A Cargo workspace with three crates:
           └──┼────────────────────────────────────────┼─────────────────┘
              │ Controller calls                       │ copy_secret /
              ▼                                        │ clear_clipboard
-          ┌─────────────── crates/app: latchkey-app (portable) ─────────────┐
+          ┌─────────────── crates/app: apocra-app (portable) ───────────────┐
           │ controller ── page   platform   presets   filter   text options │
           └──────────────────────────────┬──────────────────────────────────┘
                                          │ Vault API
                                          ▼
-          ┌─────────────────── crates/core: latchkey (portable) ────────────┐
+          ┌─────────────────── crates/core: apocra (portable) ──────────────┐
           │ vault ──▶ crypto ──▶ secret (locked, wiped buffers)             │
           │   │  └──▶ settings                                              │
           │   ▼                                                             │
@@ -72,11 +72,12 @@ security-relevant code be tested on Linux.
 | `app` | Process startup, global `App` state (`RefCell<Controller>`), `WinPlatform`, the two windows (`Surface`), window procedure, message loop, timer dispatch. |
 | `pages` | What each page contains, its layout, and wiring controls to `Controller`. |
 | `suggest` | Overlay listbox for Platform and Email suggestions on the Edit page. |
+| `filter_popup` | Custom multi-select searchable filter dropdown (`ApocraFilterPopup`) for Platform, Email, and Tags. |
 | `list` | The virtualised two-line account list and facet filter state. |
 | `kit` | Safe wrappers over Win32, theme, fonts, DPI scaling, checkable tag menu, owner-drawn buttons. |
 | `clipboard` | Writing a password, email or username with history/cloud exclusion markers, and clearing it (`Cleared`). |
 | `tray` | Notification-area icon and its menu. |
-| `options` | Supplies Windows' `%APPDATA%\Latchkey\vault.db` default to `latchkey_app::Options`. |
+| `options` | Supplies Windows' `%APPDATA%\Apocra\vault.db` default to `apocra_app::Options`. |
 | `debug_console` | Opens the debug terminal and installs the log sink. |
 
 ## Runtime model
@@ -145,7 +146,7 @@ Step-by-step versions are in [flows.md](knowledge-base/flows.md).
 | A screen | a `Page` variant |
 | A setting | `Settings` or `UiPrefs` |
 | A log destination | implement `observe::Sink` |
-| Another platform's UI | a new front end over the `latchkey` library |
+| Another platform's UI | a new front end over the `apocra` library |
 
 Recipes are in [development.md](development.md).
 

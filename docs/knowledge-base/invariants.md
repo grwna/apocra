@@ -43,7 +43,7 @@ Break one only deliberately, with the owner's agreement and updated docs.
 
 18. Operations that change data fail with `Locked` while locked.
 19. Changing the master password requires the current one.
-20. Auto-lock is postponed only by deliberate input to Latchkey.
+20. Auto-lock is postponed only by deliberate input to Apocra.
 21. Locking removes all account data from both windows.
 22. Every exit path under the app's control (quit, X, console close, session end)
     clears the clipboard first.

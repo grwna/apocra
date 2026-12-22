@@ -7,8 +7,7 @@ Schema version 2. Multi-byte integers are little-endian unless noted.
 SQLite, `PRAGMA application_id = 0x4C4B4559` ("LKEY"), `user_version = 2`.
 `open` checks both, validates required `meta` keys, and verifies all tables and
 columns of `accounts`, `deleted`, `secrets` and `deleted_secrets`. Default
-location `%APPDATA%\Apocra\vault.db` (falls back to legacy
-`%APPDATA%\Latchkey\vault.db` when only that exists). Connections set
+location `%APPDATA%\Apocra\vault.db`. Connections set
 `secure_delete = ON`, `synchronous = FULL`, `temp_store = MEMORY`.
 
 ```sql
@@ -99,7 +98,7 @@ XChaCha20-Poly1305.
 ## Additional authenticated data
 
 ```
-"latchkey/v1/" || field || 0x00 || vault_id (16) || id
+"apocra/v1/" || field || 0x00 || vault_id (16) || id
 ```
 
 | Value | `field` | `id` |
@@ -122,7 +121,7 @@ XChaCha20-Poly1305.
 | Secret history | `secret.history` | secret id |
 | Deleted secret history | `secret.deleted` | secret id |
 
-The `latchkey/v1/` prefix is preserved. For accounts, the `field` argument of
+The `apocra/v1/` prefix binds ciphertexts to Apocra. For accounts, the `field` argument of
 `seal_field` is both the AAD field and the log label; for secrets,
 `seal_secret_field` uses `secret.*` in AAD and `secrets.*` in log labels.
 

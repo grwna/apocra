@@ -33,8 +33,9 @@ Nothing has been released yet. This is what the first release will contain.
   import, and an optional prompt to delete the file afterwards (default **Keep**).
 - Two-line account rows with copy icons for email and username (using the same
   clipboard history exclusion and timed clearing as passwords).
-- A collapsible filter panel under the search box in the main window for platform,
-  email and tags.
+- A collapsible filter panel under the search box in the main window with
+  multi-select, searchable dropdowns for platform, email and tags.
+- Live search on the **Tags** page to filter the tag list.
 - An invalid-vault screen at startup for corrupt, unsupported or newer vault
   files, with **Start fresh** (renames the file aside) and **Leave**.
 - Passwords are write-only. They can be copied but never shown once saved.
@@ -49,11 +50,21 @@ Nothing has been released yet. This is what the first release will contain.
 - Debug mode (`--debug`, `--log-file`), which shows how data moves through the app
   without logging secrets.
 - The `--tray` and `--vault` command-line options.
+- Inter (Regular and SemiBold, SIL Open Font License 1.1) is bundled in the exe
+  (DEFLATE-compressed), so text looks the same on every machine. Paths and codes
+  use Consolas, and the debug terminal uses the system default console font.
 
 ### Changed
 
-- Rebranded from Latchkey to Apocra with new app, tray, and shield icons; legacy
-  `%APPDATA%\Latchkey\vault.db` vaults continue to open when no new vault exists.
+- Rebranded from Latchkey to Apocra with new app, hollow-shield tray, and shield
+  icons. Vaults now use the `apocra/v1/` authentication context; older
+  `latchkey`-era vaults are not opened.
+- Form polish: required fields show a red `*` with a `* required fields` note,
+  the New/Edit account page scrolls vertically at small window sizes, **Hide**
+  buttons use filled sage while **Show** stays dark, Ctrl+Backspace deletes the
+  previous word in all text fields (including password fields), platform
+  suggestions close on selection, and the Secret value field masks its text
+  only when the level is **Hidden** or **Secret**.
 - Restyled the Windows UI with flat surfaces, a sage accent (`#6CC49B`), a custom
   flat title bar, 56 px bordered account rows, row hover, and `Copy` buttons.
 - Replaced the single Settings screen with side navigation (General, Security,
@@ -66,3 +77,5 @@ Nothing has been released yet. This is what the first release will contain.
 
 - Changing a single setting or UI preference now preserves all other stored
   values instead of risking resets when another section is not visible.
+- Fixed a crash when saving a new or edited secret.
+- Reduced page-close flicker and save pauses when returning to the list.

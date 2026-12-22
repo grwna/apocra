@@ -19,8 +19,8 @@ path is printed. WSL can launch it directly:
 
 ```sh
 cargo win-test
-# ... Executable unittests src/main.rs (target/x86_64-pc-windows-gnu/debug/build/.../latchkey-<hash>.exe)
-./target/x86_64-pc-windows-gnu/debug/build/.../latchkey-<hash>.exe
+# ... Executable unittests src/main.rs (target/x86_64-pc-windows-gnu/debug/build/.../apocra-<hash>.exe)
+./target/x86_64-pc-windows-gnu/debug/build/.../apocra-<hash>.exe
 ```
 
 To get testable UI code, separate the arithmetic from the Win32 calls, as

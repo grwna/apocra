@@ -14,9 +14,9 @@
 
 - **`CBN_SELCHANGE` and `LBN_SELCHANGE` share numeric value `1`.** Route
   `WM_COMMAND` notifications strictly by control ID: save Settings only for the
-  three settings combo IDs (`ID_AUTOLOCK`, `ID_CACHE`, `ID_CLIPCLEAR`), filter
-  combos for `80`/`81`, and `LBN_SELCHANGE` for `ID_SUGGEST` (61) and
-  `ID_TAGS_LIST` (100).
+  three settings combo IDs (`ID_AUTOLOCK`, `ID_CACHE`, `ID_CLIPCLEAR`), and
+  `LBN_SELCHANGE` for `ID_SUGGEST` (61), `ID_TAGS_LIST` (100), and
+  `ID_FILTER_POPUP_LIST` (232).
 - `set_aside` must move `<file>-journal` alongside `<file>` or SQLite can
   replay the old journal into a newly created vault.
 - Holding `app().ctrl.borrow_mut()` across a message box, `goto`, `SetFocus` or

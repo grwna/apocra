@@ -111,13 +111,14 @@ The UI uses sharp 0–2 px flat surfaces, a fixed sage accent (`#6CC49B`) with d
 ink (`#14171D`), cached GDI brushes/pens per theme (dark, light, and Windows High
 Contrast), side-navigated Settings sections, a custom flat title bar using
 `WM_NCCALCSIZE`/`WM_NCHITTEST` (keeping snap layouts and resize edges), owner-drawn
-native `COMBOBOX` controls (preserving keyboard, screen readers, and `CB_*`
-messages), push-like auto radio buttons for segmented choices, and a custom themed
-delete confirmation modal (`ApocraModal`). Single-field updates
+native `COMBOBOX` controls for Settings (preserving keyboard, screen readers, and
+`CB_*` messages), custom themed multi-select searchable filter popups
+(`ApocraFilterPopup`) for Platform, Email, and Tags, push-like auto radio
+buttons for segmented choices, and a custom themed delete confirmation modal
+(`ApocraModal`). Single-field updates
 (`Controller::update_setting` / `update_ui_pref`) prevent unmounted Settings
 sections from resetting stored values. **Cost:** extra Win32 non-client and
-owner-draw code, and GDI fallback fonts until Inter/JetBrains Mono `.ttf` files
-are bundled.
+owner-draw code, and GDI font registration and fallback handling.
 
 ### Connected accounts decisions
 - **Per-account platforms and emails (no separate tables):** gives connected

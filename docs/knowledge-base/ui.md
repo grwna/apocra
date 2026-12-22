@@ -14,10 +14,14 @@ and their `BackAction` rules live in `crates/app/src/page.rs`. `Page::Edit(None)
 is a new account.
 
 The main window replaces native chrome with a custom flat title bar
-(`TITLEBAR_HEIGHT = 36`, `WM_NCCALCSIZE`, `WM_NCHITTEST`): `ICON_SHIELD_HOLLOW`
-and `Apocra` on the left, hairline-divided minimize/maximize/close buttons on the
-right (`HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` preserve Windows snap layouts).
-The tray popup has no shield mark.
+(`TITLEBAR_HEIGHT = 40`, `WM_NCCALCSIZE`, `WM_NCHITTEST`): `ICON_SHIELD_HOLLOW`
+(`TITLEBAR_ICON_PX = 24`) and `Apocra` (`kit::TITLEBAR_TEXT_PX = 16`) on the
+left, hairline-divided minimize/maximize/close buttons on the right
+(`HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` preserve Windows snap layouts).
+Lock/setup screens draw `ICON_SHIELD` at `LOCK_SHIELD_MAIN_PX = 56` (main) and
+`LOCK_SHIELD_POPUP_PX = 44` (popup). The tray popup has no shield mark. The
+unlocked and locked tray icons are generated from `apocra_shield_hollow.png` and
+`apocra_shield_hollow_locked.png`.
 
 ## Control ids (`pages.rs`, `list.rs`)
 
@@ -37,6 +41,7 @@ The tray popup has no shield mark.
 | 160–167 | Settings nav (General 160, Security 161, Appearance 162), Theme segmented radios (System 163, Light 164, Dark 165), Close action segmented radios (Tray 166, Quit 167) |
 | 206–212 | Import from CSV button (206), Choose file (207), import list (208), Import confirm (209), Delete the file (210), Keep (211), detail text (212) |
 | 217–224 | List tabs (Accounts 217, Secrets 218), secret name (219), secret key (220), secret value (221), level segmented radios (Visible 222, Hidden 223, Secret 224) |
+| 230–233 | required-fields note (230), filter popup search (231), filter popup list (232), Tags page search (233) |
 | 999 | empty-list message |
 | 1000+ | rows: `1000 + row*10 + slot` (platform/name 0, email/key 1, copy 2, edit 3, delete 4, copy email 5, copy username 6, separator 7, username/value 8, show/hide 9) |
 
@@ -70,8 +75,23 @@ The tray popup has no shield mark.
   top-level window.
 - `CBN_SELCHANGE` and `LBN_SELCHANGE` share numeric code `1`, so `WM_COMMAND`
   routes strictly by control ID: settings combos only (`ID_AUTOLOCK`, `ID_CACHE`,
-  `ID_CLIPCLEAR`), filter combos (`80`, `81`), suggestion listbox (`61`) and tags
-  list (`100`).
+  `ID_CLIPCLEAR`), suggestion listbox (`61`) and tags list (`100`).
+- Filter buttons (`80`–`82`) open the custom themed `ApocraFilterPopup` window
+  (`crates/win/src/ui/filter_popup.rs`), with a search box (`231`), `All` pinned
+  at the top, and multi-select checkmarks. Selecting an option does not close
+  the popup; clicking outside, clicking its button again, or pressing Esc closes
+  it.
+- All edit controls (including masked password fields in `SECRET_FIELDS`) are
+  subclassed so Ctrl+Backspace deletes the previous word instead of inserting
+  `0x7F`.
+- Accepting a platform suggestion from `ID_SUGGEST` closes the suggestion
+  listbox, matching Email.
+- On `Page::EditSecret`, `ID_SECRET_VALUE` is masked only when Level is `Hidden`
+  or `Secret`, and displayed in plaintext when Level is `Visible`, updating
+  immediately when switching levels.
+- `Page::Edit` scrolls vertically so all fields and buttons stay reachable at
+  the minimum window size. Required fields show a red `*` marker with a
+  `* required fields` note (`ID_REQUIRED_NOTE`, 230).
 - Owner-drawn buttons are not push buttons to the dialog manager, so
   `click_focused_button` redirects Enter to the focused button.
 - `WM_COMMAND` handles clicks (posted as `WM_APP_CLICK`), `EN_CHANGE` on search,
@@ -98,13 +118,17 @@ The tray popup has no shield mark.
 - Edit controls sit inside flat 1 px bordered frames painted by the parent
   (`frames`). Panels, dividers, and bars are painted by the parent too.
 - `Theme` caches GDI brushes and pens per theme (dark, light, and Windows High
-  Contrast via `SPI_GETHIGHCONTRAST` + `GetSysColor`). `Fonts` requests `Inter`,
-  `JetBrains Mono` and `Segoe MDL2 Assets` (copy/check/chevron glyphs) at
-  DPI-scaled sizes.
+  Contrast via `SPI_GETHIGHCONTRAST` + `GetSysColor`). `Fonts` uses the
+  DEFLATE-compressed embedded Inter (`Inter_18pt-Regular.ttf.deflate`,
+  `Inter_18pt-SemiBold.ttf.deflate`, inflated via `inflate.rs` at startup; Segoe
+  UI if it fails), `Consolas` (`Style::Mono`, `Style::PanelMono`), and
+  `Segoe MDL2 Assets` (copy/check/chevron glyphs) at DPI-scaled sizes. Never
+  create a font with `FF_DONTCARE`: it maps to a bitmap font.
 - `Style` is stored in each control's `GWLP_USERDATA`; it selects font and colour.
   Controls: `Primary`, `Tonal`, `Outline`, `Danger`, `DangerSolid`, `Icon`,
   `IconActive`, `NavItem`, `NavActive`, `Segment`, `SegmentActive`, `Tab`,
-  `TabActive`, `Toggle`.
+  `TabActive`, `Toggle`. **Hide** buttons use filled sage (`Style::Primary`)
+  while **Show** buttons remain dark (`Style::Outline` / `Style::Tonal`).
 - Native `COMBOBOX` controls use `CBS_OWNERDRAWFIXED | CBS_HASSTRINGS` and
   `subclass_combo` to match the theme while preserving keyboard, screen readers,
   and `CB_*` messages.

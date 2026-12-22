@@ -24,7 +24,7 @@ pub enum Error {
     Corrupt,
     /// The file is not a vault this version understands.
     UnsupportedFormat,
-    /// The vault was written by a newer version of Latchkey.
+    /// The vault was written by a newer version of Apocra.
     NewerVersion,
     /// Saving would duplicate another account on the same platform.
     Duplicate {
@@ -48,7 +48,7 @@ impl fmt::Display for Error {
             Error::Corrupt => f.write_str("This entry is damaged or has been tampered with."),
             Error::UnsupportedFormat => f.write_str("This file is not a supported vault."),
             Error::NewerVersion => {
-                f.write_str("This vault was made by a newer version. Update Latchkey.")
+                f.write_str("This vault was made by a newer version. Update Apocra.")
             }
             Error::Duplicate { reason, .. } => f.write_str(match reason {
                 DuplicateReason::SameEmail => {

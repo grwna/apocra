@@ -732,7 +732,7 @@ pub struct Vault {
 
 fn aad(vault_id: &[u8; 16], field: &str, id: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + field.len() + id.len());
-    out.extend_from_slice(b"latchkey/v1/");
+    out.extend_from_slice(b"apocra/v1/");
     out.extend_from_slice(field.as_bytes());
     out.push(0);
     out.extend_from_slice(vault_id);

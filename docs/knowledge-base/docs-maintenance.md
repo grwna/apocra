@@ -28,7 +28,7 @@ Update the docs if someone relying on them would now be **wrong**, or would be
 | Build flags, toolchain, dependencies | runbook, development, KB/code-map |
 | Test layout, helpers, commands or end-to-end prerequisites | testing |
 | A procedure for adding things has new or fewer steps | development recipes |
-| Colours, fonts, sizes or how a component looks or behaves | design-guide (update its status once implemented) |
+| Colours, fonts, sizes or how a component looks or behaves | style-guide (update its status once implemented) |
 | A choice a future reader might question | design-decisions |
 | A non-obvious trap discovered | KB/gotchas |
 | A problem found but not fixed | new file in gaps/ |

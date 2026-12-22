@@ -4,6 +4,8 @@
 mod app;
 mod clipboard;
 mod debug_console;
+mod filter_popup;
+mod inflate;
 mod kit;
 mod list;
 mod options;

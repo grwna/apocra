@@ -5,7 +5,7 @@
 ```
 Cargo.toml          workspace, shared package metadata and profiles
 crates/
-  core/             package `latchkey`, portable core
+  core/             package `apocra`, portable core
     src/
       lib.rs            core crate root and re-exports
       vault.rs          encrypted store and session (+ most tests)
@@ -19,7 +19,7 @@ crates/
     tests/
       observe_no_secrets.rs
     examples/bench.rs
-  app/              package `latchkey-app`, shared behaviour (no UI/OS)
+  app/              package `apocra-app`, shared behaviour (no UI/OS)
     src/
       lib.rs            crate root and re-exports
       controller.rs     Controller owning Vault, timers, lock, copy, forms
@@ -31,7 +31,7 @@ crates/
       text.rs           shared validation and status/confirmation texts
     tests/
       controller.rs     unit tests using a fake Platform
-  win/              package `latchkey-win`, binary `latchkey`
+  win/              package `apocra-win`, binary `apocra`
     src/
       main.rs           binary; declares `mod ui` on Windows, stub elsewhere
       ui/
@@ -39,17 +39,22 @@ crates/
         app.rs          App, WinPlatform, Surface, window_proc, message loop
         pages.rs        control ids, build, layout, wiring to Controller
         suggest.rs      Edit-page suggestion listbox overlay
+        filter_popup.rs custom multi-select searchable filter dropdown (`ApocraFilterPopup`)
         list.rs         two-line pooled account list and filter state
         kit.rs          Win32 helpers, Theme, Style, Fonts, tag popup menu, draw_button
         clipboard.rs    copy_value, copy_secret, clear_if_ours (returns Cleared)
         tray.rs         notification icon and menu
-        options.rs      Windows default vault path -> latchkey_app::Options
+        options.rs      Windows default vault path -> apocra_app::Options
+        inflate.rs      raw DEFLATE decoder for the embedded fonts
         debug_console.rs
-    assets/             app.rc, app.manifest, app.ico, locked.ico
+    assets/             app.rc, app.manifest, app.ico, tray.ico, locked.ico,
+                        shield.ico, shield_hollow.ico,
+                        fonts/*.ttf.deflate (from tools/compress_fonts.py)
     build.rs            embeds assets on Windows
 tests/e2e/e2e.ps1, run.sh
 tools/
   check.sh              formatting, lint, test and Windows build checks
+  compress_fonts.py     regenerates crates/win/assets/fonts/*.deflate
   make_icons.py
 .githooks/
   pre-commit
@@ -80,7 +85,7 @@ tools/
 | What counts as activity | `crates/win/src/ui/app.rs` `on_loop_message`, `WM_COMMAND` |
 | Copy and clipboard | `crates/app/src/controller.rs` `copy_password`, `clear_clipboard`; `crates/win/src/ui/clipboard.rs` |
 | Lock and quit | `crates/app/src/controller.rs` `lock`, `shutdown`; `crates/win/src/ui/app.rs` `lock`, `quit`, `shutdown` |
-| Search and filters | `crates/core/src/query.rs` `Filter`, `suggest`; `crates/app/src/filter.rs` `filter_accounts_with`; `crates/win/src/ui/list.rs` `refilter` |
+| Search and filters | `crates/core/src/query.rs` `Filter`, `suggest`; `crates/app/src/filter.rs` `filter_accounts_with`; `crates/win/src/ui/list.rs` `refilter`; `crates/win/src/ui/filter_popup.rs` |
 | Suggestion overlay | `crates/win/src/ui/suggest.rs` |
 | Invalid vault handling | `crates/core/src/vault.rs` `Vault::open`, `set_aside`; `crates/win/src/ui/app.rs`, `pages.rs` |
 | Page identity and back nav | `crates/app/src/page.rs` `Page`, `BackAction` |

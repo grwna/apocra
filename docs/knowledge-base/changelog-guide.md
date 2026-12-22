@@ -36,7 +36,7 @@ only when it has an entry.
 - Edit an existing unreleased bullet instead of adding a second one about the same
   feature. If a feature is added and removed before release, delete its bullet.
 - If the vault format changes, say so under Changed, including whether older
-  versions of Latchkey can still open the vault.
+  versions of Apocra can still open the vault.
 - If something weakens or limits protection, say so plainly under Security.
 - Once there is more than one platform, start a bullet with `Windows:` or `Linux:`
   if it applies to only that one.

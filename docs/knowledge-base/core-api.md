@@ -70,8 +70,10 @@ Free function:
 - `normalise(value) -> String` — `trim().to_lowercase()`.
 - `suggest(values, typed) -> Vec<String>` — prefix matches first, then substring
   matches, each alphabetical ignoring case; empty when no match or exact-only match.
-- `Filter { text, platform, email, tags }` with `is_active()`, `clear_facets()`,
-  `matches(&Account)`, and `matches_secret(&SecretEntry)`.
+- `Filter { text: String, platform: Vec<String>, email: Vec<String>, tags: Vec<TagId> }`
+  with `is_active()`, `clear_facets()`, `matches(&Account)`, and
+  `matches_secret(&SecretEntry)`. Within each of `platform`, `email` and `tags`,
+  matching any selected value is enough; an empty list means no restriction.
 
 ## Types
 

@@ -15,7 +15,7 @@ from a `\\wsl$` path is not recommended.
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the tray (ignored if no vault exists yet) |
-| `--vault <path>` | Use another vault file (default `%APPDATA%\Apocra\vault.db`; falls back to legacy `%APPDATA%\Latchkey\vault.db` if only that exists) |
+| `--vault <path>` | Use another vault file (default `%APPDATA%\Apocra\vault.db`) |
 | `--debug` | Show a live log in a terminal |
 | `--log-file <path>` | Also write the log to a file; implies `--debug` |
 
@@ -67,7 +67,7 @@ contains the Windows user name) and data sizes.
 The vault is one file. There is no recovery for a forgotten master password, and
 no built-in export.
 
-- **Back up:** quit Apocra, then copy `%APPDATA%\Apocra\vault.db` (or legacy `%APPDATA%\Latchkey\vault.db`).
+- **Back up:** quit Apocra, then copy `%APPDATA%\Apocra\vault.db`.
 - **Restore:** quit Apocra, put the copy back. It opens with the master password
   in use when the copy was made.
 - **Move to another PC:** copy the file; it is not tied to the machine.

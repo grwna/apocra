@@ -7,6 +7,8 @@
 
 use apocra::{SecretBuf, Tag, TagId, ThemeChoice};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -21,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use zeroize::{Zeroize, Zeroizing};
 
 pub use windows_sys::Win32::System::SystemServices::{
-    SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX,
+    SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_OWNERDRAW,
 };
 
 pub const ICON_COPY: &str = "\u{E8C8}";
@@ -279,6 +281,7 @@ pub struct Theme {
     pub control_hover: u32,
     pub text: u32,
     pub muted: u32,
+    pub accent: u32,
     pub accent_ink: u32,
     pub danger: u32,
     pub danger_ink: u32,
@@ -407,6 +410,7 @@ impl Theme {
                 control_hover,
                 text,
                 muted,
+                accent,
                 accent_ink,
                 danger,
                 danger_ink,
@@ -586,6 +590,9 @@ pub enum Style {
     IconActive,
     Tab,
     TabActive,
+    Mono,
+    PanelMono,
+    RequiredLabel,
 }
 
 impl Style {
@@ -616,6 +623,9 @@ impl Style {
             23 => Style::IconActive,
             24 => Style::Tab,
             25 => Style::TabActive,
+            26 => Style::Mono,
+            27 => Style::PanelMono,
+            28 => Style::RequiredLabel,
             _ => Style::Body,
         }
     }
@@ -627,7 +637,12 @@ impl Style {
     pub fn is_on_panel(self) -> bool {
         matches!(
             self,
-            Style::PanelLabel | Style::PanelMuted | Style::PanelStrong | Style::PanelSmall
+            Style::PanelLabel
+                | Style::PanelMuted
+                | Style::PanelStrong
+                | Style::PanelSmall
+                | Style::PanelMono
+                | Style::RequiredLabel
         )
     }
 
@@ -639,11 +654,15 @@ impl Style {
     }
 }
 
-/// The font set for one DPI. Requests Inter for UI and JetBrains Mono for
-/// monospace; Windows GDI falls back cleanly to system UI/monospace fonts
-/// when they are not installed.
+/// Title-bar "Apocra" wordmark size in logical pixels (96 DPI).
+/// Adjust this constant to scale the title-bar text (1.2x of the previous 13 px).
+pub const TITLEBAR_TEXT_PX: i32 = 16;
+
+/// The font set for one DPI. Uses the embedded Inter when it loaded, Segoe UI
+/// otherwise. Monospace is Consolas.
 pub struct Fonts {
     pub title: HFONT,
+    pub titlebar: HFONT,
     pub section: HFONT,
     pub body: HFONT,
     pub secondary: HFONT,
@@ -653,7 +672,62 @@ pub struct Fonts {
     pub icon: HFONT,
 }
 
-fn create_font(face: &str, px: i32, weight: u32, dpi: i32) -> HFONT {
+const INTER_REGULAR_FACE: &str = "Inter 18pt";
+const INTER_SEMIBOLD_FACE: &str = "Inter 18pt SemiBold";
+
+fn font_files() -> Option<[Vec<u8>; 2]> {
+    use super::inflate::inflate_raw;
+    Some([
+        inflate_raw(include_bytes!(
+            "../../assets/fonts/Inter_18pt-Regular.ttf.deflate"
+        ))?,
+        inflate_raw(include_bytes!(
+            "../../assets/fonts/Inter_18pt-SemiBold.ttf.deflate"
+        ))?,
+    ])
+}
+
+static INTER_LOADED: AtomicBool = AtomicBool::new(false);
+// The handles stay registered until the process ends, so they are only kept.
+static FONT_HANDLES: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// Registers the embedded Inter fonts for this process only. Call once at
+/// startup, before any `Fonts::new`. Returns whether both faces loaded.
+pub fn load_embedded_fonts() -> bool {
+    let Some(files) = font_files() else {
+        return false;
+    };
+    let mut handles = Vec::new();
+    let mut all_ok = true;
+    for bytes in files {
+        let mut count = 0u32;
+        // SAFETY: the pointer and length describe a live buffer; GDI copies the
+        // font, so the buffer can be freed right after.
+        let handle = unsafe {
+            AddFontMemResourceEx(
+                bytes.as_ptr().cast(),
+                bytes.len() as u32,
+                null_mut(),
+                std::ptr::from_mut(&mut count),
+            )
+        };
+        if handle.is_null() || count == 0 {
+            all_ok = false;
+            break;
+        }
+        handles.push(handle as usize);
+    }
+    if !handles.is_empty() {
+        let _ = FONT_HANDLES.set(handles);
+    }
+    if all_ok {
+        INTER_LOADED.store(true, Ordering::Relaxed);
+    }
+    all_ok
+}
+
+/// TrueType only and an explicit family, so the mapper never picks a bitmap font.
+fn create_font(face: &str, px: i32, weight: u32, dpi: i32, pitch_family: u8) -> HFONT {
     unsafe {
         CreateFontW(
             -scale(px, dpi),
@@ -665,10 +739,10 @@ fn create_font(face: &str, px: i32, weight: u32, dpi: i32) -> HFONT {
             0,
             0,
             DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
+            OUT_TT_ONLY_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
             CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            pitch_family as u32,
             wide(face).as_ptr(),
         )
     }
@@ -676,15 +750,22 @@ fn create_font(face: &str, px: i32, weight: u32, dpi: i32) -> HFONT {
 
 impl Fonts {
     pub fn new(dpi: i32) -> Self {
+        let ui = DEFAULT_PITCH | FF_SWISS;
+        let (regular, semibold) = if INTER_LOADED.load(Ordering::Relaxed) {
+            (INTER_REGULAR_FACE, INTER_SEMIBOLD_FACE)
+        } else {
+            ("Segoe UI", "Segoe UI")
+        };
         Self {
-            title: create_font("Inter", 20, FW_SEMIBOLD, dpi),
-            section: create_font("Inter", 16, FW_SEMIBOLD, dpi),
-            body: create_font("Inter", 14, FW_NORMAL, dpi),
-            secondary: create_font("Inter", 13, FW_NORMAL, dpi),
-            button: create_font("Inter", 13, FW_SEMIBOLD, dpi),
-            small: create_font("Inter", 12, FW_NORMAL, dpi),
-            mono: create_font("JetBrains Mono", 13, FW_NORMAL, dpi),
-            icon: create_font("Segoe MDL2 Assets", 13, FW_NORMAL, dpi),
+            title: create_font(semibold, 20, FW_SEMIBOLD, dpi, ui),
+            titlebar: create_font(semibold, TITLEBAR_TEXT_PX, FW_SEMIBOLD, dpi, ui),
+            section: create_font(semibold, 16, FW_SEMIBOLD, dpi, ui),
+            body: create_font(regular, 14, FW_NORMAL, dpi, ui),
+            secondary: create_font(regular, 13, FW_NORMAL, dpi, ui),
+            button: create_font(semibold, 13, FW_SEMIBOLD, dpi, ui),
+            small: create_font(regular, 12, FW_NORMAL, dpi, ui),
+            mono: create_font("Consolas", 13, FW_NORMAL, dpi, FIXED_PITCH | FF_MODERN),
+            icon: create_font("Segoe MDL2 Assets", 13, FW_NORMAL, dpi, ui),
         }
     }
 
@@ -695,6 +776,7 @@ impl Fonts {
             Style::Muted | Style::PanelMuted => self.secondary,
             Style::Small | Style::PanelSmall => self.small,
             Style::Icon | Style::IconActive => self.icon,
+            Style::Mono | Style::PanelMono => self.mono,
             Style::Strong
             | Style::PanelStrong
             | Style::Primary
@@ -707,6 +789,7 @@ impl Fonts {
             | Style::TabActive => self.button,
             Style::Body
             | Style::PanelLabel
+            | Style::RequiredLabel
             | Style::Error
             | Style::Field
             | Style::NavItem
@@ -721,6 +804,7 @@ impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
             DeleteObject(self.title);
+            DeleteObject(self.titlebar);
             DeleteObject(self.section);
             DeleteObject(self.body);
             DeleteObject(self.secondary);
@@ -1353,11 +1437,154 @@ unsafe extern "system" fn combo_subclass_proc(
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
+/// Draws an owner-drawn `STATIC` label that highlights a trailing `" *"` or
+/// leading `"* "` marker in `theme.danger`.
+pub fn draw_required_label(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts) {
+    let dc = item.hDC;
+    let rc = item.rcItem;
+    let raw = read_units(item.hwndItem);
+    let text = String::from_utf16_lossy(&raw);
+    let is_note = text.starts_with("* ");
+    let font = if is_note { fonts.small } else { fonts.body };
+    unsafe {
+        FillRect(dc, &rc, theme.panel_brush());
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+
+        let draw_part = |part: &str, x: i32, color: u32| -> i32 {
+            let units = wide(part);
+            let len = (units.len() - 1) as i32;
+            SetTextColor(dc, color);
+            let mut prc = RECT {
+                left: x,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            DrawTextW(
+                dc,
+                units.as_ptr(),
+                len,
+                &mut prc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let mut size = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, units.as_ptr(), len, &mut size);
+            size.cx
+        };
+
+        if let Some(rest) = text.strip_prefix('*') {
+            let star_w = draw_part("*", rc.left, theme.danger);
+            draw_part(rest, rc.left + star_w, theme.muted);
+        } else if let Some(prefix) = text.strip_suffix('*') {
+            let prefix_w = draw_part(prefix, rc.left, theme.text);
+            draw_part("*", rc.left + prefix_w, theme.danger);
+        } else {
+            draw_part(&text, rc.left, theme.text);
+        }
+
+        SelectObject(dc, old_font);
+    }
+}
+
+unsafe extern "system" fn combolbox_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetClientRect(hwnd, &mut rc);
+            FillRect(
+                w as HDC,
+                &rc,
+                super::app::app().theme.borrow().panel_brush(),
+            );
+        }
+        return 1;
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
 /// Subclasses a native `COMBOBOX` so the closed box matches the Apocra design
 /// while keeping native keyboard handling, screen readers, and `CB_*` messages.
+/// Also subclasses its dropdown `COMBOLBOX` to eliminate the white erase flash.
 pub fn subclass_combo(hwnd: HWND) {
     unsafe {
         SetWindowSubclass(hwnd, Some(combo_subclass_proc), 1, 0);
+        let mut cbi: COMBOBOXINFO = std::mem::zeroed();
+        cbi.cbSize = size_of::<COMBOBOXINFO>() as u32;
+        if GetComboBoxInfo(hwnd, &mut cbi) != 0 && !cbi.hwndList.is_null() {
+            SetWindowSubclass(cbi.hwndList, Some(combolbox_subclass_proc), 4, 0);
+        }
+    }
+}
+
+/// Returns the start index in `units` after deleting the previous word from `cursor`.
+fn prev_word_boundary(units: &[u16], cursor: usize) -> usize {
+    let mut i = cursor.min(units.len());
+    let is_ws = |u: u16| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace);
+    while i > 0 && is_ws(units[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && !is_ws(units[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+/// Subclasses an `EDIT` control so Ctrl+Backspace (`WM_CHAR` 0x7F) deletes the
+/// previous word cleanly instead of inserting a DEL control character.
+pub fn subclass_ctrl_backspace(hwnd: HWND) {
+    unsafe extern "system" fn proc_fn(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_CHAR && w == 0x7F {
+            let mut start: u32 = 0;
+            let mut end: u32 = 0;
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    EM_GETSEL,
+                    (&raw mut start) as usize,
+                    (&raw mut end) as isize,
+                );
+            }
+            if start != end {
+                unsafe { SendMessageW(hwnd, EM_REPLACESEL, 1, wide("").as_ptr() as isize) };
+                return 0;
+            }
+            let len = unsafe { SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0) }.max(0) as usize;
+            let mut buf = Zeroizing::new(vec![0u16; len + 1]);
+            let got =
+                unsafe { SendMessageW(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize) }
+                    .max(0) as usize;
+            let new_start = prev_word_boundary(&buf[..got.min(len)], end as usize);
+            buf.zeroize();
+            unsafe {
+                SendMessageW(hwnd, EM_SETSEL, new_start, end as isize);
+                SendMessageW(hwnd, EM_REPLACESEL, 1, wide("").as_ptr() as isize);
+            }
+            return 0;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+    unsafe {
+        SetWindowSubclass(hwnd, Some(proc_fn), 3, 0);
     }
 }
 
@@ -1481,4 +1708,25 @@ pub fn measure_str_width(hwnd: HWND, text: &str, f: HFONT) -> i32 {
         ReleaseDC(hwnd, dc);
     }
     size.cx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prev_word_boundary;
+
+    fn boundary(s: &str, cursor: usize) -> usize {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        prev_word_boundary(&units, cursor)
+    }
+
+    #[test]
+    fn prev_word_boundary_deletes_word_and_trailing_spaces() {
+        assert_eq!(boundary("hello world", 11), 6);
+        assert_eq!(boundary("hello world   ", 14), 6);
+        assert_eq!(boundary("hello world", 5), 0);
+        assert_eq!(boundary("   ", 3), 0);
+        assert_eq!(boundary("", 0), 0);
+        assert_eq!(boundary("foo/bar baz", 7), 0);
+        assert_eq!(boundary("foo bar", 4), 0);
+    }
 }

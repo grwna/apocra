@@ -1,6 +1,10 @@
 //! What each page contains, how it is laid out, and what its buttons do.
 
-use super::app::{ImportPhase, ListTab, Page, SettingsSection, Surface, app, confirm_modal};
+use super::app::{
+    ImportPhase, LOCK_SHIELD_MAIN_PX, LOCK_SHIELD_POPUP_PX, ListTab, Page, SettingsSection,
+    Surface, app, confirm_modal,
+};
+use super::filter_popup::{self, FilterKind};
 use super::kit::*;
 use super::list;
 use super::suggest;
@@ -32,7 +36,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 // Enter and Esc arrive from IsDialogMessage as IDOK and IDCANCEL, so a page's
@@ -99,6 +103,8 @@ pub const ID_IMPORT_CONFIRM: i32 = 209;
 pub const ID_IMPORT_DELETE: i32 = 210;
 pub const ID_IMPORT_KEEP: i32 = 211;
 pub const ID_IMPORT_DETAIL: i32 = 212;
+pub const ID_IMPORT_CODE: i32 = 213;
+pub const ID_IMPORT_WARN: i32 = 214;
 
 // Secrets plan owns control IDs 217-224.
 pub const ID_TAB_ACCOUNTS: i32 = 217;
@@ -110,10 +116,14 @@ pub const ID_SECRET_VISIBLE: i32 = 222;
 pub const ID_SECRET_HIDDEN: i32 = 223;
 pub const ID_SECRET_SECRET: i32 = 224;
 
+// Custom filter dropdown / required note IDs (230-239 claimed by UI polish plan).
+pub const ID_REQUIRED_NOTE: i32 = 230;
+pub const ID_TAGS_SEARCH: i32 = 233;
+
 /// Secret inputs, wiped when their page goes away.
 const SECRET_FIELDS: [i32; 5] = [ID_MASTER, ID_CONFIRM, ID_CURRENT, ID_PASS, ID_SECRET_VALUE];
 
-const PASSWORD_MASK: usize = 0x25CF; // ●
+const PASSWORD_MASK: usize = 0x2022; // •
 
 const FIELD_HEIGHT: i32 = 34;
 const BUTTON_HEIGHT: i32 = 34;
@@ -137,6 +147,20 @@ impl Surface {
         );
         style.apply(h);
         set_font(h, self.font(style));
+        h
+    }
+
+    fn required_label(&self, id: i32, text: &str) -> HWND {
+        let h = make(
+            self.hwnd(),
+            "STATIC",
+            text,
+            SS_OWNERDRAW | SS_NOPREFIX | WS_CLIPSIBLINGS,
+            0,
+            id,
+        );
+        Style::RequiredLabel.apply(h);
+        set_font(h, self.font(Style::Body));
         h
     }
 
@@ -195,6 +219,7 @@ impl Surface {
         if !cue.is_empty() {
             unsafe { SendMessageW(h, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as isize) };
         }
+        subclass_ctrl_backspace(h);
         h
     }
 
@@ -238,23 +263,6 @@ impl Surface {
         unsafe {
             let at = SendMessageW(h, CB_GETCURSEL, 0, 0);
             SendMessageW(h, CB_GETITEMDATA, at as usize, 0) as u32
-        }
-    }
-
-    fn combo_text(&self, id: i32) -> Option<String> {
-        let h = dlg(self.hwnd(), id);
-        unsafe {
-            let at = SendMessageW(h, CB_GETCURSEL, 0, 0);
-            if at <= 0 {
-                return None;
-            }
-            let len = SendMessageW(h, CB_GETLBTEXTLEN, at as usize, 0);
-            if len <= 0 {
-                return None;
-            }
-            let mut buf = vec![0u16; len as usize + 1];
-            SendMessageW(h, CB_GETLBTEXT, at as usize, buf.as_mut_ptr() as isize);
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
         }
     }
 
@@ -316,10 +324,28 @@ impl Surface {
         }
     }
 
+    fn filter_platform_button_text(&self) -> String {
+        let selected = self.list.filter.borrow().platform.clone();
+        if selected.is_empty() {
+            "Platform: All".to_owned()
+        } else {
+            format!("Platform: {}", selected.join(", "))
+        }
+    }
+
+    fn filter_email_button_text(&self) -> String {
+        let selected = self.list.filter.borrow().email.clone();
+        if selected.is_empty() {
+            "Email: All".to_owned()
+        } else {
+            format!("Email: {}", selected.join(", "))
+        }
+    }
+
     fn filter_tag_button_text(&self) -> String {
         let selected = self.list.filter.borrow().tags.clone();
         if selected.is_empty() {
-            "Tags (all)".to_owned()
+            "Tags: All".to_owned()
         } else {
             let ctrl = app().ctrl.borrow();
             let names: Vec<String> = ctrl
@@ -329,7 +355,7 @@ impl Surface {
                 .map(|t| t.name.to_string())
                 .collect();
             if names.is_empty() {
-                "Tags (all)".to_owned()
+                "Tags: All".to_owned()
             } else {
                 format!("Tags: {}", names.join(", "))
             }
@@ -408,8 +434,16 @@ impl Surface {
                     self.button(ID_ADD, add_label, Style::Primary);
                     self.button(ID_SETTINGS, "Settings", Style::Outline);
 
-                    self.dropdown_combo(ID_FILTER_PLATFORM);
-                    self.dropdown_combo(ID_FILTER_EMAIL);
+                    self.button(
+                        ID_FILTER_PLATFORM,
+                        &self.filter_platform_button_text(),
+                        Style::Outline,
+                    );
+                    self.button(
+                        ID_FILTER_EMAIL,
+                        &self.filter_email_button_text(),
+                        Style::Outline,
+                    );
                     self.button(
                         ID_FILTER_TAGS,
                         &self.filter_tag_button_text(),
@@ -457,11 +491,11 @@ impl Surface {
                     },
                     Style::Title,
                 );
-                self.label(ID_LABEL_BASE, "Platform", Style::PanelLabel);
+                self.required_label(ID_LABEL_BASE, "Platform *");
                 let platform = self.field(ID_PLATFORM, "For example, GitHub", false);
-                self.label(ID_LABEL_BASE + 1, "Email (optional)", Style::PanelLabel);
+                self.label(ID_LABEL_BASE + 1, "Email", Style::PanelLabel);
                 let email = self.field(ID_EMAIL, "", false);
-                self.label(ID_LABEL_BASE + 2, "Username (optional)", Style::PanelLabel);
+                self.label(ID_LABEL_BASE + 2, "Username", Style::PanelLabel);
                 let user = self.field(ID_USER, "", false);
                 if let Some((damaged, p, e, u, _)) = existing {
                     if !damaged {
@@ -470,23 +504,19 @@ impl Surface {
                     set_text(email, &e);
                     set_text(user, &u);
                 }
-                self.label(
-                    ID_LABEL_BASE + 3,
-                    if id.is_some() {
-                        "New password"
-                    } else {
-                        "Password"
-                    },
-                    Style::PanelLabel,
-                );
+                if id.is_some() {
+                    self.label(ID_LABEL_BASE + 3, "New password", Style::PanelLabel);
+                } else {
+                    self.required_label(ID_LABEL_BASE + 3, "Password *");
+                }
                 let cue = if id.is_some() {
                     "Leave blank to keep the current password"
                 } else {
                     ""
                 };
                 self.field(ID_PASS, cue, true);
-                self.button(ID_SHOW, "Show", Style::Tonal);
-                self.label(ID_LABEL_BASE + 4, "Tags (optional)", Style::PanelLabel);
+                self.button(ID_SHOW, BTN_SHOW, Style::Outline);
+                self.label(ID_LABEL_BASE + 4, "Tags", Style::PanelLabel);
                 self.button(ID_TAG_PICK, &self.edit_tag_button_text(), Style::Outline);
                 self.field(ID_TAG_NEW, "New tag", false);
                 self.button(ID_TAG_ADD, "Add", Style::Tonal);
@@ -501,6 +531,7 @@ impl Surface {
                 self.button(ID_BACK, "Cancel", Style::Outline);
                 let open_existing = self.button(ID_OPEN_EXISTING, "Open existing", Style::Tonal);
                 show(open_existing, false);
+                self.required_label(ID_REQUIRED_NOTE, "* required fields");
                 let suggest_lb = suggest::create(self);
                 show(suggest_lb, false);
             }
@@ -532,9 +563,9 @@ impl Surface {
                     },
                     Style::Title,
                 );
-                self.label(ID_LABEL_BASE, "Name", Style::PanelLabel);
+                self.required_label(ID_LABEL_BASE, "Name *");
                 let name = self.field(ID_SECRET_NAME, "For example, GitHub API token", false);
-                self.label(ID_LABEL_BASE + 1, "Key (optional)", Style::PanelLabel);
+                self.label(ID_LABEL_BASE + 1, "Key", Style::PanelLabel);
                 let key = self.field(ID_SECRET_KEY, "For example, GITHUB_TOKEN", false);
                 if let Some((damaged, n, k, _, _)) = existing
                     && !damaged
@@ -542,11 +573,11 @@ impl Surface {
                     set_text(name, &n);
                     set_text(key, &k);
                 }
-                self.label(
-                    ID_LABEL_BASE + 2,
-                    if id.is_some() { "New value" } else { "Value" },
-                    Style::PanelLabel,
-                );
+                if id.is_some() {
+                    self.label(ID_LABEL_BASE + 2, "New value", Style::PanelLabel);
+                } else {
+                    self.required_label(ID_LABEL_BASE + 2, "Value *");
+                }
                 let cue = if id.is_some() {
                     "Leave blank to keep the current value"
                 } else {
@@ -554,7 +585,7 @@ impl Surface {
                 };
                 let val_field = self.field(ID_SECRET_VALUE, cue, true);
                 subclass_single_line_secret(val_field);
-                self.button(ID_SHOW, BTN_SHOW, Style::Tonal);
+                self.button(ID_SHOW, BTN_SHOW, Style::Outline);
                 self.label(ID_LABEL_BASE + 3, "Level", Style::PanelLabel);
                 self.radio_segment(
                     ID_SECRET_VISIBLE,
@@ -574,7 +605,7 @@ impl Surface {
                     level == SecretLevel::Secret,
                     false,
                 );
-                self.label(ID_LABEL_BASE + 4, "Tags (optional)", Style::PanelLabel);
+                self.label(ID_LABEL_BASE + 4, "Tags", Style::PanelLabel);
                 self.button(ID_TAG_PICK, &self.edit_tag_button_text(), Style::Outline);
                 self.field(ID_TAG_NEW, "New tag", false);
                 self.button(ID_TAG_ADD, "Add", Style::Tonal);
@@ -587,9 +618,12 @@ impl Surface {
                 self.label(ID_ERROR, "", Style::Error);
                 self.button(ID_OK, "Save", Style::Primary);
                 self.button(ID_BACK, "Cancel", Style::Outline);
+                self.required_label(ID_REQUIRED_NOTE, "* required fields");
+                self.apply_secret_masking(level);
             }
             Page::Tags => {
                 self.label(ID_TITLE, "Tags", Style::Title);
+                self.field(ID_TAGS_SEARCH, "Search tags", false);
                 let lb = unsafe {
                     CreateWindowExW(
                         0,
@@ -761,10 +795,15 @@ impl Surface {
             }
             Page::Import => {
                 self.label(ID_TITLE, "Import from CSV", Style::Title);
+                self.label(ID_HINT, "Expected header line:", Style::PanelMuted);
                 self.label(
-                    ID_HINT,
-                    "Expected header line:\nplatform,email,username,password\n\
-                     Warning: CSV files store passwords in plain text. \
+                    ID_IMPORT_CODE,
+                    "platform,email,username,password",
+                    Style::PanelMono,
+                );
+                self.label(
+                    ID_IMPORT_WARN,
+                    "Warning: CSV files store passwords in plain text. \
                      Apocra cannot protect the file on disk.",
                     Style::PanelMuted,
                 );
@@ -830,7 +869,7 @@ impl Surface {
                     },
                     Style::Title,
                 );
-                self.label(ID_HINT, &path, Style::PanelMuted);
+                self.label(ID_HINT, &path, Style::PanelMono);
                 self.label(ID_ERROR, "", Style::Error);
                 if !newer {
                     self.button(ID_START_FRESH, "Start fresh", Style::Primary);
@@ -958,6 +997,8 @@ impl Surface {
                         Slot::Text(ID_ERROR),
                         Slot::Gap(8),
                         Slot::Buttons(&[ID_OK, ID_BACK, ID_OPEN_EXISTING]),
+                        Slot::Gap(8),
+                        Slot::Text(ID_REQUIRED_NOTE),
                     ],
                 );
             }
@@ -991,6 +1032,8 @@ impl Surface {
                         Slot::Text(ID_ERROR),
                         Slot::Gap(8),
                         Slot::Buttons(&[ID_OK, ID_BACK]),
+                        Slot::Gap(8),
+                        Slot::Text(ID_REQUIRED_NOTE),
                     ],
                 );
             }
@@ -1097,7 +1140,11 @@ impl Surface {
             }
         };
 
-        let shield_s = if self.is_popup() { d(40) } else { d(48) };
+        let shield_s = if self.is_popup() {
+            d(LOCK_SHIELD_POPUP_PX)
+        } else {
+            d(LOCK_SHIELD_MAIN_PX)
+        };
         let title_h = text_height(self.child(ID_TITLE), panel_w, self.font(Style::Title));
         let panel_content_h: i32 = slots.iter().map(slot_h).sum();
         let panel_h = panel_content_h + panel_pad * 2;
@@ -1196,7 +1243,6 @@ impl Surface {
 
         let title = self.child(ID_TITLE);
         let title_h = text_height(title, panel_w, self.font(Style::Title));
-        place(title, panel_x, top + margin, panel_w, title_h);
 
         let slot_h = |slot: &Slot| -> i32 {
             match slot {
@@ -1213,9 +1259,47 @@ impl Surface {
             }
         };
 
-        let panel_y = top + margin + title_h + d(12);
         let panel_content_h: i32 = slots.iter().map(slot_h).sum();
         let panel_h = panel_content_h + panel_pad * 2;
+        let total_h = margin + title_h + d(12) + panel_h + margin;
+        let (_, client_h) = client_size(self.hwnd());
+        let body_h = (client_h - top).max(0);
+
+        let scrollable = matches!(self.page.get(), Page::Edit(_));
+        let scroll = if scrollable && total_h > body_h {
+            let max_scroll = (total_h - body_h).max(0);
+            let cur = self.edit_scroll.get().clamp(0, max_scroll);
+            self.edit_scroll.set(cur);
+            self.edit_max_scroll.set(max_scroll);
+            self.edit_page_h.set(body_h);
+            let info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_PAGE | SIF_POS | SIF_RANGE,
+                nMin: 0,
+                nMax: total_h.saturating_sub(1),
+                nPage: body_h.max(1) as u32,
+                nPos: cur,
+                nTrackPos: 0,
+            };
+            unsafe {
+                ShowScrollBar(self.hwnd(), SB_VERT, 1);
+                SetScrollInfo(self.hwnd(), SB_VERT, &info, 1);
+            }
+            cur
+        } else {
+            self.edit_scroll.set(0);
+            self.edit_max_scroll.set(0);
+            self.edit_page_h.set(body_h);
+            if scrollable {
+                unsafe { ShowScrollBar(self.hwnd(), SB_VERT, 0) };
+            }
+            0
+        };
+
+        let title_y = top + margin - scroll;
+        place(title, panel_x, title_y, panel_w, title_h);
+
+        let panel_y = title_y + title_h + d(12);
         self.panels.borrow_mut().push(RECT {
             left: panel_x,
             top: panel_y,
@@ -1306,10 +1390,13 @@ impl Surface {
         let err_h = text_height(self.child(ID_ERROR), inner_w, self.font(Style::Error)).max(d(18));
         let row_h = d(FIELD_HEIGHT);
         let lbl_h = d(18);
+        let search_h = d(FIELD_HEIGHT);
         let bottom_area = lbl_h + d(6) + row_h + d(10) + err_h + d(10) + back_h + panel_pad;
-        let list_h = (panel_h - panel_pad - bottom_area - d(12)).max(d(80));
+        let list_h = (panel_h - panel_pad - search_h - d(8) - bottom_area - d(12)).max(d(80));
 
-        let lb_y = panel_y + panel_pad;
+        let search_y = panel_y + panel_pad;
+        self.place_field(self.child(ID_TAGS_SEARCH), inner_x, search_y, inner_w);
+        let lb_y = search_y + search_h + d(8);
         place(self.child(ID_TAGS_LIST), inner_x, lb_y, inner_w, list_h);
 
         let mut y = lb_y + list_h + d(12);
@@ -1377,7 +1464,15 @@ impl Surface {
 
         let mut y = panel_y + panel_pad;
         place(hint, inner_x, y, inner_w, hint_h);
-        y += hint_h + d(12);
+        y += hint_h + d(4);
+        let code = self.child(ID_IMPORT_CODE);
+        let code_h = text_height(code, inner_w, self.font(Style::PanelMono));
+        place(code, inner_x, y, inner_w, code_h);
+        y += code_h + d(4);
+        let warn = self.child(ID_IMPORT_WARN);
+        let warn_h = text_height(warn, inner_w, self.font(Style::PanelMuted));
+        place(warn, inner_x, y, inner_w, warn_h);
+        y += warn_h + d(12);
 
         if detail_h > 0 {
             place(detail, inner_x, y, inner_w, detail_h);
@@ -1687,22 +1782,11 @@ impl Surface {
                     let ew = avail / 3;
                     let tw = avail - pw - ew;
                     let mut fx = margin;
-                    for (c, cw) in [(fp, pw), (fe, ew)] {
-                        place(c, fx, fy, cw, d(240));
-                        unsafe {
-                            SendMessageW(
-                                c,
-                                CB_SETITEMHEIGHT,
-                                usize::MAX,
-                                d(FIELD_HEIGHT - 2) as isize,
-                            );
-                        }
+                    for (c, cw) in [(fp, pw), (fe, ew), (ft, tw)] {
+                        place(c, fx, fy, cw, fh);
                         show_if_changed(c, true);
                         fx += cw + gap;
                     }
-                    place(ft, fx, fy, tw, fh);
-                    show_if_changed(ft, true);
-                    fx += tw + gap;
                     place(fc, fx, fy, clear_w, fh);
                     show_if_changed(fc, true);
                 }
@@ -1743,6 +1827,38 @@ impl Surface {
         );
     }
 
+    fn apply_secret_masking(&self, level: SecretLevel) {
+        let field = self.child(ID_SECRET_VALUE);
+        let button = self.child(ID_SHOW);
+        if field.is_null() {
+            return;
+        }
+        match level {
+            SecretLevel::Visible => {
+                unsafe { SendMessageW(field, EM_SETPASSWORDCHAR, 0, 0) };
+                if !button.is_null() {
+                    set_text(button, BTN_SHOW);
+                    Style::Outline.apply(button);
+                    set_font(button, self.font(Style::Outline));
+                    show_if_changed(button, false);
+                    unsafe { EnableWindow(button, 0) };
+                }
+            }
+            SecretLevel::Hidden | SecretLevel::Secret => {
+                unsafe { SendMessageW(field, EM_SETPASSWORDCHAR, PASSWORD_MASK, 0) };
+                if !button.is_null() {
+                    set_text(button, BTN_SHOW);
+                    Style::Outline.apply(button);
+                    set_font(button, self.font(Style::Outline));
+                    unsafe { EnableWindow(button, 1) };
+                    show_if_changed(button, true);
+                    invalidate(button);
+                }
+            }
+        }
+        invalidate(field);
+    }
+
     fn show_toggle(&self) {
         let field_id = match self.page.get() {
             Page::EditSecret(_) => ID_SECRET_VALUE,
@@ -1759,7 +1875,14 @@ impl Surface {
                 0,
             );
         }
+        let style = if masked {
+            Style::Primary
+        } else {
+            Style::Outline
+        };
         set_text(button, if masked { BTN_HIDE } else { BTN_SHOW });
+        style.apply(button);
+        set_font(button, self.font(style));
         invalidate(field);
         invalidate(button);
     }
@@ -1826,34 +1949,25 @@ pub fn on_click(s: &'static Surface, id: i32) {
             let open = !s.list.filter_open.get();
             s.list.filter_open.set(open);
             if open {
-                populate_filter_combos(s);
+                refresh_filter_buttons(s);
+            } else {
+                filter_popup::close();
             }
             s.layout();
         }
+        ID_FILTER_PLATFORM => {
+            filter_popup::on_button(s, FilterKind::Platform, s.child(ID_FILTER_PLATFORM));
+        }
+        ID_FILTER_EMAIL => {
+            filter_popup::on_button(s, FilterKind::Email, s.child(ID_FILTER_EMAIL));
+        }
         ID_FILTER_TAGS => {
-            let tags = app().ctrl.borrow().tags().to_vec();
-            let selected = s.list.filter.borrow().tags.clone();
-            if let Some(toggled) =
-                show_tag_menu(s.hwnd(), s.child(ID_FILTER_TAGS), &tags, &selected)
-            {
-                let mut f = s.list.filter.borrow_mut();
-                if let Some(pos) = f.tags.iter().position(|id| *id == toggled) {
-                    f.tags.remove(pos);
-                } else {
-                    f.tags.push(toggled);
-                }
-                drop(f);
-                set_text(s.child(ID_FILTER_TAGS), &s.filter_tag_button_text());
-                let query = get_text(s.child(ID_SEARCH));
-                s.list.top.set(0);
-                list::refilter(s, &query);
-                s.layout();
-            }
+            filter_popup::on_button(s, FilterKind::Tags, s.child(ID_FILTER_TAGS));
         }
         ID_FILTER_CLEAR => {
             s.list.filter.borrow_mut().clear_facets();
-            populate_filter_combos(s);
-            set_text(s.child(ID_FILTER_TAGS), &s.filter_tag_button_text());
+            filter_popup::close();
+            refresh_filter_buttons(s);
             let query = get_text(s.child(ID_SEARCH));
             s.list.top.set(0);
             list::refilter(s, &query);
@@ -1951,6 +2065,8 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_LEAVE => BTN_LEAVE,
         ID_OPEN_EXISTING => BTN_OPEN_EXISTING,
         ID_TAG_PICK | ID_FILTER_TAGS => BTN_TAGS,
+        ID_FILTER_PLATFORM => "Filter platform",
+        ID_FILTER_EMAIL => "Filter email",
         ID_TAG_ADD | ID_TAG_SAVE => "Save tag",
         ID_TAG_DELETE => "Delete tag",
         ID_FILTER_CLEAR => "Clear filters",
@@ -1980,6 +2096,7 @@ fn switch_tab(s: &Surface, tab: ListTab) {
     if s.list.tab.get() == tab {
         return;
     }
+    filter_popup::close();
     s.mask_revealed();
     s.list.tab.set(tab);
     s.list.top.set(0);
@@ -2051,6 +2168,7 @@ fn set_secret_level(s: &Surface, level: SecretLevel) {
             invalidate(c);
         }
     }
+    s.apply_secret_masking(level);
 }
 
 fn on_row_click(s: &'static Surface, id: i32) {
@@ -2379,7 +2497,7 @@ fn save_account(s: &'static Surface, account: Option<AccountId>) {
         Ok(true) => {
             s.duplicate_target.set(None);
             s.goto(Page::List);
-            app().refresh_lists();
+            app().refresh_other_list(s);
         }
         Ok(false) => {}
         Err(Error::Duplicate { existing, reason }) => {
@@ -2431,63 +2549,65 @@ fn save_secret(s: &'static Surface, secret: Option<SecretId>) {
         level,
         tags: &tag_refs,
     };
-    match app().ctrl.borrow_mut().save_secret(secret, draft) {
+    let result = app().ctrl.borrow_mut().save_secret(secret, draft);
+    match result {
         Ok(true) => {
             s.goto(Page::List);
-            app().refresh_lists();
+            app().refresh_other_list(s);
         }
         Ok(false) => {}
         Err(err) => s.set_message(&err.to_string(), true),
     }
 }
 
-pub fn populate_filter_combos(s: &Surface) {
-    let fp = s.child(ID_FILTER_PLATFORM);
-    let fe = s.child(ID_FILTER_EMAIL);
-    if fp.is_null() || fe.is_null() {
-        return;
-    }
+pub fn refresh_filter_buttons(s: &Surface) {
     list::prune_filter(s);
-    let (platforms, emails) = {
-        let ctrl = app().ctrl.borrow();
-        (ctrl.platforms(), ctrl.emails())
-    };
-    let active_p = s.list.filter.borrow().platform.clone();
-    let active_e = s.list.filter.borrow().email.clone();
-
-    let fill = |combo: HWND, values: &[String], active: Option<&str>| unsafe {
-        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        SendMessageW(combo, CB_ADDSTRING, 0, wide("All").as_ptr() as isize);
-        let mut sel = 0usize;
-        for (idx, val) in values.iter().enumerate() {
-            SendMessageW(combo, CB_ADDSTRING, 0, wide(val).as_ptr() as isize);
-            if let Some(a) = active
-                && normalise(a) == normalise(val)
-            {
-                sel = idx + 1;
-            }
+    let fp = s.child(ID_FILTER_PLATFORM);
+    if !fp.is_null() {
+        let text = s.filter_platform_button_text();
+        if set_text_if_changed(fp, &text) {
+            invalidate(fp);
         }
-        SendMessageW(combo, CB_SETCURSEL, sel, 0);
-    };
-    fill(fp, &platforms, active_p.as_deref());
-    fill(fe, &emails, active_e.as_deref());
-    set_text(s.child(ID_FILTER_TAGS), &s.filter_tag_button_text());
+    }
+    let fe = s.child(ID_FILTER_EMAIL);
+    if !fe.is_null() {
+        let text = s.filter_email_button_text();
+        if set_text_if_changed(fe, &text) {
+            invalidate(fe);
+        }
+    }
+    let ft = s.child(ID_FILTER_TAGS);
+    if !ft.is_null() {
+        let text = s.filter_tag_button_text();
+        if set_text_if_changed(ft, &text) {
+            invalidate(ft);
+        }
+    }
 }
 
-fn populate_tags_list(s: &Surface) {
+pub fn populate_tags_list(s: &Surface) {
     let lb = s.child(ID_TAGS_LIST);
     if lb.is_null() {
         return;
     }
     unsafe { SendMessageW(lb, LB_RESETCONTENT, 0, 0) };
     let selected = s.selected_tag.get();
+    let search = s.child(ID_TAGS_SEARCH);
+    let needle = if search.is_null() {
+        String::new()
+    } else {
+        normalise(&get_text(search))
+    };
     let mut ids = Vec::new();
     let mut sel_idx: Option<usize> = None;
     {
         let ctrl = app().ctrl.borrow();
         let accounts = ctrl.accounts();
         let secrets = ctrl.secrets();
-        for (idx, tag) in ctrl.tags().iter().enumerate() {
+        for tag in ctrl.tags() {
+            if !needle.is_empty() && !normalise(&tag.name).contains(&needle) {
+                continue;
+            }
             let count = accounts.iter().filter(|a| a.tags.contains(&tag.id)).count()
                 + secrets
                     .iter()
@@ -2495,10 +2615,10 @@ fn populate_tags_list(s: &Surface) {
                     .count();
             let line = format!("{} ({count})", tag.name.as_str());
             unsafe { SendMessageW(lb, LB_ADDSTRING, 0, wide(&line).as_ptr() as isize) };
-            ids.push(tag.id);
             if selected == Some(tag.id) {
-                sel_idx = Some(idx);
+                sel_idx = Some(ids.len());
             }
+            ids.push(tag.id);
         }
     }
     *s.tag_ids.borrow_mut() = ids;
@@ -2589,7 +2709,8 @@ fn delete_tag(s: &Surface) {
     ) {
         return;
     }
-    match app().ctrl.borrow_mut().delete_tag(&id) {
+    let result = app().ctrl.borrow_mut().delete_tag(&id);
+    match result {
         Ok(()) => {
             s.selected_tag.set(None);
             set_text(s.child(ID_TAG_NAME), "");
@@ -2628,20 +2749,6 @@ pub fn on_combo_changed(s: &Surface, id: i32) {
                 Ok(false) => {}
                 Err(message) => s.set_message(&message, true),
             }
-        }
-        ID_FILTER_PLATFORM => {
-            s.list.filter.borrow_mut().platform = s.combo_text(ID_FILTER_PLATFORM);
-            let query = get_text(s.child(ID_SEARCH));
-            s.list.top.set(0);
-            list::refilter(s, &query);
-            s.layout();
-        }
-        ID_FILTER_EMAIL => {
-            s.list.filter.borrow_mut().email = s.combo_text(ID_FILTER_EMAIL);
-            let query = get_text(s.child(ID_SEARCH));
-            s.list.top.set(0);
-            list::refilter(s, &query);
-            s.layout();
         }
         _ => {}
     }
@@ -2968,7 +3075,8 @@ fn confirm_import(s: &Surface) {
         *s.import_state.borrow_mut() = taken;
         return;
     };
-    match app().ctrl.borrow_mut().import_csv(rows) {
+    let result = app().ctrl.borrow_mut().import_csv(rows);
+    match result {
         Ok(summary) => {
             *s.import_state.borrow_mut() = ImportPhase::Done {
                 path,

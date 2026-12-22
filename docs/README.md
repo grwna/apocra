@@ -1,6 +1,6 @@
-# Latchkey documentation
+# Apocra documentation
 
-Latchkey is a local password manager for Windows: a native Win32 front end over a
+Apocra is a local password manager for Windows: a native Win32 front end over a
 portable Rust core that encrypts everything into one SQLite file. Passwords are
 write-only, meaning they can be copied but never displayed once saved.
 
@@ -14,8 +14,8 @@ people changing the code.
 |---|---|
 | [architecture.md](architecture.md) | Understand how the parts fit and how data moves |
 | [security.md](security.md) | Understand the threat model, cryptography and secret handling |
-| [design-guide.md](design-guide.md) | Build or restyle anything visible |
-| [design-decisions.md](design-decisions.md) | Know why something is the way it is before changing it |
+| [style-guide.md](style-guide.md) | Follow the visual language when building or restyling the UI |
+| [design-decisions.md](design-decisions.md) | Understand why technical and architectural choices were made |
 | [development.md](development.md) | Set up, follow the conventions and add features |
 | [testing.md](testing.md) | Run tests and write new ones |
 | [runbook.md](runbook.md) | Build, run, diagnose and recover |

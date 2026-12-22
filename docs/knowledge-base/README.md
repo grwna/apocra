@@ -17,11 +17,11 @@ all of it. Start with [agent-guide.md](agent-guide.md).
 | The debug log | [observability.md](observability.md) |
 | What must I never break? | [invariants.md](invariants.md) |
 | What tends to go wrong? | [gotchas.md](gotchas.md) |
-| How should it look? | [../design-guide.md](../design-guide.md) |
+| How should it look? | [../style-guide.md](../style-guide.md) |
 
 ## Project in one paragraph
 
-Latchkey (crate `latchkey`, Rust 2024) is an offline password manager for Windows.
+Apocra (crate `apocra`, Rust 2024) is an offline password manager for Windows.
 A portable core keeps accounts in an SQLite file with every sensitive field
 encrypted (Argon2id, XChaCha20-Poly1305). A hand-written Win32 UI offers a main
 window and a tray popup. Passwords can be copied but never displayed. There is no

@@ -77,7 +77,7 @@ run it; running it from a `\\wsl$` path is not recommended.
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the tray |
-| `--vault <path>` | Use a different vault file (default `%APPDATA%\Apocra\vault.db`; falls back to legacy `%APPDATA%\Latchkey\vault.db` if only that exists) |
+| `--vault <path>` | Use a different vault file (default `%APPDATA%\Apocra\vault.db`) |
 | `--debug` | Open a terminal alongside the app showing what it does (see below) |
 | `--log-file <path>` | Also save that log to a file. Implies `--debug` |
 

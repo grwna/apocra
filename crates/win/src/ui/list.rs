@@ -202,18 +202,16 @@ pub fn prune_filter(s: &Surface) {
         )
     };
     let mut filter = s.list.filter.borrow_mut();
-    if let Some(p) = &filter.platform {
-        let key = normalise(p);
-        if !platforms.iter().any(|existing| normalise(existing) == key) {
-            filter.platform = None;
-        }
-    }
-    if let Some(e) = &filter.email {
-        let key = normalise(e);
-        if !emails.iter().any(|existing| normalise(existing) == key) {
-            filter.email = None;
-        }
-    }
+    filter.platform.retain(|p| {
+        platforms
+            .iter()
+            .any(|existing| normalise(existing) == normalise(p))
+    });
+    filter.email.retain(|e| {
+        emails
+            .iter()
+            .any(|existing| normalise(existing) == normalise(e))
+    });
     filter.tags.retain(|id| tag_ids.contains(id));
 }
 
@@ -279,7 +277,12 @@ fn ensure_pool(s: &Surface) {
     let list = s.list.hwnd.get();
     let (_, h) = client_size(list);
     let want = (h / row_h(s).max(1) + 1).max(1) as usize;
-    for row in s.list.pool.get()..want {
+    let have = s.list.pool.get();
+    if have >= want {
+        return;
+    }
+    unsafe { SendMessageW(list, WM_SETREDRAW, 0, 0) };
+    for row in have..want {
         make_static(
             s,
             list,
@@ -322,7 +325,16 @@ fn ensure_pool(s: &Surface) {
             SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
         );
     }
-    s.list.pool.set(want.max(s.list.pool.get()));
+    s.list.pool.set(want);
+    unsafe {
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        RedrawWindow(
+            list,
+            null(),
+            null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
+    }
 }
 
 /// Destroys all rows, for when the DPI changes and they must be rebuilt.
@@ -520,7 +532,18 @@ fn bind_secrets(s: &Surface) {
         }
         if can_show && !show_btn.is_null() {
             let show_label = if is_revealed { BTN_HIDE } else { BTN_SHOW };
-            if set_text_if_changed(show_btn, show_label) {
+            let show_style = if is_revealed {
+                Style::Primary
+            } else {
+                Style::Outline
+            };
+            let text_changed = set_text_if_changed(show_btn, show_label);
+            let style_changed = Style::of(show_btn) != show_style;
+            if style_changed {
+                show_style.apply(show_btn);
+                set_font(show_btn, s.fonts.borrow().for_style(show_style));
+            }
+            if text_changed || style_changed {
                 invalidate(show_btn);
             }
         }

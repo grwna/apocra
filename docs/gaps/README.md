@@ -14,6 +14,7 @@ are descriptions, not commitments to fix.
 | [manifest-version-manual](manifest-version-manual.md) | Release | Low |
 | [linker-warning](linker-warning.md) | Build | Low |
 | [thread-comment-outdated](thread-comment-outdated.md) | Code comments | Low |
+| [font-licence-text-missing](font-licence-text-missing.md) | Release | Low |
 | [linux-version-limitations](linux-version-limitations.md) | Linux app (not built) | Medium |
 
 Severity is a judgement about impact, not a schedule.

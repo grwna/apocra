@@ -2,7 +2,7 @@
 
 ## Startup (`app::run`)
 
-1. Parse options (`options::from_args` → `latchkey_app::Options`); make the
+1. Parse options (`options::from_args` → `apocra_app::Options`); make the
    instance tag from the vault path.
 2. Create the named mutex. If it exists, broadcast the activate message and exit.
 3. Init common controls; in debug mode open the console and install the sink.
