@@ -59,7 +59,7 @@ pub fn create(s: &Surface) -> HWND {
             0,
             0,
             0,
-            s.hwnd(),
+            s.page_hwnd(),
             ID_SUGGEST as usize as HMENU,
             hinstance(),
             std::ptr::null(),
@@ -142,8 +142,9 @@ pub fn refresh(s: &Surface, field_id: i32) {
     let h = rows * row_h + scale(2, dpi);
 
     let frame = s
-        .frames
+        .chrome()
         .borrow()
+        .frames
         .iter()
         .find(|(hw, _)| *hw == field)
         .map(|(_, rc)| *rc);

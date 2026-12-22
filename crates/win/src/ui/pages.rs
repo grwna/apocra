@@ -138,7 +138,7 @@ impl Surface {
 
     fn label(&self, id: i32, text: &str, style: Style) -> HWND {
         let h = make(
-            self.hwnd(),
+            self.page_hwnd(),
             "STATIC",
             text,
             SS_LEFT | SS_NOPREFIX | WS_CLIPSIBLINGS,
@@ -152,7 +152,7 @@ impl Surface {
 
     fn required_label(&self, id: i32, text: &str) -> HWND {
         let h = make(
-            self.hwnd(),
+            self.page_hwnd(),
             "STATIC",
             text,
             SS_OWNERDRAW | SS_NOPREFIX | WS_CLIPSIBLINGS,
@@ -166,7 +166,7 @@ impl Surface {
 
     fn button(&self, id: i32, text: &str, style: Style) -> HWND {
         let h = make(
-            self.hwnd(),
+            self.page_hwnd(),
             "BUTTON",
             text,
             BS_OWNERDRAW as u32 | WS_TABSTOP | WS_CLIPSIBLINGS,
@@ -186,7 +186,7 @@ impl Surface {
         if first_in_group {
             flags |= WS_GROUP;
         }
-        let h = make(self.hwnd(), "BUTTON", text, flags, 0, id);
+        let h = make(self.page_hwnd(), "BUTTON", text, flags, 0, id);
         let style = if active {
             Style::SegmentActive
         } else {
@@ -210,7 +210,7 @@ impl Surface {
         if secret {
             style |= ES_PASSWORD as u32;
         }
-        let h = make(self.hwnd(), "EDIT", "", style, 0, id);
+        let h = make(self.page_hwnd(), "EDIT", "", style, 0, id);
         Style::Field.apply(h);
         set_font(h, self.font(Style::Body));
         if secret {
@@ -225,7 +225,7 @@ impl Surface {
 
     fn dropdown_combo(&self, id: i32) -> HWND {
         let h = make(
-            self.hwnd(),
+            self.page_hwnd(),
             "COMBOBOX",
             "",
             (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP as i32) as u32
@@ -259,7 +259,7 @@ impl Surface {
     }
 
     fn combo_value(&self, id: i32) -> u32 {
-        let h = dlg(self.hwnd(), id);
+        let h = dlg(self.page_hwnd(), id);
         unsafe {
             let at = SendMessageW(h, CB_GETCURSEL, 0, 0);
             SendMessageW(h, CB_GETITEMDATA, at as usize, 0) as u32
@@ -267,7 +267,7 @@ impl Surface {
     }
 
     pub fn child(&self, id: i32) -> HWND {
-        dlg(self.hwnd(), id)
+        dlg(self.page_hwnd(), id)
     }
 
     /// Shows an error (or, with `error: false`, a neutral message) on the page.
@@ -452,9 +452,9 @@ impl Surface {
                     self.button(ID_FILTER_CLEAR, "Clear", Style::Outline);
                 }
                 self.button(ID_LOCK, "Lock", Style::Outline);
-                list::create(self, self.hwnd());
+                list::create(self, self.page_hwnd());
                 let status = make(
-                    self.hwnd(),
+                    self.page_hwnd(),
                     "STATIC",
                     "",
                     SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS | WS_CLIPSIBLINGS,
@@ -640,7 +640,7 @@ impl Surface {
                         0,
                         0,
                         0,
-                        self.hwnd(),
+                        self.page_hwnd(),
                         ID_TAGS_LIST as usize as HMENU,
                         hinstance(),
                         std::ptr::null(),
@@ -823,7 +823,7 @@ impl Surface {
                         0,
                         0,
                         0,
-                        self.hwnd(),
+                        self.page_hwnd(),
                         ID_IMPORT_LIST as usize as HMENU,
                         hinstance(),
                         std::ptr::null(),
@@ -919,18 +919,17 @@ impl Surface {
     }
 
     pub fn layout(&self) {
-        let (w, h) = client_size(self.hwnd());
-        if w == 0 || h == 0 {
+        let active = self.page_hwnd();
+        if active.is_null() {
             return;
         }
-        self.frames.borrow_mut().clear();
-        self.panels.borrow_mut().clear();
-        self.dividers.borrow_mut().clear();
-        self.bars.borrow_mut().clear();
-        self.shield_rect.set(None);
+        let (w, body_h) = client_size(active);
+        if w == 0 || body_h == 0 {
+            return;
+        }
+        self.chrome().borrow_mut().clear();
 
-        let top = self.top_offset();
-        let body_h = (h - top).max(0);
+        let top = 0;
         match self.page.get() {
             Page::List => self.layout_list(w, top, body_h),
             Page::Setup => self.layout_auth(
@@ -947,9 +946,7 @@ impl Surface {
                     Slot::Text(ID_LABEL_BASE + 1),
                     Slot::Gap(6),
                     Slot::Field(ID_CONFIRM),
-                    Slot::Gap(10),
-                    Slot::Text(ID_ERROR),
-                    Slot::Gap(12),
+                    Slot::Error(ID_ERROR),
                     Slot::Buttons(&[ID_OK]),
                 ],
             ),
@@ -961,9 +958,7 @@ impl Surface {
                     Slot::Text(ID_LABEL_BASE),
                     Slot::Gap(6),
                     Slot::Field(ID_MASTER),
-                    Slot::Gap(10),
-                    Slot::Text(ID_ERROR),
-                    Slot::Gap(12),
+                    Slot::Error(ID_ERROR),
                     Slot::Buttons(&[ID_OK, ID_OPEN]),
                 ],
             ),
@@ -971,6 +966,7 @@ impl Surface {
                 self.layout_panel_form(
                     w,
                     top,
+                    body_h,
                     &[
                         Slot::Text(ID_LABEL_BASE),
                         Slot::Gap(4),
@@ -1006,6 +1002,7 @@ impl Surface {
                 self.layout_panel_form(
                     w,
                     top,
+                    body_h,
                     &[
                         Slot::Text(ID_LABEL_BASE),
                         Slot::Gap(4),
@@ -1040,6 +1037,7 @@ impl Surface {
             Page::ChangeMaster => self.layout_panel_form(
                 w,
                 top,
+                body_h,
                 &[
                     Slot::Text(ID_LABEL_BASE),
                     Slot::Gap(6),
@@ -1084,7 +1082,7 @@ impl Surface {
                 },
             ),
         }
-        invalidate(self.hwnd());
+        invalidate(active);
     }
 
     fn button_width(&self, h: HWND) -> i32 {
@@ -1104,7 +1102,7 @@ impl Surface {
             (width - inset * 2).max(0),
             inner_h,
         );
-        self.frames.borrow_mut().push((
+        self.chrome().borrow_mut().frames.push((
             h,
             RECT {
                 left: x,
@@ -1133,6 +1131,14 @@ impl Surface {
                     inner_w,
                     self.font(Style::of(self.child(*id))),
                 ),
+                Slot::Error(id) => {
+                    let h = text_height(
+                        self.child(*id),
+                        inner_w,
+                        self.font(Style::of(self.child(*id))),
+                    );
+                    if h > 0 { d(10) + h + d(12) } else { d(12) }
+                }
                 Slot::Field(_) | Slot::FieldWith(..) | Slot::TagRow | Slot::LevelRow => {
                     d(FIELD_HEIGHT)
                 }
@@ -1151,12 +1157,12 @@ impl Surface {
         let total_h = shield_s + d(12) + title_h + d(20) + panel_h;
         let start_y = top + ((body_h - total_h) / 2).max(margin);
 
-        self.shield_rect.set(Some(RECT {
+        self.chrome().borrow_mut().shield_rect = Some(RECT {
             left: (w - shield_s) / 2,
             top: start_y,
             right: (w + shield_s) / 2,
             bottom: start_y + shield_s,
-        }));
+        });
 
         let title = self.child(ID_TITLE);
         let tw = (text_width(title, self.font(Style::Title)) + d(12)).min(panel_w);
@@ -1170,7 +1176,7 @@ impl Surface {
         );
 
         let panel_y = title_y + title_h + d(20);
-        self.panels.borrow_mut().push(RECT {
+        self.chrome().borrow_mut().panels.push(RECT {
             left: panel_x,
             top: panel_y,
             right: panel_x + panel_w,
@@ -1183,6 +1189,18 @@ impl Surface {
             match slot {
                 Slot::Gap(_) => {}
                 Slot::Text(id) => place(self.child(*id), inner_x, y, inner_w, sh),
+                Slot::Error(id) => {
+                    let h = text_height(
+                        self.child(*id),
+                        inner_w,
+                        self.font(Style::of(self.child(*id))),
+                    );
+                    if h > 0 {
+                        place(self.child(*id), inner_x, y + d(10), inner_w, h);
+                    } else {
+                        place(self.child(*id), inner_x, y, inner_w, 0);
+                    }
+                }
                 Slot::Field(id) => self.place_field(self.child(*id), inner_x, y, inner_w),
                 Slot::FieldWith(id, side) => {
                     let side_w = d(72);
@@ -1221,7 +1239,7 @@ impl Surface {
                     let mut bx = inner_x;
                     for id in *ids {
                         let c = self.child(*id);
-                        if !c.is_null() && visible(c) {
+                        if !c.is_null() && shown(c) {
                             let bw = if *ids == [ID_OK] {
                                 inner_w
                             } else {
@@ -1237,7 +1255,7 @@ impl Surface {
         }
     }
 
-    fn layout_panel_form(&self, w: i32, top: i32, slots: &[Slot]) {
+    fn layout_panel_form(&self, w: i32, top: i32, body_h: i32, slots: &[Slot]) {
         let dpi = self.dpi.get();
         let d = |v| scale(v, dpi);
         let margin = d(20);
@@ -1258,6 +1276,14 @@ impl Surface {
                     inner_w,
                     self.font(Style::of(self.child(*id))),
                 ),
+                Slot::Error(id) => {
+                    let h = text_height(
+                        self.child(*id),
+                        inner_w,
+                        self.font(Style::of(self.child(*id))),
+                    );
+                    if h > 0 { d(10) + h + d(12) } else { d(12) }
+                }
                 Slot::Field(_) | Slot::FieldWith(..) | Slot::TagRow | Slot::LevelRow => {
                     d(FIELD_HEIGHT)
                 }
@@ -1268,10 +1294,9 @@ impl Surface {
         let panel_content_h: i32 = slots.iter().map(slot_h).sum();
         let panel_h = panel_content_h + panel_pad * 2;
         let total_h = margin + title_h + d(12) + panel_h + margin;
-        let (_, client_h) = client_size(self.hwnd());
-        let body_h = (client_h - top).max(0);
+        let active = self.page_hwnd();
 
-        let scrollable = matches!(self.page.get(), Page::Edit(_));
+        let scrollable = self.is_scrollable_form();
         let scroll = if scrollable && total_h > body_h {
             let max_scroll = (total_h - body_h).max(0);
             let cur = self.edit_scroll.get().clamp(0, max_scroll);
@@ -1288,16 +1313,18 @@ impl Surface {
                 nTrackPos: 0,
             };
             unsafe {
-                ShowScrollBar(self.hwnd(), SB_VERT, 1);
-                SetScrollInfo(self.hwnd(), SB_VERT, &info, 1);
+                if !has_style(active, WS_VSCROLL) {
+                    ShowScrollBar(active, SB_VERT, 1);
+                }
+                SetScrollInfo(active, SB_VERT, &info, 1);
             }
             cur
         } else {
             self.edit_scroll.set(0);
             self.edit_max_scroll.set(0);
             self.edit_page_h.set(body_h);
-            if scrollable {
-                unsafe { ShowScrollBar(self.hwnd(), SB_VERT, 0) };
+            if scrollable && has_style(active, WS_VSCROLL) {
+                unsafe { ShowScrollBar(active, SB_VERT, 0) };
             }
             0
         };
@@ -1306,7 +1333,7 @@ impl Surface {
         place(title, panel_x, title_y, panel_w, title_h);
 
         let panel_y = title_y + title_h + d(12);
-        self.panels.borrow_mut().push(RECT {
+        self.chrome().borrow_mut().panels.push(RECT {
             left: panel_x,
             top: panel_y,
             right: panel_x + panel_w,
@@ -1319,6 +1346,18 @@ impl Surface {
             match slot {
                 Slot::Gap(_) => {}
                 Slot::Text(id) => place(self.child(*id), inner_x, y, inner_w, sh),
+                Slot::Error(id) => {
+                    let h = text_height(
+                        self.child(*id),
+                        inner_w,
+                        self.font(Style::of(self.child(*id))),
+                    );
+                    if h > 0 {
+                        place(self.child(*id), inner_x, y + d(10), inner_w, h);
+                    } else {
+                        place(self.child(*id), inner_x, y, inner_w, 0);
+                    }
+                }
                 Slot::Field(id) => self.place_field(self.child(*id), inner_x, y, inner_w),
                 Slot::FieldWith(id, side) => {
                     let side_w = d(72);
@@ -1357,7 +1396,7 @@ impl Surface {
                     let mut bx = inner_x;
                     for id in *ids {
                         let c = self.child(*id);
-                        if !c.is_null() && visible(c) {
+                        if !c.is_null() && shown(c) {
                             let bw = self.button_width(c);
                             place(c, bx, y, bw, sh);
                             bx += bw + d(8);
@@ -1385,7 +1424,7 @@ impl Surface {
 
         let panel_y = top + margin + title_h + d(16);
         let panel_h = (body_h - margin * 2 - title_h - d(16)).max(d(280));
-        self.panels.borrow_mut().push(RECT {
+        self.chrome().borrow_mut().panels.push(RECT {
             left: panel_x,
             top: panel_y,
             right: panel_x + panel_w,
@@ -1453,7 +1492,7 @@ impl Surface {
 
         let panel_y = top + margin + title_h + d(16);
         let panel_h = (body_h - margin * 2 - title_h - d(16)).max(d(280));
-        self.panels.borrow_mut().push(RECT {
+        self.chrome().borrow_mut().panels.push(RECT {
             left: panel_x,
             top: panel_y,
             right: panel_x + panel_w,
@@ -1496,7 +1535,7 @@ impl Surface {
         place(err, inner_x, err_top, inner_w, err_h);
 
         let lb = self.child(ID_IMPORT_LIST);
-        if visible(lb) {
+        if shown(lb) {
             let lb_h = (err_top - y - d(12)).max(d(80));
             place(lb, inner_x, y, inner_w, lb_h);
         } else {
@@ -1512,7 +1551,7 @@ impl Surface {
             ID_BACK,
         ] {
             let c = self.child(id);
-            if !c.is_null() && visible(c) {
+            if !c.is_null() && shown(c) {
                 let bw = self.button_width(c);
                 place(c, bx, btn_y, bw, btn_h);
                 bx += bw + d(8);
@@ -1528,7 +1567,7 @@ impl Surface {
         let panel_pad = d(20);
 
         // Right hairline divider between side navigation and content.
-        self.dividers.borrow_mut().push(RECT {
+        self.chrome().borrow_mut().dividers.push(RECT {
             left: nav_w - 1,
             top,
             right: nav_w,
@@ -1560,7 +1599,7 @@ impl Surface {
             SettingsSection::Appearance => 1,
         };
         let panel_h = row_h * rows as i32;
-        self.panels.borrow_mut().push(RECT {
+        self.chrome().borrow_mut().panels.push(RECT {
             left: content_x,
             top: panel_y,
             right: content_x + content_w,
@@ -1569,7 +1608,7 @@ impl Surface {
 
         for i in 1..rows {
             let dy = panel_y + i as i32 * row_h;
-            self.dividers.borrow_mut().push(RECT {
+            self.chrome().borrow_mut().dividers.push(RECT {
                 left: content_x + panel_pad,
                 top: dy,
                 right: content_x + content_w - panel_pad,
@@ -1696,6 +1735,7 @@ impl Surface {
     }
 
     fn layout_list(&self, w: i32, top: i32, body_h: i32) {
+        self.list_size.set((w, body_h));
         let dpi = self.dpi.get();
         let d = |v| scale(v, dpi);
         let margin = d(if self.is_popup() { 16 } else { 24 });
@@ -1705,18 +1745,21 @@ impl Surface {
         let filter_open = self.is_main() && self.list.filter_open.get();
         let total_bar_h = bar_h + if filter_open { d(FILTER_PANEL_H) } else { 0 };
 
-        self.bars.borrow_mut().push(RECT {
-            left: 0,
-            top,
-            right: w,
-            bottom: top + total_bar_h,
-        });
-        self.dividers.borrow_mut().push(RECT {
-            left: 0,
-            top: top + total_bar_h - 1,
-            right: w,
-            bottom: top + total_bar_h,
-        });
+        {
+            let mut chrome = self.chrome().borrow_mut();
+            chrome.bars.push(RECT {
+                left: 0,
+                top,
+                right: w,
+                bottom: top + total_bar_h,
+            });
+            chrome.dividers.push(RECT {
+                left: 0,
+                top: top + total_bar_h - 1,
+                right: w,
+                bottom: top + total_bar_h,
+            });
+        }
 
         // Accounts | Secrets joined tabs above the search toolbar.
         let tab_y = top + d(10);
@@ -1729,6 +1772,7 @@ impl Surface {
             tab_w + 1,
             tab_h,
         );
+        raise_active_tab(self);
 
         let ctrl_y = top + tab_bar_h + d(6);
         let mut right = w - margin;
@@ -1897,6 +1941,7 @@ impl Surface {
 enum Slot {
     Text(i32),
     Gap(i32),
+    Error(i32),
     Field(i32),
     FieldWith(i32, i32),
     TagRow,
@@ -2098,6 +2143,27 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
     }
 }
 
+fn raise_active_tab(s: &Surface) {
+    let id = match s.list.tab.get() {
+        ListTab::Accounts => ID_TAB_ACCOUNTS,
+        ListTab::Secrets => ID_TAB_SECRETS,
+    };
+    let btn = s.child(id);
+    if !btn.is_null() {
+        unsafe {
+            SetWindowPos(
+                btn,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 fn switch_tab(s: &Surface, tab: ListTab) {
     if s.list.tab.get() == tab {
         return;
@@ -2122,6 +2188,7 @@ fn switch_tab(s: &Surface, tab: ListTab) {
             invalidate(btn);
         }
     }
+    raise_active_tab(s);
 
     let search = s.child(ID_SEARCH);
     if !search.is_null() {
@@ -2591,6 +2658,22 @@ pub fn refresh_filter_buttons(s: &Surface) {
     }
 }
 
+pub fn sync_filter_icon(s: &Surface) {
+    let filter_btn = s.child(ID_FILTER);
+    if !filter_btn.is_null() {
+        let fstyle = if s.list.is_filter_active() {
+            Style::IconActive
+        } else {
+            Style::Icon
+        };
+        if Style::of(filter_btn) != fstyle {
+            fstyle.apply(filter_btn);
+            set_font(filter_btn, s.font(fstyle));
+            invalidate(filter_btn);
+        }
+    }
+}
+
 pub fn populate_tags_list(s: &Surface) {
     let lb = s.child(ID_TAGS_LIST);
     if lb.is_null() {
@@ -2978,7 +3061,7 @@ fn sync_import_ui(s: &Surface) {
         }
     }
     s.layout();
-    invalidate(s.hwnd());
+    invalidate(s.page_hwnd());
 }
 
 fn pick_csv_file(owner: HWND) -> Option<PathBuf> {

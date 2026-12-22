@@ -18,7 +18,20 @@ public static class W {
     [DllImport("user32")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
     [DllImport("user32")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    public static IntPtr FindDlgItem(IntPtr parent, int id) {
+        IntPtr direct = GetDlgItem(parent, id);
+        if (direct != IntPtr.Zero) return direct;
+        // Walk only direct children so hidden cached ApocraPage containers are never matched.
+        for (IntPtr c = GetWindow(parent, 5 /*GW_CHILD*/); c != IntPtr.Zero; c = GetWindow(c, 2 /*GW_HWNDNEXT*/)) {
+            if (Cls(c) == "ApocraPage" && (GetWindowLong(c, -16 /*GWL_STYLE*/) & 0x10000000 /*WS_VISIBLE*/) != 0) {
+                IntPtr child = GetDlgItem(c, id);
+                if (child != IntPtr.Zero) return child;
+            }
+        }
+        return IntPtr.Zero;
+    }
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int cy, uint flags);
@@ -133,7 +146,7 @@ function Launch([string[]]$extra = @()) {
     $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
 }
 function Windows { @([W]::TopLevel([uint32]$script:proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraWindow' }) }
-function Ctl([IntPtr]$parent, [int]$id) { [W]::GetDlgItem($parent, $id) }
+function Ctl([IntPtr]$parent, [int]$id) { [W]::FindDlgItem($parent, $id) }
 # A synchronous WM_NULL returns only once the UI thread has finished its current
 # message, so a page being built is never observed half made.
 function Sync([IntPtr]$hwnd) { [void][W]::SendMessage($hwnd, 0, [IntPtr]::Zero, [IntPtr]::Zero) }

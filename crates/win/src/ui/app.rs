@@ -8,7 +8,7 @@ use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
 use super::pages::{
-    self, ID_EMAIL, ID_MASTER, ID_OK, ID_PLATFORM, ID_SEARCH, ID_SUGGEST, ID_TAGS_LIST,
+    self, ID_EMAIL, ID_MASTER, ID_OK, ID_PLATFORM, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
     ID_TAGS_SEARCH,
 };
 use super::suggest::{self, SuggestState};
@@ -57,6 +57,7 @@ const MENU_LOCK: u32 = 2;
 const MENU_QUIT: u32 = 3;
 
 const WINDOW_CLASS: &str = "ApocraWindow";
+const PAGE_CLASS: &str = "ApocraPage";
 const MODAL_CLASS: &str = "ApocraModal";
 const POPUP_W: i32 = 340;
 const POPUP_H: i32 = 460;
@@ -175,10 +176,42 @@ pub struct EditTags {
     pub pending: Vec<String>,
 }
 
+/// Parent-painted chrome belonging to one `ApocraPage` container.
+#[derive(Default)]
+pub struct PageChrome {
+    /// Edit controls and the square frames painted around them.
+    pub frames: Vec<(HWND, RECT)>,
+    /// Filled panels painted behind grouped controls and dividers inside them.
+    pub panels: Vec<RECT>,
+    pub dividers: Vec<RECT>,
+    /// Solid `bar`-coloured rectangles (e.g. account list header toolbar).
+    pub bars: Vec<RECT>,
+    /// Optional shield icon shown above the Lock/Setup heading.
+    pub shield_rect: Option<RECT>,
+}
+
+impl PageChrome {
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.panels.clear();
+        self.dividers.clear();
+        self.bars.clear();
+        self.shield_rect = None;
+    }
+}
+
 /// A top-level window, either the main window or the tray popup.
 pub struct Surface {
     kind: Kind,
     hwnd: Cell<HWND>,
+    /// Currently active child page container (`ApocraPage`).
+    page_hwnd: Cell<HWND>,
+    /// Cached `ApocraPage` container for `Page::List`, kept hidden across
+    /// unlocked sub-pages and destroyed on lock, auth, invalid, theme, or DPI
+    /// changes.
+    list_container: Cell<HWND>,
+    /// Container size `(w, h)` last laid out for `list_container`.
+    pub list_size: Cell<(i32, i32)>,
     pub page: Cell<Page>,
     pub dpi: Cell<i32>,
     pub fonts: RefCell<Fonts>,
@@ -196,18 +229,11 @@ pub struct Surface {
     pub selected_tag: Cell<Option<TagId>>,
     /// Parsed CSV rows and preview state while on `Page::Import`.
     pub import_state: RefCell<ImportPhase>,
-    /// Edit controls and the square frames painted around them.
-    pub frames: RefCell<Vec<(HWND, RECT)>>,
-    /// Filled panels painted behind grouped controls and dividers inside them.
-    pub panels: RefCell<Vec<RECT>>,
-    pub dividers: RefCell<Vec<RECT>>,
-    /// Solid `bar`-coloured rectangles (e.g. account list header toolbar).
-    pub bars: RefCell<Vec<RECT>>,
-    /// Optional shield icon shown above the Lock/Setup heading.
-    pub shield_rect: Cell<Option<RECT>>,
+    list_chrome: RefCell<PageChrome>,
+    page_chrome: RefCell<PageChrome>,
     shield_icon: Cell<HICON>,
     title_icon: Cell<HICON>,
-    /// Vertical scroll offset and bounds for `Page::Edit`.
+    /// Vertical scroll offset and bounds for `Page::Edit` and `Page::EditSecret`.
     pub edit_scroll: Cell<i32>,
     pub edit_max_scroll: Cell<i32>,
     pub edit_page_h: Cell<i32>,
@@ -219,6 +245,9 @@ impl Surface {
         Self {
             kind,
             hwnd: Cell::new(null_mut()),
+            page_hwnd: Cell::new(null_mut()),
+            list_container: Cell::new(null_mut()),
+            list_size: Cell::new((0, 0)),
             page: Cell::new(Page::Unlock),
             dpi: Cell::new(96),
             fonts: RefCell::new(Fonts::new(96)),
@@ -231,11 +260,8 @@ impl Surface {
             tag_ids: RefCell::default(),
             selected_tag: Cell::new(None),
             import_state: RefCell::new(ImportPhase::Idle),
-            frames: RefCell::new(Vec::new()),
-            panels: RefCell::new(Vec::new()),
-            dividers: RefCell::new(Vec::new()),
-            bars: RefCell::new(Vec::new()),
-            shield_rect: Cell::new(None),
+            list_chrome: RefCell::default(),
+            page_chrome: RefCell::default(),
             shield_icon: Cell::new(null_mut()),
             title_icon: Cell::new(null_mut()),
             edit_scroll: Cell::new(0),
@@ -247,6 +273,22 @@ impl Surface {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd.get()
+    }
+
+    pub fn page_hwnd(&self) -> HWND {
+        self.page_hwnd.get()
+    }
+
+    pub fn chrome(&self) -> &RefCell<PageChrome> {
+        if self.page.get() == Page::List {
+            &self.list_chrome
+        } else {
+            &self.page_chrome
+        }
+    }
+
+    pub fn is_scrollable_form(&self) -> bool {
+        matches!(self.page.get(), Page::Edit(_) | Page::EditSecret(_))
     }
 
     pub fn is_main(&self) -> bool {
@@ -323,13 +365,76 @@ impl Surface {
         }
     }
 
+    /// Destroys the cached `Page::List` container and resets its cached state.
+    pub fn destroy_list_container(&self) {
+        let old = self.list_container.replace(null_mut());
+        if !old.is_null() {
+            if self.page_hwnd.get() == old {
+                self.page_hwnd.set(null_mut());
+            }
+            unsafe { DestroyWindow(old) };
+        }
+        self.list.clear_view();
+        self.list_size.set((0, 0));
+        self.list_chrome.borrow_mut().clear();
+    }
+
+    fn page_bounds(&self) -> (i32, i32, i32, i32) {
+        let (w, h) = client_size(self.hwnd());
+        let top = self.top_offset();
+        (0, top, w, (h - top).max(0))
+    }
+
+    fn create_page_container(&self) -> HWND {
+        let (x, y, w, h) = self.page_bounds();
+        let container = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                wide(PAGE_CLASS).as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                x,
+                y,
+                w,
+                h,
+                self.hwnd(),
+                null_mut(),
+                hinstance(),
+                null(),
+            )
+        };
+        if !container.is_null() {
+            app()
+                .theme
+                .borrow()
+                .style_control(container, "DarkMode_Explorer");
+        }
+        container
+    }
+
+    fn resize_page_container(&self) {
+        let active = self.page_hwnd.get();
+        if active.is_null() {
+            return;
+        }
+        let (w, h) = client_size(self.hwnd());
+        if w == 0 || h == 0 {
+            return;
+        }
+        let top = self.top_offset();
+        place_if_changed(active, 0, top, w, (h - top).max(0));
+    }
+
     /// Replaces the window's contents with `page`.
     pub fn goto(&self, page: Page) {
+        let was_visible = visible(self.hwnd());
         self.wipe_secret_fields();
         self.wipe_import_state();
-        self.mask_revealed();
+        if self.revealed.borrow_mut().take().is_some() {
+            let p = app().platform();
+            app().ctrl.borrow().cancel_reveal(&p);
+        }
         self.saved_focus.set(null_mut());
-        self.list.hwnd.set(null_mut());
         self.suggest.clear();
         *self.edit_tags.borrow_mut() = EditTags::default();
         self.duplicate_target.set(None);
@@ -340,58 +445,101 @@ impl Surface {
         self.tag_ids.borrow_mut().clear();
         self.selected_tag.set(None);
         filter_popup::close();
-        self.frames.borrow_mut().clear();
-        self.panels.borrow_mut().clear();
-        self.dividers.borrow_mut().clear();
-        self.bars.borrow_mut().clear();
-        self.shield_rect.set(None);
-        unsafe { SendMessageW(self.hwnd(), WM_SETREDRAW, 0, 0) };
-        unsafe {
-            let mut child = GetWindow(self.hwnd(), GW_CHILD);
-            while !child.is_null() {
-                let next = GetWindow(child, GW_HWNDNEXT);
-                DestroyWindow(child);
-                child = next;
-            }
-            if !matches!(page, Page::Edit(_)) {
-                ShowScrollBar(self.hwnd(), SB_VERT, 0);
-            }
+
+        // Always tear down the cached list when locking or showing auth/invalid pages.
+        if matches!(page, Page::Unlock | Page::Setup | Page::Invalid { .. }) {
+            self.destroy_list_container();
         }
-        self.page.set(page);
-        observe::emit(|| Event::PageShown {
-            window: self.window(),
-            page: page.name(),
-        });
-        self.build(page);
-        self.layout();
-        if page == Page::List {
+
+        let old_page = self.page_hwnd.get();
+        let cached_list = if page == Page::List {
+            let h = self.list_container.get();
+            (!h.is_null()).then_some(h)
+        } else {
+            None
+        };
+
+        let next_page = if let Some(cached) = cached_list {
+            self.page_hwnd.set(cached);
+            self.page.set(Page::List);
+            observe::emit(|| Event::PageShown {
+                window: self.window(),
+                page: page.name(),
+            });
+            self.list.suppress_bind.set(true);
+            let (x, y, w, h) = self.page_bounds();
+            if w > 0 && h > 0 {
+                place_if_changed(cached, x, y, w, h);
+            }
+            let search = self.child(ID_SEARCH);
+            if !search.is_null() {
+                set_text_if_changed(search, "");
+            }
             if self.is_main() {
                 pages::refresh_filter_buttons(self);
+                pages::sync_filter_icon(self);
+            }
+            if w > 0 && h > 0 && (w, h) != self.list_size.get() {
+                self.layout();
             }
             list::refilter(self, "");
+            self.list.suppress_bind.set(false);
+            cached
+        } else {
+            let container = self.create_page_container();
+            self.page_hwnd.set(container);
+            if page == Page::List {
+                self.list_container.set(container);
+                self.list_chrome.borrow_mut().clear();
+                self.list.suppress_bind.set(true);
+            } else {
+                self.page_chrome.borrow_mut().clear();
+            }
+            self.page.set(page);
+            observe::emit(|| Event::PageShown {
+                window: self.window(),
+                page: page.name(),
+            });
+            self.build(page);
+            self.layout();
+            if page == Page::List {
+                if self.is_main() {
+                    pages::refresh_filter_buttons(self);
+                }
+                list::refilter(self, "");
+                self.list.suppress_bind.set(false);
+            }
+            container
+        };
+
+        unsafe {
+            SetWindowPos(
+                next_page,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+        }
+        if !old_page.is_null() && old_page != next_page {
+            if old_page == self.list_container.get() {
+                show(old_page, false);
+            } else {
+                unsafe { DestroyWindow(old_page) };
+                if next_page == self.list_container.get() {
+                    self.page_chrome.borrow_mut().clear();
+                }
+            }
         }
         if self.is_active() {
             pages::focus(self.default_focus());
         }
-        unsafe {
-            SendMessageW(self.hwnd(), WM_SETREDRAW, 1, 0);
-            RedrawWindow(
-                self.hwnd(),
-                null(),
-                null_mut(),
-                RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
-        }
-    }
-
-    fn set_edit_scroll(&self, next: i32) {
-        let clamped = next.clamp(0, self.edit_max_scroll.get());
-        if clamped != self.edit_scroll.get() {
-            self.edit_scroll.set(clamped);
-            self.layout();
+        if was_visible {
             unsafe {
                 RedrawWindow(
-                    self.hwnd(),
+                    next_page,
                     null(),
                     null_mut(),
                     RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
@@ -400,11 +548,32 @@ impl Surface {
         }
     }
 
+    fn set_edit_scroll(&self, next: i32) {
+        let clamped = next.clamp(0, self.edit_max_scroll.get());
+        if clamped != self.edit_scroll.get() {
+            self.edit_scroll.set(clamped);
+            self.layout();
+            let active = self.page_hwnd.get();
+            if !active.is_null() {
+                unsafe {
+                    RedrawWindow(
+                        active,
+                        null(),
+                        null_mut(),
+                        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
+            }
+        }
+    }
+
     fn set_dpi(&self, dpi: i32) {
         self.dpi.set(dpi);
         *self.fonts.borrow_mut() = Fonts::new(dpi);
         self.reload_icons(dpi);
-        if !self.list.hwnd.get().is_null() {
+        if self.page.get() != Page::List {
+            self.destroy_list_container();
+        } else if !self.list.hwnd.get().is_null() {
             list::reset_pool(self);
         }
         unsafe extern "system" fn refont(child: HWND, surface: LPARAM) -> BOOL {
@@ -413,9 +582,12 @@ impl Surface {
             set_font(child, s.fonts.borrow().for_style(Style::of(child)));
             1
         }
-        unsafe { EnumChildWindows(self.hwnd(), Some(refont), self as *const Surface as isize) };
+        let active = self.page_hwnd.get();
+        if !active.is_null() {
+            unsafe { EnumChildWindows(active, Some(refont), self as *const Surface as isize) };
+        }
         self.layout();
-        if !self.list.hwnd.get().is_null() {
+        if self.page.get() == Page::List && !self.list.hwnd.get().is_null() {
             list::bind(self);
         }
     }
@@ -611,24 +783,46 @@ impl Surface {
         }
     }
 
-    fn paint_frames(&self) {
+    fn paint_toplevel(&self) {
         let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
         let dc = unsafe { BeginPaint(self.hwnd(), &mut ps) };
         let theme = app().theme.borrow();
+        if self.is_main() {
+            self.paint_titlebar(dc, &theme);
+        } else {
+            let (w, h) = client_size(self.hwnd());
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            unsafe { FillRect(dc, &rc, theme.page_brush()) };
+        }
+        unsafe { EndPaint(self.hwnd(), &ps) };
+    }
+
+    fn paint_page(&self, hwnd: HWND) {
+        let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
+        let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+        let theme = app().theme.borrow();
         let focus = unsafe { GetFocus() };
+        let chrome = if hwnd == self.list_container.get() {
+            self.list_chrome.borrow()
+        } else {
+            self.page_chrome.borrow()
+        };
 
-        self.paint_titlebar(dc, &theme);
-
-        for bar in self.bars.borrow().iter() {
+        for bar in &chrome.bars {
             unsafe { FillRect(dc, bar, theme.bar_brush()) };
         }
-        for panel in self.panels.borrow().iter() {
+        for panel in &chrome.panels {
             flat_rect(dc, panel, theme.panel_brush(), theme.border_pen());
         }
-        for div in self.dividers.borrow().iter() {
+        for div in &chrome.dividers {
             unsafe { FillRect(dc, div, theme.divider_brush()) };
         }
-        if let Some(rc) = self.shield_rect.get() {
+        if let Some(rc) = chrome.shield_rect {
             let icon = self.shield_icon.get();
             if !icon.is_null() {
                 unsafe {
@@ -646,7 +840,7 @@ impl Surface {
                 }
             }
         }
-        for (edit, rc) in self.frames.borrow().iter() {
+        for (edit, rc) in &chrome.frames {
             let pen = if *edit == focus {
                 theme.accent_pen()
             } else {
@@ -654,7 +848,7 @@ impl Surface {
             };
             flat_rect(dc, rc, theme.input_brush(), pen);
         }
-        unsafe { EndPaint(self.hwnd(), &ps) };
+        unsafe { EndPaint(hwnd, &ps) };
     }
 }
 
@@ -1023,6 +1217,13 @@ impl App {
             TimerEffect::ClipboardCleared => {
                 for s in [&self.main, &self.popup] {
                     s.set_status("", false);
+                    let cached = s.list_container.get();
+                    if !cached.is_null() && cached != s.page_hwnd.get() {
+                        let status = dlg(cached, ID_STATUS);
+                        if !status.is_null() {
+                            set_text_if_changed(status, "");
+                        }
+                    }
                 }
             }
             TimerEffect::FeedbackExpired { keep_status } => {
@@ -1061,6 +1262,8 @@ impl App {
         self.popup.wipe_secret_fields();
         self.main.wipe_import_state();
         self.popup.wipe_import_state();
+        self.main.destroy_list_container();
+        self.popup.destroy_list_container();
         tray::remove(self.main.hwnd());
         observe::emit(|| Event::AppStopping);
         observe::flush();
@@ -1076,11 +1279,14 @@ impl App {
         observe::emit(|| Event::ThemeApplied { dark: theme.dark });
         *self.theme.borrow_mut() = theme;
         for s in [&self.main, &self.popup] {
+            if s.page.get() != Page::List {
+                s.destroy_list_container();
+            }
             self.theme.borrow().style_titlebar(s.hwnd());
             unsafe extern "system" fn restyle(child: HWND, _: LPARAM) -> BOOL {
                 if is_class(child, "combobox") {
                     app().theme.borrow().style_control(child, "DarkMode_CFD");
-                } else if is_class(child, super::list::LIST_CLASS) {
+                } else if is_class(child, super::list::LIST_CLASS) || is_class(child, PAGE_CLASS) {
                     app()
                         .theme
                         .borrow()
@@ -1301,7 +1507,11 @@ unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             WM_COMMAND => {
                 let id = loword(w) as i32;
                 let code = hiword(w);
-                if code == BN_CLICKED && !state_ptr.is_null() {
+                // BN_DOUBLECLICKED shares numeric value 5 with LBN_KILLFOCUS
+                // and CBN_EDITCHANGE, so require a BUTTON sender.
+                let is_click = code == BN_CLICKED
+                    || (code == BN_DOUBLECLICKED && l != 0 && is_class(l as HWND, "BUTTON"));
+                if is_click && !state_ptr.is_null() {
                     if id == IDYES {
                         (*state_ptr).confirmed = true;
                         (*state_ptr).done = true;
@@ -1367,6 +1577,31 @@ unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             _ => DefWindowProcW(hwnd, msg, w, l),
         }
+    }
+}
+
+unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let top_level = unsafe { GetParent(hwnd) };
+    match msg {
+        WM_COMMAND | WM_DRAWITEM | WM_MEASUREITEM | WM_NOTIFY | WM_CTLCOLORSTATIC
+        | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_VSCROLL | WM_MOUSEWHEEL => unsafe {
+            SendMessageW(top_level, msg, w, l)
+        },
+        WM_ERASEBKGND => {
+            let mut rc = unsafe { std::mem::zeroed::<RECT>() };
+            unsafe {
+                GetClientRect(hwnd, &mut rc);
+                FillRect(w as HDC, &rc, app().theme.borrow().page_brush());
+            }
+            1
+        }
+        WM_PAINT => {
+            if let Some(s) = surface_of(top_level) {
+                s.paint_page(hwnd);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
 }
 
@@ -1527,15 +1762,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 // must not: switching to another app would postpone auto-lock.
                 // Note: CBN_SELCHANGE and LBN_SELCHANGE share numeric value 1,
                 // so always route strictly by control ID.
+                // Note: BN_DOUBLECLICKED shares numeric value 5 with LBN_KILLFOCUS
+                // and CBN_EDITCHANGE, so require a BUTTON sender.
                 match code {
                     BN_CLICKED if id == ID_OK || id == pages::ID_BACK || l != 0 => {
                         app.touch();
                         PostMessageW(hwnd, WM_APP_CLICK, id as usize, 0);
                     }
+                    BN_DOUBLECLICKED if l != 0 && is_class(l as HWND, "BUTTON") => {
+                        app.touch();
+                        PostMessageW(hwnd, WM_APP_CLICK, id as usize, 0);
+                    }
                     EN_CHANGE if id == ID_SEARCH => {
-                        let query = get_text(s.child(ID_SEARCH));
-                        s.list.top.set(0);
-                        list::refilter(s, &query);
+                        if !s.list.suppress_bind.get() {
+                            let query = get_text(s.child(ID_SEARCH));
+                            s.list.top.set(0);
+                            list::refilter(s, &query);
+                        }
                     }
                     EN_CHANGE if id == ID_TAGS_SEARCH => {
                         pages::populate_tags_list(s);
@@ -1544,14 +1787,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         suggest::refresh(s, id);
                     }
                     EN_SETFOCUS if id == ID_PLATFORM || id == ID_EMAIL => {
-                        invalidate(hwnd);
+                        invalidate(s.page_hwnd());
                         suggest::refresh(s, id);
                     }
                     EN_KILLFOCUS if id == ID_PLATFORM || id == ID_EMAIL => {
-                        invalidate(hwnd);
+                        invalidate(s.page_hwnd());
                         suggest::on_kill_focus(s, id);
                     }
-                    EN_SETFOCUS | EN_KILLFOCUS => invalidate(hwnd),
+                    EN_SETFOCUS | EN_KILLFOCUS => invalidate(s.page_hwnd()),
                     CBN_SELCHANGE if id == ID_SUGGEST || id == ID_TAGS_LIST => {
                         app.touch();
                         pages::on_listbox_selchange(s, id);
@@ -1701,14 +1944,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 1
             }
             WM_PAINT => {
-                s.paint_frames();
+                s.paint_toplevel();
                 0
             }
             WM_SIZE => {
+                s.resize_page_container();
                 s.layout();
                 0
             }
-            WM_VSCROLL if matches!(s.page.get(), Page::Edit(_)) => {
+            WM_VSCROLL if s.is_scrollable_form() => {
                 let cur = s.edit_scroll.get();
                 let step = scale(28, s.dpi.get());
                 let page = s.edit_page_h.get().max(step);
@@ -1729,7 +1973,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                             nPos: 0,
                             nTrackPos: 0,
                         };
-                        GetScrollInfo(hwnd, SB_VERT, &mut info);
+                        GetScrollInfo(s.page_hwnd(), SB_VERT, &mut info);
                         info.nTrackPos
                     }
                     _ => cur,
@@ -1737,7 +1981,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 s.set_edit_scroll(next);
                 0
             }
-            WM_MOUSEWHEEL if matches!(s.page.get(), Page::Edit(_)) => {
+            WM_MOUSEWHEEL if s.is_scrollable_form() => {
                 let delta = hiword(w) as u16 as i16 as i32;
                 let step = scale(48, s.dpi.get());
                 let move_px = (delta * step) / WHEEL_DELTA as i32;
@@ -1796,7 +2040,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_SETFOCUS => {
                 let saved = s.saved_focus.get();
-                let target = if !saved.is_null() && IsChild(hwnd, saved) != 0 {
+                let active = s.page_hwnd();
+                let target = if !saved.is_null() && !active.is_null() && IsChild(active, saved) != 0
+                {
                     saved
                 } else {
                     s.default_focus()
@@ -1833,6 +2079,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 
 fn register_window_class() {
     let class = wide(WINDOW_CLASS);
+    let page_class = wide(PAGE_CLASS);
     let modal_class = wide(MODAL_CLASS);
     unsafe {
         let icon = LoadIconW(hinstance(), wide_id(tray::ICON_APP));
@@ -1851,6 +2098,22 @@ fn register_window_class() {
             hIconSm: icon,
         };
         RegisterClassExW(&wc);
+
+        let pc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(page_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance(),
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: page_class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&pc);
 
         let mc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,

@@ -76,6 +76,9 @@ pub struct ListState {
     pub hovered_row: Cell<Option<usize>>,
     /// Wheel movement not yet worth a whole row. Trackpads send many tiny deltas.
     wheel_remainder: Cell<i32>,
+    /// Prevents `WM_SIZE` from calling `bind` before `goto(Page::List)` finishes
+    /// laying out and refiltering.
+    pub suppress_bind: Cell<bool>,
     /// What the separators were last painted for: width, height, row height and
     /// rows on screen.
     painted: Cell<(i32, i32, i32, usize)>,
@@ -96,6 +99,7 @@ impl ListState {
             filter_open: Cell::new(false),
             hovered_row: Cell::new(None),
             wheel_remainder: Cell::new(0),
+            suppress_bind: Cell::new(false),
             painted: Cell::new((0, 0, 0, 0)),
         }
     }
@@ -103,6 +107,14 @@ impl ListState {
     pub fn reset_filter(&self) {
         *self.filter.borrow_mut() = Filter::default();
         self.filter_open.set(false);
+    }
+
+    pub fn clear_view(&self) {
+        self.hwnd.set(null_mut());
+        self.pool.set(0);
+        self.painted.set((0, 0, 0, 0));
+        self.hovered_row.set(None);
+        self.wheel_remainder.set(0);
     }
 
     pub fn is_filter_active(&self) -> bool {
@@ -877,7 +889,7 @@ fn paint_rows(s: &Surface, hwnd: HWND) {
 }
 
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let top_level = unsafe { GetParent(hwnd) };
+    let top_level = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let surface = surface_of(top_level);
     match (msg, surface) {
         (WM_CTLCOLORSTATIC, Some(s)) => {
@@ -929,7 +941,9 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         (WM_SIZE, Some(s)) => {
-            bind(s);
+            if !s.list.suppress_bind.get() && s.page.get() == apocra_app::Page::List {
+                bind(s);
+            }
             0
         }
         (WM_MOUSEMOVE, Some(s)) => {

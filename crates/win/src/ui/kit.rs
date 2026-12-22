@@ -128,6 +128,16 @@ pub fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
+/// Reads a window's own `WS_VISIBLE` flag. Unlike `visible` (`IsWindowVisible`),
+/// this stays true when a parent window is hidden.
+pub fn shown(hwnd: HWND) -> bool {
+    has_style(hwnd, WS_VISIBLE)
+}
+
+pub fn has_style(hwnd: HWND, flag: u32) -> bool {
+    (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & flag) != 0
+}
+
 pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
         SetWindowPos(
@@ -168,8 +178,7 @@ pub fn place_if_changed(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
 /// Reads the control's own flag: `IsWindowVisible` also says no when a parent is
 /// hidden, and then a row that should be hidden would stay shown for later.
 pub fn show_if_changed(hwnd: HWND, visible: bool) {
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    if (style & WS_VISIBLE != 0) != visible {
+    if shown(hwnd) != visible {
         show(hwnd, visible);
     }
 }
@@ -1635,8 +1644,8 @@ pub fn subclass_single_line_secret(hwnd: HWND) {
         _data: usize,
     ) -> LRESULT {
         if msg == WM_PASTE && clipboard_has_line_break(hwnd) {
-            let parent = unsafe { GetParent(hwnd) };
-            if let Some(s) = super::app::surface_of(parent) {
+            let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+            if let Some(s) = super::app::surface_of(root) {
                 s.set_message("Values must be a single line.", true);
             }
             return 0;
