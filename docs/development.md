@@ -117,8 +117,7 @@ Only for things that reveal nothing and are harmless if tampered with.
 
 ### Add a button or control
 
-1. An unused `ID_*` in `crates/win/src/ui/pages.rs` (see [ui.md](knowledge-base/ui.md)
-   for the ranges).
+1. An unused `ID_*` in `crates/win/src/ui/pages.rs`.
 2. Create it in `build` with `self.button`, `field`, `dropdown_combo` or `label`.
 3. Place it: a `Slot` in `layout`, or `layout_list`.
 4. Handle it in `on_click` and add a fixed label to `button_name`.
@@ -159,5 +158,5 @@ Add the matching `Win32_*` feature to `windows-sys` in `crates/win/Cargo.toml`.
 - [ ] `tools/check.sh all`
 - [ ] Windows-only unit tests, if `crates/win/src/ui` logic changed ([testing.md](testing.md))
 - [ ] `tests/e2e/run.sh`, if behaviour changed
-- [ ] Docs updated, following
-      [docs-maintenance](knowledge-base/docs-maintenance.md)
+- [ ] Docs updated alongside the code, following the repository instructions in
+      [AGENTS.md](../AGENTS.md).

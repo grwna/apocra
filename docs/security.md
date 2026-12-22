@@ -98,8 +98,7 @@ Protections built into the types:
 ## Changing security-relevant code
 
 Check these before merging any change to `vault`, `crypto`, `secret`,
-`clipboard` or `observe`. The full list with reasons is in
-[invariants.md](knowledge-base/invariants.md).
+`clipboard` or `observe`.
 
 - No secret in a `String`, `Vec` or log event that outlives its use.
 - Every new stored ciphertext has its own AAD field name.
@@ -110,8 +109,8 @@ Check these before merging any change to `vault`, `crypto`, `secret`,
 - Add a test that looks for the secret in the file or log, following
   `nothing_sensitive_reaches_the_file` and `crates/core/tests/observe_no_secrets.rs`.
 
-## Known gaps
+## Known limitations
 
-- [Hidden windows keep typed secrets](gaps/hidden-windows-keep-typed-secrets.md)
-- [Malformed rows are skipped silently](gaps/malformed-rows-skipped-silently.md)
-- [Release binaries are not signed](gaps/unsigned-release-binaries.md)
+- Typed secrets may remain in hidden windows until their page is rebuilt.
+- Malformed rows may be skipped silently.
+- Release binaries are not signed.

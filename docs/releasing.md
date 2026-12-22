@@ -27,14 +27,12 @@ Only Windows is built today. Once there is a Linux build:
 ## Release notes
 
 [CHANGELOG.md](../CHANGELOG.md) is the record of what changed, written as the work
-is done ([guide](knowledge-base/changelog-guide.md)). GitHub also generates notes
-from the history. After publishing, paste the version's changelog section above
-them.
+is done. GitHub also generates notes from the history. After publishing, paste
+the version's changelog section above them.
 
 ## Steps
 
-1. Move the changelog's `[Unreleased]` entries under the new version
-   ([how](knowledge-base/changelog-guide.md#at-release-time)).
+1. Move the changelog's `[Unreleased]` entries under the new version.
 2. Set `version` under `[workspace.package]` in the root `Cargo.toml`.
    `crates/win/assets/app.manifest` also carries a version that is updated by hand.
 3. Run the checks in [development.md](development.md#before-you-finish) and the

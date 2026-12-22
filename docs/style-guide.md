@@ -12,13 +12,9 @@ the debug terminal uses the system default console font.
 **Pitch:** A lightweight local password manager that stays hidden in your system
 tray, copies passwords on demand, and never shows them on screen.
 
-The [Apocra mockups](plans/references/) are the visual source of truth:
-[locked](plans/references/ref_locked.jpeg),
-[dark main window](plans/references/ref_main_window.jpeg),
-[light main window](plans/references/ref_main_window_light.jpeg),
-[settings](plans/references/ref_settings.jpeg), and
-[tray popup](plans/references/ref_tray.jpeg). These reference files may be local
-and untracked.
+The Apocra mockups are the visual source of truth. Reference images may not be
+present in every checkout; follow the descriptions in this guide when they are
+unavailable.
 
 ## Principles
 

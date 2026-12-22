@@ -114,7 +114,7 @@ One SQLite file (schema version 2) holds `meta`, `accounts`, `deleted`,
 `secrets`, and `deleted_secrets` tables. Platform, email, username, password,
 secret name/key/value (including visibility level), tags, change history, tag
 registry, `key_history`, and security settings are encrypted individually. Exact
-schema and encodings: [data-format.md](knowledge-base/data-format.md).
+schema and encodings are documented alongside the storage implementation.
 
 ```
 master password ──Argon2id(salt)──▶ wrapping key ──unwraps──▶ vault key ──encrypts──▶ each field
@@ -126,7 +126,7 @@ cached password. Passwords are decrypted only when copied.
 
 ## Main flows
 
-Step-by-step versions are in [flows.md](knowledge-base/flows.md).
+The main startup, unlock, copy and lock flows are described below.
 
 - **Unlock.** The UI copies the password into a `SecretBuf`, wipes the edit
   control, and sends an `UnlockRequest` (a `Send` copy of the header, without the

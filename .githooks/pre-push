@@ -33,6 +33,6 @@ done <<< "$input"
 if $has_src && ! $has_docs; then
   cat >&2 <<'EOF'
 warning: the pushed commits change src/ (or crates/) but nothing in docs/.
-Update the docs to match the code; see docs/knowledge-base/docs-maintenance.md.
+Update the docs to match the code.
 EOF
 fi
