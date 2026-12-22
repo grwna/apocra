@@ -1161,7 +1161,13 @@ impl Surface {
         let title = self.child(ID_TITLE);
         let tw = (text_width(title, self.font(Style::Title)) + d(12)).min(panel_w);
         let title_y = start_y + shield_s + d(12);
-        place(title, (w - tw) / 2, title_y, tw, title_h);
+        place(
+            title,
+            auth_title_x(w, tw, dpi, self.page.get()),
+            title_y,
+            tw,
+            title_h,
+        );
 
         let panel_y = title_y + title_h + d(20);
         self.panels.borrow_mut().push(RECT {
@@ -3109,4 +3115,25 @@ fn delete_import_file(s: &Surface) {
     }
     sync_import_ui(s);
     focus(s.child(ID_BACK));
+}
+
+fn auth_title_x(window_width: i32, title_width: i32, dpi: i32, page: Page) -> i32 {
+    let unlock_offset = if matches!(page, Page::Unlock) {
+        scale(10, dpi)
+    } else {
+        0
+    };
+    (window_width - title_width) / 2 + unlock_offset
+}
+
+#[cfg(test)]
+mod auth_title_tests {
+    use super::{Page, auth_title_x};
+
+    #[test]
+    fn only_unlock_heading_shifts_right_by_ten_dpi_scaled_pixels() {
+        assert_eq!(auth_title_x(400, 100, 96, Page::Unlock), 160);
+        assert_eq!(auth_title_x(400, 100, 96, Page::Setup), 150);
+        assert_eq!(auth_title_x(400, 100, 144, Page::Unlock), 165);
+    }
 }

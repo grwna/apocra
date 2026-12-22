@@ -9,7 +9,7 @@ BRANDING = ROOT / "assets" / "branding"
 ASSETS = ROOT / "crates" / "win" / "assets"
 
 # Transparent padding is cropped away, keeping this fraction as a margin.
-CROP_MARGIN = 0.04
+CROP_MARGIN = 0.0
 
 ICONS = [
     ("apocra.png", "app.ico", [16, 24, 32, 48, 256]),
@@ -19,11 +19,12 @@ ICONS = [
     ("apocra_shield_hollow.png", "shield_hollow.ico", [16, 20, 24, 32, 48]),
 ]
 
-
 def fit_square(src: Image.Image, size: int) -> Image.Image:
     """Scales `src` to fit inside a transparent square canvas, preserving aspect ratio."""
     rgba = src.convert("RGBA")
-    bbox = rgba.getbbox()
+    alpha = rgba.getchannel("A")
+    # Ignore near-transparent stray pixels (alpha <= 20) when finding the artwork bounds
+    bbox = alpha.point(lambda a: 255 if a > 20 else 0).getbbox()
     if bbox is not None:
         left, top, right, bottom = bbox
         margin = round(max(right - left, bottom - top) * CROP_MARGIN)
