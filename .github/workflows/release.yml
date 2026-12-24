@@ -66,6 +66,7 @@ jobs:
           asset="apocra-$version-windows-x86_64.exe"
           mkdir dist
           cp "$built" "dist/$asset"
+          cp assets/fonts/OFL.txt dist/OFL.txt
 
           cd dist
           sha256sum "$asset" > SHA256SUMS

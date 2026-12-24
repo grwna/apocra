@@ -5,8 +5,6 @@ How versions are numbered and releases are made. The workflow is
 
 ## Versioning policy
 
-- **One version number for the whole project.** It identifies a snapshot of the
-  source, not a set of features.
 - Every platform build of a release comes from the same tag, including a platform
   with no changes.
 - The size of the bump follows the biggest change on any platform
@@ -21,7 +19,7 @@ Only Windows is built today. Once there is a Linux build:
 
 - Both downloads go on the same release, with the platform in each file name and
   both listed in the checksum files.
-- While Linux is new it is marked experimental, and a failing Linux build does not
+- While Linux is new, it is marked experimental, and a failing Linux build does not
   hold back a Windows release. Require both once it is in regular use.
 
 ## Release notes
@@ -45,7 +43,7 @@ the version's changelog section above them.
 
 The workflow runs CI (formatting, both `clippy` commands, native tests, the
 Windows build and the Windows UI tests) first, then builds and publishes
-`apocra-<tag>-windows-x86_64.exe` with `SHA256SUMS` and `SHA512SUMS`. A version
+`apocra-<tag>-windows-x86_64.exe` with `OFL.txt`, `SHA256SUMS` and `SHA512SUMS`. A version
 that differs from the workspace version in the root `Cargo.toml` only warns. An
 existing release is never overwritten: publish a new tag instead.
 

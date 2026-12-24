@@ -29,8 +29,9 @@ Explicitly **not** defended (see also the README's Limits section):
 | Randomness | Operating system, via `getrandom` |
 
 The master password derives a **wrapping key** that encrypts a random 256-bit
-**vault key**, which encrypts each field. Changing the master password therefore
-re-wraps one value and touches no account rows.
+**vault key**, which encrypts each field. Changing the master password re-wraps
+the vault key and updates `key_history` in one transaction, touching no account
+rows.
 
 Every ciphertext is bound by additional authenticated data (AAD) to a version
 tag, a field name, the vault id and the row id. The wrapped key's AAD also covers
@@ -46,11 +47,10 @@ inside it also opens current data.
 
 ## What is visible without the password
 
-The number of accounts and deleted accounts, ciphertext lengths (and so
-password, platform, email and username lengths, which can hint at shared values
-by equal length), the tag registry's total size, random ids, the KDF costs and
-salt, and the theme and X-button preferences. Account tag counts are hidden by
-fixed 161-byte padding.
+The number of accounts and deleted accounts, ciphertext lengths (which can hint
+at field lengths and shared values by equal length), the tag registry's total
+size, random ids, the KDF costs and salt, and the theme and close-button
+preferences. Account tag counts are hidden by fixed 161-byte padding.
 
 ## Secret handling in code
 

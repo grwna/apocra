@@ -7,7 +7,7 @@ decision a future reader might question.
 ## Platform and stack
 
 ### Native Win32 through `windows-sys`
-No GPU context, webview or runtime: a single small executable (about 2.5 MB) and
+No GPU context, webview or runtime: a single small executable (about 3.2 MB) and
 no idle CPU. Native password fields also refuse to give their text to other
 processes. **Cost:** Windows-only UI, `unsafe` FFI, and hand-written layout, theme
 and DPI handling.
@@ -46,8 +46,8 @@ Authenticated, constant time without AES hardware, and nonces can safely be
 random, so there is no counter to persist or get wrong.
 
 ### Key wrapping
-Master password changes are one small atomic write. **Cost:** the vault key never
-rotates.
+Master password changes are one small atomic transaction. **Cost:** the vault key
+never rotates.
 
 ### Per-field encryption rather than encrypting the whole file
 A password is decrypted only when asked for, one damaged row does not take the
@@ -63,9 +63,10 @@ A crash during first-run setup cannot leave a half-made file that blocks setup.
 
 ## Behaviour
 
-### Passwords are write-only
-They can be copied, never viewed. The Show button reveals only what is being
-typed. This limits what shoulder surfing or a moment of unattended access gets.
+### Account passwords are write-only
+Saved account passwords can be copied, never viewed; the Show button reveals only
+what is being typed. This limits what shoulder surfing or a moment of unattended
+access gets. Secret values have their own visibility levels, described below.
 
 ### Secrets use three levels sealed with the value
 Development credentials use `SecretEntry` with `Visible`, `Hidden`, or `Secret`
@@ -76,17 +77,17 @@ only, rejecting multi-line pastes rather than silently truncating them.
 
 ### Decrypt on demand, cache one plaintext briefly
 Repeated presses are common when pasting fails, so a short debounce window reuses
-the plaintext. Each press restarts it; a different account replaces and wipes it.
-Setting it to 0 decrypts every time.
+the plaintext. Each press restarts it; a different account or secret replaces and
+wipes it. Setting it to 0 decrypts every time.
 
 ### Auto-lock measures use of Apocra, not of the computer
 It locks even while you are busy elsewhere. Focus changes deliberately do not
 count, so switching apps cannot postpone it.
 
 ### Clipboard cleared only if still ours
-Clipboard ownership says exactly whether the contents are a password we wrote, so
-something the user copied afterwards is never erased. If another program holds the
-clipboard, clearing is retried rather than abandoned.
+Clipboard ownership says exactly whether the contents are something Apocra wrote,
+so something the user copied afterwards is never erased. If another program holds
+the clipboard, clearing is retried rather than abandoned.
 
 ### Settings encrypted, UI preferences not
 Someone with write access must not be able to turn off auto-lock, so `Settings`
@@ -138,10 +139,13 @@ owner-draw code, and GDI font registration and fallback handling.
 - **Checkable popup menu for tags:** a multi-select list does not fit the edit
   page at minimum window size.
 
-### Pages are destroyed and rebuilt
-No stale state, and secret fields are wiped on the way out. **Cost:** input is
-lost on navigation, and clicks must be deferred (`WM_APP_CLICK`) because handling
-one usually destroys the button that sent it.
+### Pages are rebuilt in hidden containers
+`Surface::goto` builds a page inside a hidden `ApocraPage` child, swaps it in, and
+destroys the previous container, wiping secret fields on the way out. The list
+container is kept hidden while visiting unlocked sub-pages so its pooled controls
+are reused. **Cost:** input is lost on navigation, and clicks must be deferred
+(`WM_APP_CLICK`) because handling one usually destroys or swaps the button that
+sent it.
 
 ### A pool of real controls for the list
 Thousands of accounts cost about a screenful of windows, while every button stays
@@ -149,8 +153,9 @@ keyboard accessible. Controls are updated only when changed, and the list is
 composited, to avoid flicker.
 
 ### Only unlock derives its key off the UI thread
-Create and change-password block the UI behind a wait cursor. The code records no
-reason for the difference; presumably they are too rare to justify a thread.
+Create and change-password block the UI behind a wait cursor; unlock derives on a
+worker so the window stays responsive during KDF. **Cost:** creating or changing
+the master password freezes the UI for the duration of Argon2id.
 
 ## Observability
 

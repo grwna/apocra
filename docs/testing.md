@@ -79,7 +79,7 @@ tests/e2e/run.sh [screenshot-dir]     # default: target/e2e-shots
 ```
 
 It builds the `.exe`, copies it with `e2e.ps1` to the Windows temp directory and
-runs it in Windows PowerShell. Per the README it takes about four minutes.
+runs it in Windows PowerShell. It takes about four minutes.
 
 Before running:
 
@@ -113,8 +113,7 @@ job runs `tools/check.sh all`, covering formatting, lint, core and app tests and
 the Windows build. The `windows` job runs
 `cargo test --locked --workspace --target x86_64-pc-windows-gnu`, which compiles
 and runs the `crates/core`, `crates/app` and `crates/win` tests, including the
-`crates/win/src/ui` tests. The Windows job has been configured and is pending its
-first remote CI run.
+`crates/win/src/ui` tests.
 
 `release.yml` calls `ci.yml`, and its release job depends on it. Locally, the
 hooks in `.githooks/` run `tools/check.sh`; see

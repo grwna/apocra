@@ -82,18 +82,19 @@ interrupted first-run setup and is removed by the next attempt.
 
 ## Performance reference
 
-From `cargo run --release --example bench` on a development machine (Linux build;
-your numbers will differ):
-
-| Operation | Time |
-|---|---|
-| Create vault | ~220 ms |
-| Unlock with 1000 accounts | ~225 ms |
-| Add one account | ~23 ms |
-| Read and decrypt one password | ~14 µs |
+The release benchmark table is in the
+[project README](../README.md#lightweight-footprint--benchmarks). For a local
+Linux comparison, run `cargo run --release --example bench`; numbers depend on
+the machine.
 
 ## Regenerate icons
 
 ```sh
 python3 tools/make_icons.py    # needs Pillow; commit crates/win/assets/*.ico
 ```
+
+## Regenerate demo videos
+
+After building with `cargo win`, `tools/run_demo.sh` records both windows through
+`tools/demo.ps1` and encodes `assets/demo/apocra-main.mp4` and
+`assets/demo/apocra-tray.mp4`. It needs Windows PowerShell and `ffmpeg`.

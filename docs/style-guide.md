@@ -1,20 +1,17 @@
 # Style guide
 
-How Apocra's interface should look. **Status: implemented** in
-`crates/win/src/ui/`. Inter is bundled in the exe (DEFLATE-compressed), so the
-UI font is the same on every machine. Monospace text in the UI uses Consolas;
-the debug terminal uses the system default console font.
+How Apocra's interface looks, implemented in `crates/win/src/ui/`. Inter is
+bundled in the exe (DEFLATE-compressed), so the UI font is the same on every
+machine. Monospace text in the UI uses Consolas; the debug terminal uses the
+system default console font.
 
 ## Brand
 
-**Tagline:** One quiet, zero-bloat vault for all your local passwords.
+Apocra is a portable offline password manager for Windows. It ships as a single
+`.exe` with no installer, webview, separate runtime, or network access. The UI
+is a normal window and a system tray popup.
 
-**Pitch:** A lightweight local password manager that stays hidden in your system
-tray, copies passwords on demand, and never shows them on screen.
-
-The Apocra mockups are the visual source of truth. Reference images may not be
-present in every checkout; follow the descriptions in this guide when they are
-unavailable.
+The tokens, components and layouts in this guide are the visual source of truth.
 
 ## Principles
 
@@ -147,10 +144,14 @@ line, actions on the right. Hover fills the row one step brighter.
 ### Menus, dialogs, status
 
 Menus follow the open dropdown. Destructive confirmations use a custom modal
-matching the active theme's `panel` and `border`: the text is
-`Delete "X"? Its password cannot be recovered.`, with a solid crimson `Delete`
-button and an outlined `Cancel` button. Status text is Small and muted, errors in
-`danger`.
+matching the active theme's `panel` and `border`, with a solid crimson `Delete`
+button and an outlined `Cancel` button. The messages are:
+
+- Account: `Delete "X"? Its password cannot be recovered.`
+- Secret: `Delete "X"? Its value cannot be recovered.`
+- Tag: `Delete tag "X"? It will be removed from all accounts and secrets. No entry is deleted.`
+
+Status text is Small and muted, errors in `danger`.
 
 ### Icons and images
 
@@ -160,11 +161,11 @@ button and an outlined `Cancel` button. Status text is Small and muted, errors i
 | `../assets/branding/apocra_shield.png` | Filled shield-key above the lock-screen heading |
 | `../assets/branding/apocra_shield_hollow.png` | Title-bar mark and unlocked tray icon source |
 | `../assets/branding/apocra_shield_hollow_locked.png` | Locked tray icon source |
-| `../assets/branding/banner.jpeg` | README banner and social preview source |
+| `../assets/branding/banner-lean.jpg` | README banner |
 
-The title bar and tray glyphs must remain legible at their smallest sizes.
-Although `ref_tray.jpeg` shows a small shield in the popup, do not add that mark
-to the tray popup. The normal and locked system-tray glyphs are separate assets.
+The title bar and tray glyphs must remain legible at their smallest sizes. Do not
+add the shield mark to the tray popup. The normal and locked system-tray glyphs
+are separate assets.
 
 ## Page layouts
 
@@ -173,7 +174,7 @@ to the tray popup. The normal and locked system-tray glyphs are separate assets.
 | Lock, setup | filled shield-key, `Apocra is locked` heading, then a centred panel no wider than 400, fields stacked, one primary button |
 | Account list | `bar` with search and icon buttons; list panel below; `Copy` action; status at the foot |
 | Edit | title, then one panel of labelled fields; Save (primary) and Cancel (outline) |
-| Settings | side navigation (General, Security, Appearance; later Profile, Sync) and grouped panels |
+| Settings | side navigation (General, Security, Appearance) and grouped panels |
 | Popup | list layout at 16 margin, no side navigation |
 
 Use a custom flat title bar: a small shield-key mark and `Apocra` on the left;
@@ -188,7 +189,7 @@ The tray menu's quit action is `Quit Apocra`.
 - Every control is reachable by keyboard and shows focus.
 - Selection and state never depend on colour alone.
 - Icon-only buttons keep a text name and a tooltip.
-- Under Windows High Contrast, use system colours. (Not handled today.)
+- Under Windows High Contrast, use system colours.
 - Check every screen in both themes at 100%, 150% and 200% scaling.
 
 ## Platforms

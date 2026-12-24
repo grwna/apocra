@@ -22,8 +22,9 @@ warnings` (default members: core and app), `cargo clippy --workspace --all-targe
 win --locked`, stopping at the first failure. It fails with install instructions if
 the Windows target or mingw-w64 is missing.
 
-A `linker stderr: corrupt .drectve at end of def file` warning currently appears
-in Windows builds; the build still succeeds.
+A known `linker stderr: corrupt .drectve at end of def file` warning appears in
+Windows builds; the build still succeeds. See
+[linker-warning](apocra-docs/gaps/linker-warning.md).
 
 A native `cargo test` or `cargo clippy` does **not** compile `crates/win/src/ui`.
 Always build or lint the Windows target after UI changes.
@@ -147,7 +148,8 @@ Agree the design with the owner before writing this kind of change.
 ### Add a command-line option
 
 Add it in `crates/app/src/options.rs`, use it in `crates/win/src/ui/app.rs`
-(`run`), and add it to the README table. Unknown arguments are currently ignored.
+(`run`), and add it to the option tables in `README.md`, `manual.md` and
+`runbook.md`. Unknown arguments are currently ignored.
 
 ### Use a new Win32 API
 

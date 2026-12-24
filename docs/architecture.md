@@ -47,6 +47,7 @@ security-relevant code be tested on Linux.
 |---|---|
 | `vault` | The encrypted store and unlocked session: schema v2, key hierarchy, account/secret/tag CRUD, duplicate checks, rename scopes, change tracking, `set_aside`, shared plaintext cache, settings. |
 | `query` | Portable `normalise`, `suggest`, and `Filter` (`matches` and `matches_secret`) for search, suggestions and facets. |
+| `import` | Four-column CSV parser with no external CSV dependency; parse errors never echo values from the file. |
 | `crypto` | Argon2id and XChaCha20-Poly1305, KDF parameter bounds, randomness. No knowledge of accounts or files. |
 | `secret` | `SecretBuf`: a page-locked (on Windows), wiped buffer that never prints its contents. |
 | `settings` | `Settings` (encrypted) and `UiPrefs` (plaintext) with their byte encodings. |
@@ -73,9 +74,9 @@ security-relevant code be tested on Linux.
 | `pages` | What each page contains, its layout, and wiring controls to `Controller`. |
 | `suggest` | Overlay listbox for Platform and Email suggestions on the Edit page. |
 | `filter_popup` | Custom multi-select searchable filter dropdown (`ApocraFilterPopup`) for Platform, Email, and Tags. |
-| `list` | The virtualised two-line account list and facet filter state. |
+| `list` | The virtualised two-line account/secret list and facet filter state. |
 | `kit` | Safe wrappers over Win32, theme, fonts, DPI scaling, checkable tag menu, owner-drawn buttons. |
-| `clipboard` | Writing a password, email or username with history/cloud exclusion markers, and clearing it (`Cleared`). |
+| `clipboard` | Writing a password, secret value, email or username with history/cloud exclusion markers, and clearing it (`Cleared`). |
 | `tray` | Notification-area icon and its menu. |
 | `options` | Supplies Windows' `%APPDATA%\Apocra\vault.db` default to `apocra_app::Options`. |
 | `debug_console` | Opens the debug terminal and installs the log sink. |
@@ -87,11 +88,15 @@ thread-local reached through `app()`. It owns `RefCell<Controller>` (which owns
 `Option<Vault>`, `None` until a vault exists), the theme, and two `Surface`s:
 
 - the **main window**, with every page;
-- the **tray popup**, a small topmost window with unlock and the account list.
+- the **tray popup**, a small topmost window with unlock and the account/secret
+  list.
 
 Both show the same vault. Locking or unlocking moves both together. Each has a
-current `Page`; `Surface::goto` destroys the page's controls and builds the next
-one, so there is no hidden UI state to get out of date.
+current `Page`; `Surface::goto` builds the next page in a hidden `ApocraPage`
+container, swaps it in, and destroys the previous container. The list container
+is kept hidden while visiting unlocked sub-pages so its pooled controls are
+reused; it is destroyed on lock, transition to Unlock, Setup or Invalid, theme
+change, or DPI change.
 
 **Threads.** The UI is single threaded: one message loop owns all windows and the
 vault. Other threads exist only for:
@@ -121,20 +126,31 @@ master password ──Argon2id(salt)──▶ wrapping key ──unwraps──�
 ```
 
 While unlocked, memory holds the vault key, every account's decrypted platform,
-email, username and tag ids, the tag registry, the settings, and at most one
-cached password. Passwords are decrypted only when copied.
+email, username and tag ids, secret names, keys, tags and Visible values, the tag
+registry, the settings, and at most one cached copied password or secret value.
+Hidden and Secret values are wiped after their level is read; Hidden values are
+decrypted on reveal, and any copied password or secret value is decrypted on
+demand.
 
 ## Main flows
 
 The main startup, unlock, copy and lock flows are described below.
 
+- **Startup.** Parse options, derive the instance tag from the vault path and take
+  the named mutex, then open an existing vault. `UnsupportedFormat` and
+  `NewerVersion` route to the invalid-vault page; other errors show a message box
+  and exit. Create `App`, register window classes, create both windows and the
+  tray icon, show the main window unless `--tray` with a valid vault, and run the
+  message loop.
 - **Unlock.** The UI copies the password into a `SecretBuf`, wipes the edit
   control, and sends an `UnlockRequest` (a `Send` copy of the header, without the
   database) to a worker. The worker derives the key; the UI thread calls
   `Vault::finish_unlock`, which decrypts names, usernames and settings.
-- **Copy.** `Vault::with_password` passes the plaintext to a callback, which
-  writes the clipboard. No owned copy of the password leaves the vault module.
-  The app then arms the cache, clipboard and feedback timers.
+- **Copy.** For passwords and secret values, `Vault::with_password` /
+  `Vault::with_secret` passes the plaintext to a callback, which writes the
+  clipboard; no owned copy leaves the vault module. Email and username copies
+  pass the unlocked metadata directly. The app then arms the clipboard and
+  feedback timers, plus the cache timer for passwords and secret values.
 - **Lock.** Clear the clipboard if it is still ours, drop the unlocked state
   (which wipes it), cancel timers, and rebuild both windows as unlock pages.
 
@@ -155,7 +171,7 @@ Recipes are in [development.md](development.md).
 Worth knowing before designing around it:
 
 - No networking of any kind, so no sync, accounts or telemetry.
-- No import or export.
+- No export; import is limited to the four-column CSV format.
 - No schema migration: version 1 vaults are set aside via the invalid-vault
   screen instead of migrated; newer versions show a Leave-only screen.
 - Schema v2 records per-field random revisions and deletion tombstones, but
