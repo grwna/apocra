@@ -28,6 +28,9 @@ for seg in main tray; do
         ffmpeg -y -loglevel warning -f concat -safe 0 -i concat.txt \
             -vf "fps=30,format=yuv420p" -c:v libx264 -preset slow -crf 8 \
             -movflags +faststart "$demo_dir/apocra-$seg.mp4"
+        ffmpeg -y -loglevel warning -i "$demo_dir/apocra-$seg.mp4" \
+            -vf "fps=15,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a" \
+            "$demo_dir/apocra-$seg.gif"
     )
 done
-ls -lh "$demo_dir"/apocra-*.mp4
+ls -lh "$demo_dir"/apocra-*.mp4 "$demo_dir"/apocra-*.gif

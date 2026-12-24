@@ -11,8 +11,13 @@ with no installer, webview, separate runtime, or network access.
 
 ## Demo
 
-- **Main window**: [assets/demo/apocra-main.mp4](assets/demo/apocra-main.mp4)
-- **Tray popup**: [assets/demo/apocra-tray.mp4](assets/demo/apocra-tray.mp4)
+### Main window
+
+![Apocra main window demo](assets/demo/apocra-main.gif)
+
+### Tray popup
+
+![Apocra tray popup demo](assets/demo/apocra-tray.gif)
 
 ## Features
 
