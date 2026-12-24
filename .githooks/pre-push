@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+input=$(cat)
+
+tools/check.sh all
+
+zero=0000000000000000000000000000000000000000
+has_src=false
+has_docs=false
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  [[ -z "${local_oid:-}" ]] && continue
+  [[ "$local_oid" == "$zero" ]] && continue
+
+  if [[ "$remote_oid" == "$zero" ]]; then
+    paths=$(git log --format= --name-only "$local_oid" --not --remotes)
+  else
+    paths=$(git log --format= --name-only "$remote_oid..$local_oid")
+  fi
+
+  while IFS= read -r path; do
+    case "$path" in
+      src/*|crates/*) has_src=true ;;
+      docs/*) has_docs=true ;;
+    esac
+  done <<< "$paths"
+done <<< "$input"
+
+if $has_src && ! $has_docs; then
+  cat >&2 <<'EOF'
+warning: the pushed commits change src/ (or crates/) but nothing in docs/.
+Update the docs to match the code.
+EOF
+fi

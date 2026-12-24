@@ -1,0 +1,116 @@
+# Security model
+
+## What is protected, against whom
+
+| Situation | Protection |
+|---|---|
+| Vault file stolen or copied | Everything sensitive is encrypted; guessing the master password costs Argon2id each try |
+| File edited by someone else | Ciphertext tampering, or moving a ciphertext to another row, field or vault, is detected |
+| Someone at an unattended, unlocked machine | Auto-lock; saved passwords and **Secret**-level entries cannot be displayed; changing away from **Secret** requires typing a new value; shown **Hidden** entries re-mask after 30 s or when hidden/scrolled/locked |
+| Password lingering after use | Short plaintext cache, clipboard auto-clear, history and cloud-sync exclusion |
+| Secrets leaking through debug output | The event type has nowhere to put them |
+
+Explicitly **not** defended (see also the README's Limits section):
+
+- Malware running as the same user while unlocked: it can read memory, log keys
+  or watch the clipboard.
+- Anything reading the clipboard before it is cleared.
+- Rollback: restoring an older vault file or row, or deleting rows, is not
+  detected.
+- Guaranteed memory erasure. Wiping is best effort.
+- A forgotten master password. There is no recovery path, by design.
+
+## Cryptography
+
+| Purpose | Choice |
+|---|---|
+| Password to key | Argon2id v1.3, 64 MiB, 3 passes, 1 lane, 16-byte random salt |
+| Encryption | XChaCha20-Poly1305, random 24-byte nonce per encryption, 16-byte tag |
+| Randomness | Operating system, via `getrandom` |
+
+The master password derives a **wrapping key** that encrypts a random 256-bit
+**vault key**, which encrypts each field. Changing the master password re-wraps
+the vault key and updates `key_history` in one transaction, touching no account
+rows.
+
+Every ciphertext is bound by additional authenticated data (AAD) to a version
+tag, a field name, the vault id and the row id. The wrapped key's AAD also covers
+the salt and KDF costs, so editing them makes unlocking fail.
+
+KDF costs are read from the file before anything can be authenticated, so
+`KdfParams::validate` bounds them to stop a hostile file from exhausting memory or
+being trivially weak.
+
+Changing the master password does **not** rotate the vault key. Someone who holds
+an old copy of the file and the old password can still open that copy, and the key
+inside it also opens current data.
+
+## What is visible without the password
+
+The number of accounts and deleted accounts, ciphertext lengths (which can hint
+at field lengths and shared values by equal length), the tag registry's total
+size, random ids, the KDF costs and salt, and the theme and close-button
+preferences. Account tag counts are hidden by fixed 161-byte padding.
+
+## Secret handling in code
+
+| Data | Held in | Wiped |
+|---|---|---|
+| Master password being typed | native edit control | `wipe_edit` after reading or when the page goes |
+| Master password read out | `SecretBuf` | on drop |
+| Wrapping and vault keys | `SecretBuf` | on drop; vault key on lock |
+| Decrypted password or secret value | `SecretBuf` (shared single-entry cache) | expiry, replacement, edit, delete, settings change, lock |
+| Revealed `Hidden` secret value | `SecretBuf` (main window only) | Hide, 30 s expiry, scroll out of view, leaving the list, lock, window hide |
+| Platforms, emails, usernames, tag names, secret names/keys/Visible values | `Zeroizing<String>` | on drop |
+| Clipboard copy (password, email, username, secret value) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+| CSV import file bytes and parsed passwords | `SecretBuf` | raw bytes wiped immediately after parsing; parsed rows wiped on finish, cancel, leaving the page, lock, and window hide |
+
+Email and username copy actions use the same history/cloud exclusion markers and
+auto-clear timer as passwords, without touching the password cache. Suggestion
+and filter controls put additional unwiped copies of platforms and emails in
+native controls. **Start fresh** requires no password, but only renames the
+invalid file (and its journal) aside; it never deletes data.
+
+CSV import operates on a **plaintext file on disk** that Apocra cannot protect.
+The import page warns about this, and after a successful import offers to delete
+the file (default **Keep**), noting that standard deletion does not securely
+erase it and synced folders may keep copies. Parse errors never include values
+from the file, and observability events record only counts (`added`, `skipped`,
+`problems`), never the file path or any field value.
+
+Native edit controls, Windows' clipboard and strings handed to Win32 are outside
+the guarantee.
+
+Protections built into the types:
+
+- `Account` has no password field; `SecretEntry` keeps `visible_value` as `None`
+  unless its sealed level byte is `Visible`.
+- Secret visibility levels are sealed inside `secret.value` so editing the file
+  cannot turn a `Secret` into a `Visible` entry.
+- `Vault::with_password` and `Vault::with_secret` hand out a borrowed slice for
+  the duration of a callback; `Vault::reveal_secret` refuses `Secret` entries.
+- `Vault::update_secret` enforces that downgrading away from `Secret` requires
+  a new non-empty value.
+- `SecretBuf`'s `Debug` output is redacted.
+- `observe::Event` cannot carry a runtime string or byte buffer (one exception:
+  the vault file's path).
+
+## Changing security-relevant code
+
+Check these before merging any change to `vault`, `crypto`, `secret`,
+`clipboard` or `observe`.
+
+- No secret in a `String`, `Vec` or log event that outlives its use.
+- Every new stored ciphertext has its own AAD field name.
+- No change to existing AAD strings or encodings without a migration.
+- New sensitive data is encrypted; anything stored in the clear is justified in a
+  comment, as `UiPrefs` is.
+- Damaged or forged input falls back to the **safe** behaviour, not an open one.
+- Add a test that looks for the secret in the file or log, following
+  `nothing_sensitive_reaches_the_file` and `crates/core/tests/observe_no_secrets.rs`.
+
+## Known limitations
+
+- Typed secrets may remain in hidden windows until their page is rebuilt.
+- Malformed rows may be skipped silently.
+- Release binaries are not signed.

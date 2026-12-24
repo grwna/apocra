@@ -1,0 +1,18 @@
+//! Shared application logic, with no UI toolkit and no OS calls.
+
+pub mod controller;
+pub mod filter;
+pub mod options;
+pub mod page;
+pub mod platform;
+pub mod presets;
+pub mod text;
+
+pub use apocra;
+pub use controller::{Controller, CopyKind, CopyOutcome, SettingChange, TimerEffect, UiPrefChange};
+pub use options::Options;
+pub use page::{BackAction, ListTab, Page, SettingsSection};
+pub use platform::{
+    CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
+    Timer,
+};

@@ -14,7 +14,13 @@ on:
 permissions: {}
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -44,15 +50,12 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
           rustup default "$RUST_VERSION"
 
-      - name: Run the tests
-        run: cargo test --locked
-
       - name: Build the Windows app
         run: cargo win --locked
 
       - name: Package the binary and its checksums
         run: |
-          built="target/$TARGET/release/latchkey.exe"
+          built="target/$TARGET/release/apocra.exe"
           if [[ "$(head --bytes=2 "$built")" != "MZ" ]]; then
             echo "::error::$built is not a Windows executable"
             exit 1
@@ -60,9 +63,10 @@ jobs:
 
           # A tag can hold characters that don't belong in a file name.
           version=$(printf '%s' "$GITHUB_REF_NAME" | tr --complement 'A-Za-z0-9._-' '-')
-          asset="latchkey-$version-windows-x86_64.exe"
+          asset="apocra-$version-windows-x86_64.exe"
           mkdir dist
           cp "$built" "dist/$asset"
+          cp assets/fonts/OFL.txt dist/OFL.txt
 
           cd dist
           sha256sum "$asset" > SHA256SUMS
@@ -88,7 +92,7 @@ jobs:
           } > release-notes.md
 
           declared=$(cargo metadata --no-deps --locked --format-version 1 |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+            python3 -c 'import json, sys; packages = json.load(sys.stdin)["packages"]; print(next(p["version"] for p in packages if p["name"] == "apocra-win"))')
           if [[ "${GITHUB_REF_NAME#v}" != "$declared" ]]; then
             echo "::warning::The tag $GITHUB_REF_NAME doesn't match version $declared in Cargo.toml"
           fi

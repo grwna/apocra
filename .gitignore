@@ -1,3 +1,6 @@
 /target
 *.db
 *.db-journal
+
+# Local reference screenshots of another product
+docs/plans/references/

@@ -1,0 +1,11 @@
+[package]
+name = "apocra-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+apocra = { path = "../core" }

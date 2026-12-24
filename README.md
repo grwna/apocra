@@ -1,141 +1,180 @@
-# Latchkey
+# Apocra
 
-A lightweight local password manager for Windows. It runs as a normal window or
-from the system tray, where clicking the icon opens a small popup listing your
-accounts with a "Get PW" button on each, which copies that password.
+![Apocra banner](assets/branding/banner-lean.jpg)
 
-Passwords are write-only: once saved they can never be viewed in the app, only
-copied to the clipboard.
+A portable offline password manager for Windows. It ships as a single `.exe`
+with no installer, webview, separate runtime, or network access.
+
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
+![Size](https://img.shields.io/badge/size-3.2%20MB%20single%20exe-6CC49B?style=flat-square)
+![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
+
+## Demo
+
+### Main window
+
+![Apocra main window demo](assets/demo/apocra-main.gif)
+
+### Tray popup
+
+![Apocra tray popup demo](assets/demo/apocra-tray.gif)
+
+## Features
+
+- Store accounts with a platform, optional email, optional username, write-only
+  password (copyable, never shown after saving), and optional tags. Inline
+  suggestions and duplicate protection per platform help keep entries clean.
+- Keep single-line development credentials and key–value pairs in the **Secrets**
+  tab (available in both the main window and tray popup). Each secret uses one
+  of three visibility levels: **Visible**, **Hidden** (30-second auto-mask), or
+  **Secret** (copy-only).
+- Copy passwords, secret values, emails, and usernames directly from the main
+  window or the system tray popup. Everything copied is excluded from Windows
+  clipboard history and cloud sync, and cleared automatically after a delay.
+- Narrow down entries with live search, collapsible multi-select dropdown
+  filters (platform, email, tags), and a **Tags** management page.
+- Import accounts atomically from CSV under **Settings → General → Import from
+  CSV**, with full-file validation and a duplicate preview before saving.
+- Configure activity-based auto-lock, plaintext cache expiry, close-button
+  behaviour, and Light / Dark / System themes (with Windows High Contrast
+  support).
+- Invalid-vault handling at startup: corrupt, older, or newer vault files show
+  an invalid-vault screen instead of exiting or overwriting data.
+
+## Quick start
+
+1. Download `apocra-v0.1.0-windows-x86_64.exe` and `SHA256SUMS` from
+   [GitHub Releases](../../releases).
+2. Verify the download in PowerShell by comparing the printed hash to the value
+   in `SHA256SUMS`:
+   ```powershell
+   (Get-FileHash .\apocra-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
+   Get-Content .\SHA256SUMS
+   ```
+3. Run the executable directly; no installation is needed. *(The binary is
+   currently unsigned, so Windows SmartScreen may warn on first launch.)*
+
+Your vault is stored at `%APPDATA%\Apocra\vault.db` by default.
+
+## Lightweight footprint & benchmarks
+
+Apocra is built directly on native Win32 (`windows-sys`) with zero idle polling:
+
+| Metric | Result |
+|---|---|
+| Release binary size | **3.2 MB** (single self-contained `.exe`, stripped, fat LTO) |
+| Idle memory (Windows, empty vault) | **3.2 MB** private / **20.4 MB** working set |
+| Idle CPU (Windows) | **0%** (0 ms over 3 s; event- and timer-driven) |
+| Create vault (Argon2id 64 MiB, 3 passes) | **210 ms** |
+| Unlock vault (1,000 accounts) | **218 ms** |
+| Add one account (avg, encrypted + SQLite fsync) | **25.8 ms** |
+| Decrypt & read row (avg / worst) | **18.6 µs** / 193 µs |
+| Plaintext cache hit (avg) | **3 ns** |
+
+*Measured on Windows (Intel Core i7-12700H, SAMSUNG MZVL21T0HCLR-00BL2 NVMe
+SSD).*
+
+## Importing from CSV
+
+Open **Settings → General → Import from CSV** (UTF-8, up to 1 MiB / 5,000 rows,
+`,` or `;` separator):
+
+```csv
+platform,email,username,password
+GitHub,a@x.com,alice,correct-horse
+Bank,,alice01,"has,comma and ""quotes"""
+```
+
+> **Warning:** CSV files store passwords in plain text on disk. Delete the file
+> after importing (synced folders such as OneDrive or Dropbox may retain
+> copies), and prefer a plain text editor over spreadsheet apps.
+
+See [docs/manual.md](docs/manual.md#importing-from-csv) for full formatting and
+duplicate-handling rules.
 
 ## Build and run
 
-Cross-compile from WSL or Linux (needs the `x86_64-pc-windows-gnu` Rust target and
-mingw-w64):
+Cross-compile from WSL or Linux (requires the `x86_64-pc-windows-gnu` Rust
+target and `mingw-w64`):
 
 ```sh
 cargo win
-# target/x86_64-pc-windows-gnu/release/latchkey.exe
+# target/x86_64-pc-windows-gnu/release/apocra.exe
 ```
 
-The result is one self-contained `.exe`. Copy it somewhere on the Windows side and
-run it; running it from a `\\wsl$` path is not recommended.
+Copy the resulting `.exe` to the Windows side before running. Common options:
 
 | Option | Effect |
 |---|---|
-| `--tray` | Start hidden in the tray |
-| `--vault <path>` | Use a different vault file (default `%APPDATA%\Latchkey\vault.db`) |
-| `--debug` | Open a terminal alongside the app showing what it does (see below) |
-| `--log-file <path>` | Also save that log to a file. Implies `--debug` |
+| `--tray` | Start hidden in the system tray |
+| `--vault <path>` | Use a custom vault path |
+| `--debug` | Open a live event terminal alongside the app |
+| `--log-file <path>` | Save debug events to a file (implies `--debug`) |
 
-Minimise goes to the taskbar. X sends the window to the tray or closes the app,
-whichever you choose in Settings (the tray by default). You can also quit from the
-tray icon's right-click menu, or from Settings.
-
-## Releases
-
-Pushing a tag builds the Windows exe and publishes a GitHub release with the binary,
-`SHA256SUMS` and `SHA512SUMS` (`.github/workflows/release.yml`):
-
-```sh
-git tag v0.1.0 && git push origin v0.1.0
-```
-
-A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release. The tests must pass
-first. Set the same version in `Cargo.toml` before tagging, or the run warns about it.
-
-## Tests
-
-```sh
-cargo test          # the core, on Linux
-tests/e2e/run.sh    # builds the exe and drives the real app on Windows, from WSL
-```
-
-The end-to-end run takes about four minutes and needs a logged-in desktop. It uses
-a throwaway vault and drives the app with window messages, so it doesn't type or
-click into anything else. Windows will appear on screen, and it does use the real
-clipboard: text on it is saved and restored, but non-text contents such as an image
-are lost.
-
-## Design
-
-The code splits into a core with no UI (`src/*.rs`, builds anywhere) and a Win32
-front end (`src/ui`).
-
-| Choice | Why |
-|---|---|
-| **Native Win32** (`windows-sys`) | No GPU context, webview or runtime, so a small binary and no idle CPU. Native password fields also refuse to give their text to other processes. The cost is that the UI is Windows only. |
-| **Argon2id** (64 MiB, 3 passes) | Memory-hard, to make guessing a stolen vault expensive. Runs only at unlock. |
-| **XChaCha20-Poly1305** | Authenticated and constant time without AES hardware. Its 24-byte nonces can safely be random, so there is no counter to get wrong. |
-| **SQLite** (bundled) | Crash-safe writes matter most in a password manager. `secure_delete` zeroes removed data. |
-
-**Keys.** The master password derives a wrapping key, which unwraps a random
-256-bit vault key, which encrypts each field. Changing the master password rewrites
-one small blob, atomically.
-
-**What's on disk.** Everything sensitive is encrypted: passwords, account names,
-usernames and the security settings. Each ciphertext is bound to its vault, row and
-field, so it can't be swapped into another row. A stolen file reveals only how many
-accounts exist, plus the theme and X button choices. Those two are deliberately
-unencrypted, because they have to apply before the vault is unlocked.
-
-**Copying.** Each press decrypts, unless a press within the configured window
-already did. Each press restarts that window, at most one plaintext is cached, and
-a timer wipes it on expiry. Passwords are marked to stay out of Windows clipboard
-history and cloud sync. The clipboard is emptied after a configurable delay, on lock
-and on quit, but only if it still holds what Latchkey put there.
-
-**Auto-lock.** Counts time since you last used Latchkey itself, not the computer, so
-it locks even if you are busy in other apps. It is timer-driven, with no polling.
+For full usage notes, invalid-vault handling, and debug mode details, see
+[docs/manual.md](docs/manual.md). For contributor workflows, see
+[docs/development.md](docs/development.md), [docs/testing.md](docs/testing.md),
+and [docs/releasing.md](docs/releasing.md).
 
 ## Debug mode
 
-`latchkey.exe --debug` opens a terminal next to the app that shows, live, how data
-moves between its parts:
+`apocra.exe --debug` opens a live terminal tracing how data moves through the
+app without ever logging secrets or account names:
 
-```
+```text
   time (s)      from   to         what
-    4.102       user → app        pressed Get PW for account 9ea1cf55 (tray popup)
+    4.102       user → app        pressed Copy for account 9ea1cf55 (tray popup)
     4.102      cache → vault      miss for account 9ea1cf55
     4.102         db → vault      SELECT accounts.password of account 9ea1cf55: 59 B [c3a1f09d..7be20c14]
     4.102     crypto → vault      decrypted password of account 9ea1cf55 from 59 B [c3a1f09d..7be20c14] in 31.0µs
     4.103        app → clipboard  password written, 40 B, excluded from history and cloud sync
-    4.103      vault → cache      holding password of account 9ea1cf55 for 5.0s
 ```
 
-Closing the terminal or pressing Ctrl+C in it quits the app cleanly. If Latchkey is
-already running, it has to be quit first for `--debug` to take effect.
+See [docs/manual.md](docs/manual.md#debug-mode) for details.
 
-**Secrets can't reach the log.** Events only have fields that can't hold a secret:
-numbers, enums, labels fixed at compile time, the first bytes of an account's random
-id, and summaries of bytes already stored in the file. Account names and usernames
-are left out as well. The log does show password *lengths*, as the vault file already
-does.
+## Design
 
-**How it's structured.** `src/observe` defines the events and a `Sink` trait.
+| Choice | Why |
+|---|---|
+| **Native Win32** (`windows-sys`) | Small binary, no GPU context or webview, no idle CPU, and native password fields refuse cross-process reads. |
+| **Argon2id** (64 MiB, 3 passes) | Memory-hard key derivation; runs only at unlock. |
+| **XChaCha20-Poly1305** | Authenticated, constant-time encryption with safe random 24-byte nonces. |
+| **SQLite** (bundled) | Crash-safe atomic writes; `secure_delete` zeroes removed data. |
 
-- App code only calls `observe::emit(|| Event::...)`, and has no idea whether anything
-  is listening. With no sink installed the closure never runs.
-- `src/ui/debug_console.rs` opens the terminal and installs a sink at startup. It is the
-  only code that knows the terminal exists, and it touches nothing else in the app.
-- Writing happens on a background thread, because selecting text in a console pauses
-  whatever writes to it, which must not freeze the UI or delay auto-lock.
+The master password derives a wrapping key that unwraps a random 256-bit vault
+key used to encrypt each field, so changing the master password rewrites one
+small blob atomically.
 
-To send events somewhere else, implement `Sink` and install it; no app code changes.
+Accounts (passwords, platforms, emails, usernames), secrets (names, keys,
+values), tags, change history, and security settings are encrypted and bound to
+their vault, row, and field with AAD. Without the password, the file still
+exposes entry and deleted-account counts, ciphertext lengths, total tag-registry
+size, random IDs, KDF costs and salt, and the theme and close-button
+preferences.
+
+Copied passwords, secret values, emails, and usernames are marked to stay out of
+Windows clipboard history and cloud sync, and cleared on a timer, lock, or quit
+(only if Apocra still owns the clipboard). Auto-lock counts inactivity in Apocra
+itself. For the full threat model and memory-wiping table, see
+[docs/security.md](docs/security.md).
 
 ## Limits
 
 No local password manager fully defends against these:
 
-- **Malware on the unlocked machine.** While unlocked, the vault key is in memory,
-  and anything running as you can read process memory, log keys or watch the
-  clipboard.
-- **What's on the clipboard.** Any program can read it until it's cleared. Windows
-  doesn't wipe the freed clipboard memory.
-- **Memory wiping is best effort.** Keys and plaintext live in locked, wiped buffers.
-  Text in native edit controls, and account names passed to the UI, can't be
-  guaranteed wiped.
-- **Rollback.** Someone with write access to the file can restore an older copy of it
-  or of a row, or delete rows. Tampering with a ciphertext is detected; reverting to
-  an older valid one is not.
-- **No recovery.** A forgotten master password can't be reset, so back up
-  `vault.db`.
+- Malware running as your user while unlocked can read process memory, log
+  keys, or watch the clipboard.
+- Any program can read the clipboard until it is cleared, and Windows does not
+  wipe freed clipboard memory.
+- Memory wiping is best effort: keys and plaintext live in locked, wiped
+  buffers, but native edit controls and UI strings cannot be guaranteed wiped.
+- Tampering with ciphertexts is detected, but someone with write access can
+  still roll back the vault file or a row to an older valid copy.
+- A forgotten master password cannot be reset or recovered. Back up `vault.db`.
+
+## License
+
+Apocra is licensed under the [GNU General Public License v3.0](LICENSE).
+
+Bundled **Inter** fonts (Regular and SemiBold) are licensed under the
+[SIL Open Font License 1.1](assets/fonts/OFL.txt).

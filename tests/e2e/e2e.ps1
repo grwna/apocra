@@ -18,7 +18,20 @@ public static class W {
     [DllImport("user32")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
     [DllImport("user32")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    public static IntPtr FindDlgItem(IntPtr parent, int id) {
+        IntPtr direct = GetDlgItem(parent, id);
+        if (direct != IntPtr.Zero) return direct;
+        // Walk only direct children so hidden cached ApocraPage containers are never matched.
+        for (IntPtr c = GetWindow(parent, 5 /*GW_CHILD*/); c != IntPtr.Zero; c = GetWindow(c, 2 /*GW_HWNDNEXT*/)) {
+            if (Cls(c) == "ApocraPage" && (GetWindowLong(c, -16 /*GWL_STYLE*/) & 0x10000000 /*WS_VISIBLE*/) != 0) {
+                IntPtr child = GetDlgItem(c, id);
+                if (child != IntPtr.Zero) return child;
+            }
+        }
+        return IntPtr.Zero;
+    }
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int cy, uint flags);
@@ -82,14 +95,27 @@ public static class W {
 }
 '@
 
-# Control ids, from src/ui/pages.rs and src/ui/list.rs. Prefixed because
-# PowerShell variable names ignore case.
+# Control ids, from crates/win/src/ui/pages.rs and crates/win/src/ui/list.rs.
+# Prefixed because PowerShell variable names ignore case.
 $ID_OK = 1; $ID_BACK = 2; $ID_ERR = 12; $ID_STATUS = 13; $ID_TITLE = 10
 $ID_MASTER = 20; $ID_CONFIRM = 21; $ID_CURRENT = 22
 $ID_SEARCH = 30; $ID_ADD = 31; $ID_SETTINGS = 32; $ID_LOCK = 33; $ID_OPEN = 34; $ID_QUIT = 35; $ID_CHANGE = 36
-$ID_NAME = 40; $ID_USER = 41; $ID_PASS = 42; $ID_SHOW = 43
-$ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_THEME = 53; $ID_CLOSE_ACTION = 54; $ID_LIST = 60
-$ROW_BASE = 1000; $S_NAME = 0; $S_USER = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
+$ID_FILTER = 37; $ID_TAGS = 38
+$ID_PLATFORM = 40; $ID_USER = 41; $ID_PASS = 42; $ID_SHOW = 43
+$ID_EMAIL = 44; $ID_TAG_PICK = 45; $ID_TAG_NEW = 46; $ID_TAG_ADD = 47; $ID_OPEN_EXISTING = 48
+$ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_LIST = 60; $ID_SUGGEST = 61
+$ID_FILTER_PLATFORM = 80; $ID_FILTER_EMAIL = 81; $ID_FILTER_TAGS = 82; $ID_FILTER_CLEAR = 83
+$ID_START_FRESH = 90; $ID_LEAVE = 91
+$ID_TAGS_LIST = 100; $ID_TAG_NAME = 101; $ID_TAG_SAVE = 102; $ID_TAG_DELETE = 103
+$ID_NAV_GENERAL = 160; $ID_NAV_SECURITY = 161; $ID_NAV_APPEARANCE = 162
+$ID_THEME_SYSTEM = 163; $ID_THEME_LIGHT = 164; $ID_THEME_DARK = 165
+$ID_CLOSE_TRAY = 166; $ID_CLOSE_QUIT = 167
+$ID_TAB_ACCOUNTS = 217; $ID_TAB_SECRETS = 218
+$ID_SECRET_NAME = 219; $ID_SECRET_KEY = 220; $ID_SECRET_VALUE = 221
+$ID_SECRET_VISIBLE = 222; $ID_SECRET_HIDDEN = 223; $ID_SECRET_SECRET = 224
+$ID_REQUIRED_NOTE = 230; $ID_FILTER_POPUP_SEARCH = 231; $ID_FILTER_POPUP_LIST = 232; $ID_TAGS_SEARCH = 233
+$ROW_BASE = 1000; $S_PLATFORM = 0; $S_EMAIL = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
+$S_COPY_EMAIL = 5; $S_COPY_USER = 6; $S_SEP = 7; $S_USER = 8
 $WM_TRAY = 0x8001; $NIN_SELECT = 0x400
 
 $script:pass = 0; $script:fail = 0
@@ -106,7 +132,7 @@ function WaitFor([scriptblock]$cond, [int]$ms = 5000) {
     return [bool](& $cond)
 }
 
-$WORK = Join-Path $env:TEMP ("latchkey-e2e\run-" + [guid]::NewGuid())
+$WORK = Join-Path $env:TEMP ("apocra-e2e\run-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force $WORK | Out-Null
 $VAULT = Join-Path $WORK 'vault.db'
 New-Item -ItemType Directory -Force $OutDir | Out-Null
@@ -119,8 +145,8 @@ function Launch([string[]]$extra = @()) {
     $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
     $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
 }
-function Windows { @([W]::TopLevel([uint32]$script:proc.Id) | Where-Object { [W]::Cls($_) -eq 'LatchkeyWindow' }) }
-function Ctl([IntPtr]$parent, [int]$id) { [W]::GetDlgItem($parent, $id) }
+function Windows { @([W]::TopLevel([uint32]$script:proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraWindow' }) }
+function Ctl([IntPtr]$parent, [int]$id) { [W]::FindDlgItem($parent, $id) }
 # A synchronous WM_NULL returns only once the UI thread has finished its current
 # message, so a page being built is never observed half made.
 function Sync([IntPtr]$hwnd) { [void][W]::SendMessage($hwnd, 0, [IntPtr]::Zero, [IntPtr]::Zero) }
@@ -163,6 +189,9 @@ function ComboValue([IntPtr]$surface, [int]$id) {
     $at = [W]::SendMessage($combo, 0x147 <#CB_GETCURSEL#>, [IntPtr]::Zero, [IntPtr]::Zero)
     [int][W]::SendMessage($combo, 0x150, $at, [IntPtr]::Zero)
 }
+function IsChecked([IntPtr]$surface, [int]$id) {
+    ([int][W]::SendMessage((Ctl $surface $id), 0x00F0 <#BM_GETCHECK#>, [IntPtr]::Zero, [IntPtr]::Zero)) -eq 1
+}
 function Shot([IntPtr]$hwnd, [string]$name) {
     # Renders the window itself: never captures anything else on screen.
     $r = New-Object W+RECT
@@ -201,10 +230,11 @@ function SetClip([string]$s) {
         try { [Windows.Forms.Clipboard]::SetText($s); return } catch { Start-Sleep -Milliseconds 50 }
     }
 }
-function AddAccount([string]$name, [string]$user, [string]$password) {
+function AddAccount([string]$name, [string]$user, [string]$password, [string]$email = '') {
     Click $main $ID_ADD
     if (-not (WaitFor { Has $main $ID_PASS })) { throw 'add page did not open' }
-    Type-Into $main $ID_NAME $name
+    Type-Into $main $ID_PLATFORM $name
+    if ($email) { Type-Into $main $ID_EMAIL $email }
     Type-Into $main $ID_USER $user
     Type-Into $main $ID_PASS $password
     Click $main $ID_OK
@@ -213,7 +243,7 @@ function AddAccount([string]$name, [string]$user, [string]$password) {
 function VisibleRows([IntPtr]$surface) {
     $out = @()
     for ($i = 0; $i -lt 40; $i++) {
-        $c = RowCtl $surface $i $S_NAME
+        $c = RowCtl $surface $i $S_PLATFORM
         if ($c -eq [IntPtr]::Zero) { break }
         if ([W]::IsWindowVisible($c)) { $out += [W]::Text($c) }
     }
@@ -257,7 +287,7 @@ try {
     Write-Output 'Accounts'
     Click $main $ID_ADD
     Check 'new-account page opens' (WaitFor { Has $main $ID_PASS })
-    Type-Into $main $ID_NAME 'NoPassword'; Click $main $ID_OK
+    Type-Into $main $ID_PLATFORM 'NoPassword'; Click $main $ID_OK
     Check 'account without a password refused' (WaitFor { (Txt $main $ID_ERR) -match 'Enter a password' })
     Type-Into $main $ID_PASS 'typed-secret-value'
     Check 'other processes cannot read a masked field' ((Txt $main $ID_PASS) -ne 'typed-secret-value')
@@ -289,7 +319,7 @@ try {
     Check 'excluded from clipboard history' ($formats -contains 'CanIncludeInClipboardHistory')
     Check 'excluded from cloud clipboard' ($formats -contains 'CanUploadToCloudClipboard')
     Check 'excluded from clipboard monitors' ($formats -contains 'ExcludeClipboardContentFromMonitorProcessing')
-    Check 'button reverts' (WaitFor { [W]::Text((RowCtl $main 2 $S_COPY)) -eq 'Get PW' } 3000)
+    Check 'button reverts' (WaitFor { [W]::Text((RowCtl $main 2 $S_COPY)) -eq 'Copy' } 3000)
     ClickRow $main 1 $S_COPY
     Check 'unicode password survives intact' (WaitFor { (Clip) -ceq $PW2 })
     ClickRow $main 1 $S_COPY
@@ -300,7 +330,7 @@ try {
 
     Write-Output 'Edit never reveals'
     ClickRow $main 2 $S_EDIT
-    Check 'edit page opens with details' (WaitFor { (Has $main $ID_PASS) -and (Txt $main $ID_NAME) -eq 'GitHub' })
+    Check 'edit page opens with details' (WaitFor { (Has $main $ID_PASS) -and (Txt $main $ID_PLATFORM) -eq 'GitHub' })
     Click $main $ID_SHOW
     Check 'Show on edit reveals no stored password' (WaitFor { (Txt $main $ID_SHOW) -eq 'Hide' })
     Check 'password field starts empty' ((Txt $main $ID_PASS) -eq '')
@@ -338,20 +368,29 @@ try {
     $btn = RowCtl $main $idx $S_DELETE
     PostClick $main $btn
     $dialog = $null
-    [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32770' } | Select-Object -First 1; $null -ne $script:dialog })
+    [void](WaitFor {
+        $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' } | Select-Object -First 1
+        ($null -ne $script:dialog) -and [W]::IsWindowVisible($script:dialog) -and (CanClick (Ctl $script:dialog 2))
+    })
     Check 'delete asks for confirmation' ($null -ne $script:dialog)
-    PostClick $script:dialog (Ctl $script:dialog 7)  # No
+    PostClick $script:dialog (Ctl $script:dialog 2)  # Cancel
     [void](WaitFor { -not [W]::IsWindow($script:dialog) })
-    Check 'answering No keeps it' ((VisibleRows $main) -contains 'to-delete')
+    Check 'answering Cancel keeps it' ((VisibleRows $main) -contains 'to-delete')
     PostClick $main $btn
     $script:dialog = $null
-    [void](WaitFor { $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32770' } | Select-Object -First 1; $null -ne $script:dialog })
-    PostClick $script:dialog (Ctl $script:dialog 6)  # Yes
-    Check 'answering Yes removes it' (WaitFor { -not ((VisibleRows $main) -contains 'to-delete') })
+    [void](WaitFor {
+        $script:dialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' } | Select-Object -First 1
+        ($null -ne $script:dialog) -and [W]::IsWindowVisible($script:dialog) -and (CanClick (Ctl $script:dialog 6))
+    })
+    PostClick $script:dialog (Ctl $script:dialog 6)  # Delete
+    [void](WaitFor { -not [W]::IsWindow($script:dialog) })
+    Check 'answering Delete removes it' (WaitFor { -not ((VisibleRows $main) -contains 'to-delete') })
 
     Write-Output 'Settings'
     Click $main $ID_SETTINGS
-    Check 'settings page opens' (WaitFor { Has $main $ID_AUTOLOCK })
+    [void](WaitFor { Has $main $ID_NAV_SECURITY })
+    Click $main $ID_NAV_SECURITY
+    Check 'settings Security section opens' (WaitFor { Has $main $ID_AUTOLOCK })
     Check 'defaults: auto-lock 5 min' ((ComboValue $main $ID_AUTOLOCK) -eq 300)
     Check 'defaults: cache 5 s' ((ComboValue $main $ID_CACHE) -eq 5)
     Check 'defaults: clipboard 30 s' ((ComboValue $main $ID_CLIPCLEAR) -eq 30)
@@ -378,9 +417,10 @@ try {
 
     Write-Output 'Manual lock and unlock'
     ClickRow $main 2 $S_COPY
-    Check 'Get PW before locking fills the clipboard' (WaitFor { (Clip) -ceq $PW1 })
+    Check 'Copy before locking fills the clipboard' (WaitFor { (Clip) -ceq $PW1 })
     Click $main $ID_LOCK
     Check 'lock shows the unlock page' (WaitFor { (Has $main $ID_MASTER) -and -not (Has $main $ID_SEARCH) })
+    Check 'lock heading says Apocra is locked' ((Txt $main $ID_TITLE) -eq 'Apocra is locked')
     $cleared = WaitFor { (Clip) -eq '' } 2000
     $now = Clip
     # Never prints the content: it may be something the user really copied.
@@ -483,11 +523,11 @@ try {
     foreach ($i in 1..40) { AddAccount ("bulk {0:d2}" -f $i) "user$i" "pw-bulk-$i" }
     $list = Ctl $main $ID_LIST
     $firstBefore = (VisibleRows $main)[0]
-    # Two statics per row, plus the empty-list message. Rows never exceed what the
-    # window can show, however many accounts exist. Row height is 54 at 96 DPI.
-    $rowsNow = ((([W]::Children($list) | Where-Object { [W]::Cls($_) -eq 'Static' }).Count) - 1) / 2
+    # Four statics per row (platform, email, separator, username), plus the empty-list message.
+    # Rows never exceed what the window can show, however many accounts exist. Row height is 56 at 96 DPI.
+    $rowsNow = ((([W]::Children($list) | Where-Object { [W]::Cls($_) -eq 'Static' }).Count) - 1) / 4
     $lr = New-Object W+RECT; [void][W]::GetClientRect($list, [ref]$lr)
-    $fits = [int][math]::Floor($lr.B * 96 / [W]::GetDpiForWindow($list) / 54) + 1
+    $fits = [int][math]::Floor($lr.B * 96 / [W]::GetDpiForWindow($list) / 56) + 1
     Check "row controls are pooled ($rowsNow rows for a window fitting $fits)" ($rowsNow -le $fits)
     foreach ($i in 1..5) { [void][W]::SendMessage($list, 0x115 <#WM_VSCROLL#>, [IntPtr]1, [IntPtr]::Zero) }
     Start-Sleep -Milliseconds 100
@@ -600,6 +640,8 @@ public static class Flicker {
 
     Write-Output 'Change master password'
     Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_SECURITY })
+    Click $main $ID_NAV_SECURITY
     [void](WaitFor { Has $main $ID_CHANGE })
     Click $main $ID_CHANGE
     [void](WaitFor { Has $main $ID_CURRENT })
@@ -628,6 +670,8 @@ public static class Flicker {
 
     Write-Output 'Quit, restart, persistence'
     Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_SECURITY })
+    Click $main $ID_NAV_SECURITY
     [void](WaitFor { Has $main $ID_AUTOLOCK })
     Select-Combo $main $ID_AUTOLOCK 60
     Click $main $ID_BACK
@@ -636,6 +680,7 @@ public static class Flicker {
     Start-Sleep -Milliseconds 200
     Click $main $ID_SETTINGS
     [void](WaitFor { Has $main $ID_QUIT })
+    Check 'Quit button says Quit Apocra' ((Txt $main $ID_QUIT) -eq 'Quit Apocra')
     Click $main $ID_QUIT
     Check 'Quit ends the process' ($proc.WaitForExit(5000))
     Check 'quitting clears our clipboard contents' (WaitFor { (Clip) -eq '' } 2000)
@@ -660,6 +705,8 @@ public static class Flicker {
     Click $popup $ID_OPEN
     [void](WaitFor { [W]::IsWindowVisible($main) })
     Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_SECURITY })
+    Click $main $ID_NAV_SECURITY
     [void](WaitFor { Has $main $ID_AUTOLOCK })
     $kept = "$(ComboValue $main $ID_AUTOLOCK)/$(ComboValue $main $ID_CACHE)/$(ComboValue $main $ID_CLIPCLEAR)"
     Check "settings survive restart (auto-lock/cache/clipboard = $kept)" ($kept -eq '60/2/10')
@@ -668,22 +715,24 @@ public static class Flicker {
 
     Write-Output 'Theme'
     Click $main $ID_SETTINGS
-    [void](WaitFor { Has $main $ID_THEME })
-    Check 'theme defaults to following Windows' ((ComboValue $main $ID_THEME) -eq 0)
-    Check 'X defaults to the tray' ((ComboValue $main $ID_CLOSE_ACTION) -eq 0)
+    [void](WaitFor { Has $main $ID_CLOSE_TRAY })
+    Check 'X defaults to the tray' (IsChecked $main $ID_CLOSE_TRAY)
     $sr = New-Object W+RECT; $qr = New-Object W+RECT
     [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 1, 1, 0x16)  # clamped to the minimum size
     Sync $main
     [void][W]::GetClientRect($main, [ref]$sr)
     [void][W]::GetWindowRect((Ctl $main $ID_QUIT), [ref]$qr)
     $winRect = New-Object W+RECT; [void][W]::GetWindowRect($main, [ref]$winRect)
-    Check "settings all fit at the smallest window ($($sr.B) px client height)" (($qr.B - $winRect.T) -lt ($winRect.B - $winRect.T))
-    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 720, 640, 0x16)
+    Check "settings General fits at the smallest window ($($sr.B) px client height)" (($qr.B - $winRect.T) -lt ($winRect.B - $winRect.T))
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 760, 640, 0x16)
+    Click $main $ID_NAV_APPEARANCE
+    [void](WaitFor { Has $main $ID_THEME_SYSTEM })
+    Check 'theme defaults to following Windows' (IsChecked $main $ID_THEME_SYSTEM)
     $sysDark = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize').AppsUseLightTheme -eq 0
     $sysTheme = if ($sysDark) { 'dark' } else { 'light' }
     Start-Sleep -Milliseconds 200
     Check "following Windows gives $sysTheme" ((Brightness $main) -eq $sysTheme)
-    Select-Combo $main $ID_THEME 1
+    Click $main $ID_THEME_LIGHT
     Check 'choosing Light applies immediately' (WaitFor { (Brightness $main) -eq 'light' } 2000)
     [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
     [void](WaitFor { [W]::IsWindowVisible($popup) })
@@ -707,12 +756,14 @@ public static class Flicker {
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
     Click $main $ID_SETTINGS
-    [void](WaitFor { Has $main $ID_THEME })
-    Select-Combo $main $ID_THEME 2
+    [void](WaitFor { Has $main $ID_NAV_APPEARANCE })
+    Click $main $ID_NAV_APPEARANCE
+    [void](WaitFor { Has $main $ID_THEME_DARK })
+    Click $main $ID_THEME_DARK
     Check 'choosing Dark applies immediately' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
-    Select-Combo $main $ID_THEME 1
+    Click $main $ID_THEME_LIGHT
     [void](WaitFor { (Brightness $main) -eq 'light' } 2000)
-    Check 'changing the theme keeps the page open' (Has $main $ID_THEME)
+    Check 'changing the theme keeps the page open' (Has $main $ID_THEME_LIGHT)
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
 
@@ -726,7 +777,7 @@ public static class Flicker {
     Check 'still unlocked before the deadline' (Has $main $ID_SEARCH)
     # Activity must push the deadline back: this is at about 50 s.
     Click $main $ID_SETTINGS
-    Check 'settings reachable for the activity check' (WaitFor { Has $main $ID_AUTOLOCK })
+    Check 'settings reachable for the activity check' (WaitFor { Has $main $ID_QUIT })
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
     $sw.Restart()
@@ -749,8 +800,8 @@ public static class Flicker {
     Click $main $ID_OK
     [void](WaitFor { Has $main $ID_SEARCH } 8000)
     Click $main $ID_SETTINGS
-    [void](WaitFor { Has $main $ID_CLOSE_ACTION })
-    Select-Combo $main $ID_CLOSE_ACTION 1
+    [void](WaitFor { Has $main $ID_CLOSE_QUIT })
+    Click $main $ID_CLOSE_QUIT
     Start-Sleep -Milliseconds 200
     Click $main $ID_BACK
     [void](WaitFor { Has $main $ID_SEARCH })
@@ -872,12 +923,12 @@ if ($CloseWindow) {
     Check 'log: a rejected unlock' (& $has 'unlock rejected')
     Check 'log: Argon2id with its cost and timing' ((& $has 'Argon2id started \(64 MiB, 3 passes') -and (& $has 'Argon2id finished in'))
     Check 'log: the tray click' (& $has 'tray icon: left click')
-    Check 'log: button presses name the account by id only' (& $has 'pressed Get PW for account [0-9a-f]{8} \(tray popup\)')
+    Check 'log: button presses name the account by id only' (& $has 'pressed Copy for account [0-9a-f]{8} \(tray popup\)')
     Check 'log: ciphertext read from the database' (& $has 'SELECT accounts\.password of account [0-9a-f]{8}: \d+ B \[[0-9a-f]{8}\.\.[0-9a-f]{8}\]')
     Check 'log: the decryption' (& $has 'decrypted password of account [0-9a-f]{8} from \d+ B')
     Check 'log: the clipboard write' (& $has 'password written, \d+ B, excluded from history')
     Check 'log: the debounce hit' (& $has 'hit for account [0-9a-f]{8}, no decryption needed')
-    $gets = ([regex]::Matches($log, 'pressed Get PW')).Count
+    $gets = ([regex]::Matches($log, 'pressed Copy')).Count
     $decrypts = ([regex]::Matches($log, 'decrypted password')).Count
     Check "log: $gets presses caused $decrypts decryption" ($gets -eq 2 -and $decrypts -eq 1)
     Check 'log: writing a new account' ((& $has 'encrypted password of account') -and (& $has 'INSERT accounts of account'))
@@ -887,7 +938,7 @@ if ($CloseWindow) {
     Check "log contains no secrets or account details (leaked: $($leaked -join ', '))" ($leaked.Count -eq 0)
 
     $screen = Peek $proc.Id
-    Check 'the terminal really shows the log' (($screen -match 'Latchkey debug log') -and ($screen -match 'decrypted password of account'))
+    Check 'the terminal really shows the log' (($screen -match 'Apocra debug log') -and ($screen -match 'decrypted password of account'))
     Check 'the terminal shows no secrets either' (-not ($screen.Contains($NEW_MASTER) -or $screen.Contains($PW1) -or $screen.Contains('CANARY')))
     [IO.File]::WriteAllText((Join-Path $OutDir 'debug-terminal.txt'), $screen)
     [IO.File]::WriteAllText((Join-Path $OutDir 'debug-log.txt'), $log)
@@ -915,7 +966,7 @@ if ($CloseWindow) {
         Click $main $ID_OK
         if (-not (WaitFor { Has $main $ID_SEARCH } 8000)) { throw 'unlock failed' }
         ClickRow $main 0 $S_COPY
-        if (-not (WaitFor { (Clip) -ne '' })) { throw 'Get PW did not fill the clipboard' }
+        if (-not (WaitFor { (Clip) -ne '' })) { throw 'Copy did not fill the clipboard' }
         Start-Sleep -Milliseconds 200
     }
 
@@ -937,6 +988,102 @@ if ($CloseWindow) {
     $exited = $proc.WaitForExit(6000)
     Check 'the app still exits' $exited
     Check 'the password is not left on the clipboard' ($exited -and (Clip) -eq '')
+
+    Write-Output 'Connected accounts: suggestions, duplicates, tags, filters, copy icons'
+    Launch @()
+    [void](WaitFor { Has $main $ID_MASTER } 5000)
+    Type-Into $main $ID_MASTER $NEW_MASTER
+    Click $main $ID_OK
+    if (-not (WaitFor { Has $main $ID_SEARCH } 8000)) { throw 'unlock failed' }
+    Check 'popup has no filter arrow' (-not (Has $popup $ID_FILTER))
+    Check 'popup has no tags button' (-not (Has $popup $ID_TAGS))
+    AddAccount 'ConnSvc' 'connuser' 'pw-conn-1' 'conn@example.test'
+
+    Click $main $ID_ADD
+    if (-not (WaitFor { Has $main $ID_PLATFORM })) { throw 'add page did not open' }
+    Type-Into $main $ID_PLATFORM 'Conn'
+    Check 'suggestion listbox shows for matching platform' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_SUGGEST)) } 2000)
+    PressKey (Ctl $main $ID_PLATFORM) 0x1B <#VK_ESCAPE#>
+    Check 'Esc closes suggestion listbox without leaving Edit' (WaitFor { (-not [W]::IsWindowVisible((Ctl $main $ID_SUGGEST))) -and (Has $main $ID_PLATFORM) } 2000)
+
+    Type-Into $main $ID_PLATFORM 'ConnSvc'
+    Type-Into $main $ID_EMAIL 'conn@example.test'
+    Type-Into $main $ID_PASS 'pw-dup'
+    Click $main $ID_OK
+    Check 'duplicate save shows Open existing button' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_OPEN_EXISTING)) } 2000)
+    Click $main $ID_OPEN_EXISTING
+    Check 'Open existing navigates to existing account' (WaitFor { (Has $main $ID_PLATFORM) -and (Txt $main $ID_EMAIL) -eq 'conn@example.test' } 2000)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    Click $main $ID_TAGS
+    Check 'tags page opens' (WaitFor { Has $main $ID_TAGS_LIST } 2000)
+    Type-Into $main $ID_TAG_NAME 'work'
+    Click $main $ID_TAG_SAVE
+    [void](WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -ge 1 } 2000)
+    Type-Into $main $ID_TAG_NAME 'personal'
+    Click $main $ID_TAG_SAVE
+    [void](WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -ge 2 } 2000)
+    Type-Into $main $ID_TAGS_SEARCH 'work'
+    Check 'tags search filters tag list' (WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -eq 1 } 2000)
+    Type-Into $main $ID_TAGS_SEARCH ''
+    Check 'clearing tags search restores tag list' (WaitFor { [int][W]::SendMessage((Ctl $main $ID_TAGS_LIST), 0x18B <#LB_GETCOUNT#>, [IntPtr]::Zero, [IntPtr]::Zero) -eq 2 } 2000)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    Click $main $ID_FILTER
+    Check 'filter panel opens' (WaitFor { [W]::IsWindowVisible((Ctl $main $ID_FILTER_PLATFORM)) } 2000)
+    Click $main $ID_FILTER_PLATFORM
+    $filterPopup = $null
+    [void](WaitFor {
+        $script:filterPopup = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraFilterPopup' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+        ($null -ne $script:filterPopup) -and (Has $script:filterPopup $ID_FILTER_POPUP_SEARCH) -and (Has $script:filterPopup $ID_FILTER_POPUP_LIST)
+    } 2000)
+    Check 'filter button opens custom ApocraFilterPopup' ($null -ne $script:filterPopup)
+    if ($null -ne $script:filterPopup) {
+        Click $main $ID_FILTER_PLATFORM
+        Check 'clicking filter button again closes popup' (WaitFor { -not [W]::IsWindowVisible($script:filterPopup) } 2000)
+    }
+    Click $main $ID_FILTER_CLEAR
+    Click $main $ID_FILTER
+
+    Click $main $ID_TAB_SECRETS
+    Check 'secrets tab opens' (WaitFor { Has $main $ID_ADD } 2000)
+    Click $main $ID_ADD
+    Check 'new secret page opens' (WaitFor { Has $main $ID_SECRET_VALUE } 2000)
+    Type-Into $main $ID_SECRET_NAME 'E2E API Key'
+    Type-Into $main $ID_SECRET_KEY 'API_KEY'
+    Type-Into $main $ID_SECRET_VALUE 'secret-value-e2e'
+    Click $main $ID_OK
+    Check 'saving a secret returns to list without crashing' (WaitFor { (-not $proc.HasExited) -and (Has $main $ID_SEARCH) } 3000)
+    Check 'saved secret appears in secrets list' (WaitFor { (VisibleRows $main) -contains 'E2E API Key' } 2000)
+    Click $main $ID_TAB_ACCOUNTS
+    [void](WaitFor { (VisibleRows $main).Count -ge 1 } 2000)
+
+    Type-Into $main $ID_SEARCH 'ConnSvc'
+    [void](WaitFor { (VisibleRows $main).Count -eq 1 })
+    ClickRow $main 0 $S_COPY_EMAIL
+    Check 'copy email icon writes email to clipboard' (WaitFor { (Clip) -eq 'conn@example.test' } 2000)
+    ClickRow $main 0 $S_COPY_USER
+    Check 'copy username icon writes username to clipboard' (WaitFor { (Clip) -eq 'connuser' } 2000)
+    [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$proc.WaitForExit(6000)
+
+    Write-Output 'Invalid vault screen'
+    $BAD_VAULT = Join-Path $WORK 'bad-vault.db'
+    [IO.File]::WriteAllText($BAD_VAULT, 'not a sqlite database')
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList @('--vault', "`"$BAD_VAULT`"", '--tray') -PassThru
+    if (-not (WaitFor { (Windows).Count -ge 2 })) { throw 'invalid vault windows did not appear' }
+    $tops = Windows
+    $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
+    $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
+    Check 'invalid vault screen shows even with --tray' (WaitFor { (Has $main $ID_START_FRESH) -and (Has $main $ID_LEAVE) -and [W]::IsWindowVisible($main) } 3000)
+    Click $main $ID_START_FRESH
+    Check 'Start fresh goes to setup' (WaitFor { Has $main $ID_CONFIRM } 3000)
+    $moved = @(Get-ChildItem $WORK -Filter 'bad-vault.db.invalid-*')
+    Check 'Start fresh sets aside invalid file' ($moved.Count -eq 1)
+    [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$proc.WaitForExit(6000)
 }
 catch {
     $script:fail++

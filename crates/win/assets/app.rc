@@ -1,0 +1,6 @@
+1 24 "app.manifest"
+1 ICON "app.ico"
+2 ICON "locked.ico"
+3 ICON "tray.ico"
+4 ICON "shield.ico"
+5 ICON "shield_hollow.ico"
