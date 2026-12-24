@@ -89,7 +89,7 @@ jobs:
             echo '```'
             echo
             echo 'The binary is not code-signed, so Windows SmartScreen may warn when it first runs.'
-          } > release-notes.md
+          } > checksums.md
 
           declared=$(cargo metadata --no-deps --locked --format-version 1 |
             python3 -c 'import json, sys; packages = json.load(sys.stdin)["packages"]; print(next(p["version"] for p in packages if p["name"] == "apocra-win"))')
@@ -104,13 +104,60 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq '.body' > generated-notes.md
+          python3 - "$version" <<'PY'
+          import pathlib, re, sys
+
+          version = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          generated = pathlib.Path("generated-notes.md").read_text(encoding="utf-8")
+          checksums = pathlib.Path("checksums.md").read_text(encoding="utf-8").strip()
+
+          # Extract the matching ## [<version>] section from CHANGELOG.md.
+          pattern = rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)"
+          m = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
+          cl_body = m.group(1).strip() if m else ""
+
+          # Split GitHub's generated notes into PR list, new contributors, and full changelog link.
+          prs, contrib, full_log = [], [], ""
+          section = None
+          for line in generated.splitlines():
+              if line.startswith("## What's Changed"):
+                  section = "prs"
+                  continue
+              if line.startswith("## New Contributors"):
+                  section = "contrib"
+                  continue
+              if line.startswith("**Full Changelog**:"):
+                  full_log = line.strip()
+                  section = None
+                  continue
+              if section == "prs" and line.strip():
+                  prs.append(line)
+              elif section == "contrib" and line.strip():
+                  contrib.append(line)
+
+          parts = []
+          if cl_body:
+              parts.append(f"## What's Changed\n\n{cl_body}")
+          if prs:
+              parts.append("## Merged PRs\n\n" + "\n".join(prs))
+          if full_log:
+              parts.append(full_log)
+          parts.append(checksums)
+          if contrib:
+              parts.append("## New Contributors\n\n" + "\n".join(contrib))
+
+          pathlib.Path("release-notes.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+          PY
+
           prerelease=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             prerelease=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --verify-tag \
-            --title "$GITHUB_REF_NAME" \
+            --title "Apocra $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
-            --generate-notes \
             "${prerelease[@]}"
