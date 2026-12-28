@@ -6,6 +6,8 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - **Profiles:** several people sharing one Windows login can each keep a private
