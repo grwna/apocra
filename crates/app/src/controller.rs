@@ -6,6 +6,7 @@ use crate::platform::{
     Timer,
 };
 use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_what_status};
+use crate::update::{self, ReleaseInfo, UpdateDecision, UpdateState, Version};
 use apocra::observe::{self, Event};
 use apocra::vault::{UnlockRequest, VaultKey};
 use apocra::{
@@ -13,7 +14,7 @@ use apocra::{
     ImportSummary, Rename, Result as CoreResult, SecretBuf, SecretDraft, SecretEntry, SecretId,
     Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod generator;
@@ -157,6 +158,11 @@ pub struct Controller {
     profiles: Option<ProfileState>,
     /// See [`Controller::ui_prefs`].
     prefs: UiPrefs,
+    update_state_path: Option<PathBuf>,
+    update_state: UpdateState,
+    /// Session-scoped dismissal for "Remind me later". Not cleared on lock.
+    update_dismissed: bool,
+    pending_update: Option<ReleaseInfo>,
 }
 
 impl Controller {
@@ -170,6 +176,101 @@ impl Controller {
             generation: Generation(0),
             edit: None,
             profiles: None,
+            update_state_path: None,
+            update_state: UpdateState::default(),
+            update_dismissed: false,
+            pending_update: None,
+        }
+    }
+
+    /// Points update-state persistence at `<dir>/update-state.txt` and loads
+    /// any existing state.
+    pub fn set_update_state_dir(&mut self, dir: &Path) {
+        let path = dir.join("update-state.txt");
+        self.update_state = UpdateState::load(&path);
+        self.update_state_path = Some(path);
+    }
+
+    pub fn update_check_enabled(&self) -> bool {
+        self.update_state.enabled
+    }
+
+    pub fn set_update_check_enabled(&mut self, on: bool) {
+        self.update_state.enabled = on;
+        self.save_update_state();
+    }
+
+    pub fn should_check_update_on_launch(&self) -> bool {
+        self.update_state.enabled
+    }
+
+    pub fn on_update_check_result(
+        &mut self,
+        result: Result<ReleaseInfo, &'static str>,
+        manual: bool,
+    ) -> UpdateDecision {
+        let is_err = result.is_err();
+        let current = Version::current();
+        let is_older_or_same = result.as_ref().is_ok_and(|r| r.version <= current);
+        let decision = update::evaluate(
+            current,
+            result,
+            &self.update_state,
+            self.update_dismissed,
+            manual,
+        );
+        let status = match &decision {
+            UpdateDecision::Prompt(release) => {
+                self.pending_update = Some(release.clone());
+                "available"
+            }
+            UpdateDecision::UpToDate => "up_to_date",
+            UpdateDecision::ShowError(_) => "error",
+            UpdateDecision::SilentIgnore => {
+                if is_err {
+                    "error"
+                } else if is_older_or_same {
+                    "up_to_date"
+                } else {
+                    "suppressed"
+                }
+            }
+        };
+        observe::emit(|| Event::UpdateCheckResult { status });
+        decision
+    }
+
+    pub fn skip_update_version(&mut self, version: Version) {
+        self.update_state.skipped_version = Some(version);
+        self.pending_update = None;
+        self.save_update_state();
+    }
+
+    pub fn remind_update_later(&mut self) {
+        self.update_dismissed = true;
+        self.pending_update = None;
+    }
+
+    pub fn pending_update(&self) -> Option<&ReleaseInfo> {
+        self.pending_update.as_ref()
+    }
+
+    pub fn clear_pending_update(&mut self) {
+        self.pending_update = None;
+    }
+
+    fn save_update_state(&self) {
+        if let Some(path) = &self.update_state_path
+            && let Err(e) = self.update_state.save(path)
+        {
+            observe::emit(|| Event::Failed {
+                during: "saving update preferences",
+                error: if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "permission denied"
+                } else {
+                    "io error"
+                },
+            });
         }
     }
 
@@ -186,6 +287,7 @@ impl Controller {
     fn end_generation(&mut self) {
         self.generation = Generation(self.generation.0.wrapping_add(1));
         self.edit = None;
+        self.pending_update = None;
     }
 
     pub fn has_vault(&self) -> bool {

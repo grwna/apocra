@@ -8,6 +8,7 @@ pub mod platform;
 pub mod presets;
 pub mod startup;
 pub mod text;
+pub mod update;
 
 pub use apocra;
 pub use controller::{
@@ -21,3 +22,4 @@ pub use platform::{
     CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
     Timer,
 };
+pub use update::{ReleaseInfo, UpdateDecision, UpdateState, Version};

@@ -66,6 +66,7 @@ impl Controller {
             _ => None,
         });
         let mut ctrl = Self::new(None, now_ms);
+        ctrl.set_update_state_dir(store.root());
         ctrl.profiles = Some(ProfileState {
             store,
             list,

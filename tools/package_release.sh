@@ -110,21 +110,19 @@ cp -- assets/fonts/OFL.txt "$out_dir/OFL.txt"
 
 (
   cd -- "$out_dir"
-  sha256sum "$asset" > SHA256SUMS
-  sha512sum "$asset" > SHA512SUMS
-  sha256sum --check SHA256SUMS
-  sha512sum --check SHA512SUMS
+  sha256sum "$asset" > SHA256SUMS.txt
+  sha512sum "$asset" > SHA512SUMS.txt
+  sha256sum --check SHA256SUMS.txt
+  sha512sum --check SHA512SUMS.txt
 )
 
 mkdir -p -- "$(dirname -- "$checksums_md")"
 {
-  echo '## Checksums'
+  echo '## Verification'
   echo
-  echo '```'
-  cat -- "$out_dir/SHA256SUMS"
-  echo '```'
+  echo 'SHA-256 and SHA-512 checksums are published as the `SHA256SUMS.txt` and `SHA512SUMS.txt` release assets.'
   echo
-  echo 'To check your download in PowerShell, compare this with the value above:'
+  echo 'To check your download in PowerShell, compare this with the value in `SHA256SUMS.txt`:'
   echo
   echo '```powershell'
   echo "(Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()"

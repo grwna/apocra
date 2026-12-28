@@ -204,6 +204,15 @@ pub enum Event {
         state: &'static str,
     },
 
+    // Updates (fixed labels only; never URLs, filenames, or bodies).
+    UpdateCheckStarted,
+    UpdateCheckResult {
+        status: &'static str,
+    },
+    UpdateApplyResult {
+        status: &'static str,
+    },
+
     // Vault lifecycle.
     VaultCreated,
     VaultOpened {
@@ -343,7 +352,10 @@ impl Event {
             | Event::AppStopping
             | Event::Failed { .. }
             | Event::OsNotifications { .. }
-            | Event::StartupEntry { .. } => (App, App),
+            | Event::StartupEntry { .. }
+            | Event::UpdateCheckStarted
+            | Event::UpdateCheckResult { .. }
+            | Event::UpdateApplyResult { .. } => (App, App),
             Event::OsLock { .. } => (System, App),
             Event::WindowShown { .. }
             | Event::WindowHidden { .. }
