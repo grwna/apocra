@@ -63,6 +63,7 @@ security-relevant code be tested on Linux.
 | `platform` | `Platform` trait (`now_ms`, `set_timer`, `cancel_timer`, `copy_secret`, `clear_clipboard_if_ours`), `Timer`, `Cleared`, timing constants. |
 | `page` | `Page` enum, log names, primary button labels, `BackAction` navigation rules, initial page selection. |
 | `options` | Command-line flag parsing (`--vault`, `--data-dir`, `--tray`, `--debug`, `--log-file`) into a `Location`; default data directory stays per platform. |
+| `startup` | Start-with-Windows registry command building, parsing, and repair decisions. |
 | `presets` | Setting combo presets and `ThemeChoice`/`CloseAction` id conversions. |
 | `filter` | Case-insensitive account filtering, empty-list text, and fixed button labels for the log. |
 | `text` | Shared validation helper and user-facing status/confirmation messages. |
@@ -77,10 +78,13 @@ security-relevant code be tested on Linux.
 | `suggest` | Overlay listbox for Platform and Email suggestions on the Edit page. |
 | `filter_popup` | Custom multi-select searchable filter dropdown (`ApocraFilterPopup`) for Platform, Email, and Tags. |
 | `list` | The virtualised two-line account/secret list and facet filter state. |
+| `os_events` | Windows lock, sleep, and resume notifications. |
+| `startup` | HKCU `Run` and `StartupApproved` registry integration. |
 | `kit` | Safe wrappers over Win32, theme, fonts, DPI scaling, checkable tag menu, owner-drawn buttons. |
 | `clipboard` | Writing a password, secret value, email or username with history/cloud exclusion markers, and clearing it (`Cleared`). |
 | `tray` | Notification-area icon and its menu. |
 | `options` | Supplies Windows' `%APPDATA%\Apocra` default to `apocra_app::Options`. |
+| `inflate` | Raw DEFLATE decoder for embedded fonts. |
 | `debug_console` | Opens the debug terminal and installs the log sink. |
 
 ## Runtime model

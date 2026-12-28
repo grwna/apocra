@@ -122,5 +122,6 @@ python3 tools/make_icons.py    # needs Pillow; commit crates/win/assets/*.ico
 ## Regenerate demo videos
 
 After building with `cargo win`, `tools/run_demo.sh` records both windows through
-`tools/demo.ps1` and encodes `assets/demo/apocra-main.mp4` and
-`assets/demo/apocra-tray.mp4`. It needs Windows PowerShell and `ffmpeg`.
+`tools/demo.ps1` and encodes both `.mp4` and `.gif`
+(`assets/demo/apocra-main.{mp4,gif}` and `assets/demo/apocra-tray.{mp4,gif}`). It
+needs Windows PowerShell and `ffmpeg`.
