@@ -381,9 +381,19 @@ impl Surface {
     pub fn set_status(&self, text: &str, error: bool) {
         let h = self.child(ID_STATUS);
         if !h.is_null() {
-            (if error { Style::Error } else { Style::Small }).apply(h);
+            let on_panel = matches!(self.page.get(), Page::Edit(_) | Page::PendingPassword);
+            let style = if error {
+                if on_panel {
+                    Style::PanelError
+                } else {
+                    Style::Error
+                }
+            } else {
+                Style::Small
+            };
+            style.apply(h);
             let changed = set_text_if_changed(h, text);
-            if changed && matches!(self.page.get(), Page::Edit(_) | Page::PendingPassword) {
+            if changed && on_panel {
                 self.layout();
             }
             invalidate(h);

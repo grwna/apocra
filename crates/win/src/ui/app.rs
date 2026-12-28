@@ -1399,7 +1399,10 @@ impl App {
                     result,
                 },
             );
-            unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, unlock_id as isize) };
+            if unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, unlock_id as isize) } == 0
+            {
+                let _ = take_unlock_done(unlock_id);
+            }
         });
     }
 

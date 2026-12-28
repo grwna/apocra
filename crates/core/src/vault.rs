@@ -970,8 +970,12 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn path_present(path: &Path) -> bool {
-    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+fn path_present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn value_as_blob(value: rusqlite::types::Value) -> Option<Vec<u8>> {
@@ -1006,16 +1010,27 @@ pub fn set_aside(path: &Path, stamp: &str) -> Result<PathBuf> {
             .iter()
             .map(|s| parent.join(format!("{name}{s}")))
             .collect();
-        if !path_present(&candidate) && candidates.iter().all(|c| !path_present(c)) {
+        let mut occupied = path_present(&candidate)?;
+        if !occupied {
+            for c in &candidates {
+                if path_present(c)? {
+                    occupied = true;
+                    break;
+                }
+            }
+        }
+        if !occupied {
             break (candidate, candidates);
         }
-        suffix += 1;
+        suffix = suffix
+            .checked_add(1)
+            .ok_or(Error::Invalid("Too many set-aside vaults."))?;
     };
 
     std::fs::rename(path, &dest)?;
     let mut moved: Vec<(PathBuf, PathBuf)> = vec![(path.to_path_buf(), dest.clone())];
     for (src, dst) in src_sidecars.iter().zip(dest_sidecars.iter()) {
-        if path_present(src) {
+        if path_present(src)? {
             if let Err(err) = std::fs::rename(src, dst) {
                 for (orig, target) in moved.into_iter().rev() {
                     let _ = std::fs::rename(target, orig);

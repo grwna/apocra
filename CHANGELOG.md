@@ -67,9 +67,22 @@ Windows.*
 - Pressing Enter on the CSV import page could crash Apocra.
 - A settings record of the wrong type in the file no longer stops the vault
   opening: the defaults apply.
+- A damaged database row with an unexpected column type no longer prevents
+  unlocking the rest of the vault.
+- Error messages inside panels now match the panel background instead of showing
+  a page-coloured band.
+- Moving Apocra to a monitor with different display scaling no longer leaves
+  filter dropdowns or dropdown menus with stale fonts or clipped rows.
+- Clicking **Show** on a partially visible bottom row in the Secrets list no
+  longer hides it again immediately.
+- Rapidly double-clicking an item in a filter dropdown now toggles it instead of
+  ignoring the second click.
 
 ### Security
 
+- Copying a password or secret while the clipboard was busy could leave the
+  decrypted value cached in memory past its cache expiry time. The cache timer
+  is now always armed when a value is cached.
 - Vault files whose internal structure was altered (added triggers, tables,
   constraints) are refused with the invalid-vault screen. Such files could
   silently discard saved entries or keep old keys across a password change. This
