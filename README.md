@@ -4,7 +4,7 @@
 
 A portable offline password manager for Windows. It ships as a single `.exe`
 with no installer, webview, or separate runtime. Vault data never leaves your
-machine (an optional GitHub update checker can be turned off in Settings).
+machine.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 ![Size](https://img.shields.io/badge/size-3.2%20MB%20single%20exe-6CC49B?style=flat-square)
@@ -34,27 +34,13 @@ machine (an optional GitHub update checker can be turned off in Settings).
 - Copy passwords, secret values, emails, and usernames directly from the main
   window or the system tray popup. Everything copied is excluded from Windows
   clipboard history and cloud sync, and cleared automatically after a delay.
-- Narrow down entries with live search, collapsible multi-select dropdown
-  filters (platform, email, tags), and a **Tags** management page.
-- Import accounts atomically from CSV under **Settings → General → Import from
-  CSV**, with full-file validation and a duplicate preview before saving.
-- Configure activity-based auto-lock, plaintext cache expiry, close-button
-  behaviour, and Light / Dark / System themes (with Windows High Contrast
-  support).
-- Lock when Windows locks or sleeps (on by default), optionally start in the
-  tray when you sign in, and optionally show one-line compact rows.
+- Activity-based auto-lock, automatic lock when Windows locks or sleeps, and
+  configurable plaintext cache expiry.
 - Generate random passwords on the Edit page with **Generate** and **Options**
   (length 8–64, character sets, avoid look-alikes, remembered per profile).
   **Copy new** seals an unsaved password before copying so it survives lock,
   quit or crash via the **Unsaved password** page; **Copy current password**
   copies an existing account's saved password without displaying it.
-- Invalid-vault handling at startup: corrupt, older, or newer vault files show
-  an invalid-vault screen instead of exiting or overwriting data.
-- Built-in update checker: checks GitHub Releases on launch (on by default,
-  toggleable under **Settings → General**, silently skipped when offline) and
-  prompts with **Update** (downloads and verifies the SHA-256 checksum against
-  `SHA256SUMS.txt` before replacing `apocra.exe`), **Skip this version**, or
-  **Remind me later**.
 
 ## Quick start
 
