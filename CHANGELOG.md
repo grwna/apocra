@@ -8,12 +8,12 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ### Fixed
 
-- The main window can now be resized from its left, right, and bottom edges on
-  Windows 11, not just the top edge.
+- The main window can now be resized smoothly from its left, right, and bottom
+  edges on Windows 11 without UI flicker.
 - Left and Right arrow keys in confirmation dialogs now move focus in the
   matching direction instead of reversed.
 - Switching to **Settings → Security** is now snappy instead of pausing briefly
-  while dropdown themes load.
+  while dropdowns are recreated.
 
 ## [0.2.0] - 2026-12-28
 
