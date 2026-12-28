@@ -16,8 +16,11 @@ use apocra::{
 use std::path::Path;
 use std::time::Duration;
 
+mod generator;
 mod profiles;
 
+use generator::EditSession;
+pub use generator::{EditFields, GeneratorChange, PendingOffer, SaveQuestion};
 use profiles::ProfileState;
 pub use profiles::{DeleteApproval, ProfileStatus, Replacing};
 
@@ -149,6 +152,7 @@ pub struct Controller {
     /// A copied password may still be on the clipboard.
     clip_pending: bool,
     generation: Generation,
+    edit: Option<EditSession>,
     /// `None` under `--vault`.
     profiles: Option<ProfileState>,
     /// See [`Controller::ui_prefs`].
@@ -164,6 +168,7 @@ impl Controller {
             last_activity: now_ms,
             clip_pending: false,
             generation: Generation(0),
+            edit: None,
             profiles: None,
         }
     }
@@ -180,6 +185,7 @@ impl Controller {
 
     fn end_generation(&mut self) {
         self.generation = Generation(self.generation.0.wrapping_add(1));
+        self.edit = None;
     }
 
     pub fn has_vault(&self) -> bool {
@@ -347,6 +353,16 @@ impl Controller {
 
     fn arm_timer(platform: &dyn Platform, timer: Timer, delay_ms: u64) {
         platform.set_timer(timer, Duration::from_millis(delay_ms.max(1)));
+    }
+
+    /// Clipboard clearing and the button feedback, after any copy.
+    fn arm_copy_timers(platform: &dyn Platform, clear_secs: u32) {
+        if clear_secs > 0 {
+            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
+        } else {
+            platform.cancel_timer(Timer::Clipboard);
+        }
+        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
     }
 
     fn auto_lock_deadline(&self) -> Option<u64> {
@@ -528,12 +544,7 @@ impl Controller {
                 None => platform.cancel_timer(Timer::Cache),
             }
         }
-        if clear_secs > 0 {
-            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
-        } else {
-            platform.cancel_timer(Timer::Clipboard);
-        }
-        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
+        Self::arm_copy_timers(platform, clear_secs);
 
         CopyOutcome::Copied {
             status: copied_what_status(kind.label(), clear_secs),
@@ -621,14 +632,10 @@ impl Controller {
         draft: AccountDraft<'_>,
         rename: Rename,
     ) -> Result<bool, Error> {
-        let Some(vault) = self.vault.as_mut() else {
+        if self.vault.is_none() {
             return Ok(false);
-        };
-        let result = match account {
-            None => vault.add_account(draft).map(|_| ()),
-            Some(id) => vault.update_account(&id, draft, rename),
-        };
-        match result {
+        }
+        match self.save_checked(account, draft, rename) {
             Ok(()) => Ok(true),
             Err(e) => {
                 report_failure("saving the account", &e);
@@ -725,12 +732,7 @@ impl Controller {
             Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
             None => platform.cancel_timer(Timer::Cache),
         }
-        if clear_secs > 0 {
-            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
-        } else {
-            platform.cancel_timer(Timer::Clipboard);
-        }
-        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
+        Self::arm_copy_timers(platform, clear_secs);
 
         CopyOutcome::Copied {
             status: copied_what_status("Value", clear_secs),

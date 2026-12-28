@@ -150,6 +150,12 @@ impl fmt::Display for Event {
                 "setting saved: lock when the system locks or sleeps {}",
                 if *on { "on" } else { "off" }
             ),
+            Event::GeneratorOptionsChanged { length } => {
+                write!(f, "generator options saved: length {length}")
+            }
+            Event::PasswordGenerated { length } => {
+                write!(f, "password generated: {length} characters")
+            }
             Event::OsLock { cause, result } => write!(f, "{cause}: {result}"),
             Event::OsNotifications { kind, state } => write!(f, "{kind} notifications: {state}"),
             Event::StartupEntry { state } => write!(f, "start with Windows: {state}"),
