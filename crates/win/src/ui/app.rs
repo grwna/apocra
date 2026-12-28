@@ -31,9 +31,11 @@ use apocra_app::{
 };
 pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -589,6 +591,8 @@ impl Surface {
     pub fn set_edit_scroll(&self, next: i32) {
         let clamped = next.clamp(0, self.edit_max_scroll.get());
         if clamped != self.edit_scroll.get() {
+            suggest::hide(self);
+            generator_popup::close();
             self.edit_scroll.set(clamped);
             self.layout();
             let active = self.page_hwnd.get();
@@ -636,7 +640,9 @@ impl Surface {
 
     fn set_dpi(&self, dpi: i32) {
         self.dpi.set(dpi);
-        *self.fonts.borrow_mut() = Fonts::new(dpi);
+        // Keep the old HFONT handles alive until every control has been re-fonted
+        // or destroyed below.
+        let _old_fonts = std::mem::replace(&mut *self.fonts.borrow_mut(), Fonts::new(dpi));
         self.reload_icons(dpi);
         if self.page.get() != Page::List {
             self.destroy_list_container();
@@ -646,12 +652,17 @@ impl Surface {
         unsafe extern "system" fn refont(child: HWND, surface: LPARAM) -> BOOL {
             // SAFETY: surface is the &Surface passed just below, valid for the call.
             let s = unsafe { &*(surface as *const Surface) };
-            set_font(child, s.fonts.borrow().for_style(Style::of(child)));
+            let font = s.fonts.borrow().for_style(Style::of(child));
+            set_font(child, font);
             1
         }
         let active = self.page_hwnd.get();
         if !active.is_null() {
             unsafe { EnumChildWindows(active, Some(refont), self as *const Surface as isize) };
+        }
+        if self.is_main() {
+            filter_popup::refresh_fonts(self);
+            generator_popup::refresh_fonts(self);
         }
         self.layout();
         if self.page.get() == Page::List && !self.list.hwnd.get().is_null() {
@@ -984,6 +995,26 @@ struct UnlockDone {
     result: Result<VaultKey>,
 }
 
+static NEXT_UNLOCK_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UNLOCKS: Mutex<Option<HashMap<u64, UnlockDone>>> = Mutex::new(None);
+
+fn store_unlock_done(id: u64, done: UnlockDone) {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_unlock_done(id: u64) -> Option<UnlockDone> {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_unlocks() {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
 impl App {
     /// The vault file in use: the selected profile's, or the `--vault` one.
     pub fn vault_path(&self) -> PathBuf {
@@ -1074,7 +1105,6 @@ impl App {
 
     /// After a lock: everything showing account data is torn down.
     fn show_locked(&self) {
-        tray::set_locked(self.main.hwnd(), true);
         // An open tag menu lists names.
         unsafe { EndMenu() };
         close_dialogs();
@@ -1092,6 +1122,7 @@ impl App {
         // A dialog or menu still being opened was missed above: look again once
         // its loop runs. This also wakes a modal loop, like `wake_modal`.
         unsafe { PostMessageW(self.main.hwnd(), WM_APP_AFTER_LOCK, 0, 0) };
+        tray::set_locked(self.main.hwnd(), self.is_locked());
     }
 
     /// A lock can arrive as a sent message, which is handled inside
@@ -1356,16 +1387,19 @@ impl App {
 
         let target = self.main.hwnd() as isize;
         let surface_is_popup = s.is_popup();
+        let unlock_id = NEXT_UNLOCK_ID.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let result = request.derive(password.as_slice());
             drop(password);
-            let done = Box::into_raw(Box::new(UnlockDone {
-                surface_is_popup,
-                requested,
-                result,
-            }));
-            // SAFETY: ownership of `done` passes to the WM_APP_UNLOCKED handler.
-            unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, done as isize) };
+            store_unlock_done(
+                unlock_id,
+                UnlockDone {
+                    surface_is_popup,
+                    requested,
+                    result,
+                },
+            );
+            unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, unlock_id as isize) };
         });
     }
 
@@ -1600,6 +1634,11 @@ impl App {
     fn shutdown(&self) {
         let p = self.platform();
         self.ctrl.borrow_mut().shutdown(&p);
+        clear_pending_unlocks();
+        self.main.clear_revealed_state();
+        self.popup.clear_revealed_state();
+        filter_popup::close();
+        generator_popup::close();
         self.main.wipe_secret_fields();
         self.popup.wipe_secret_fields();
         self.main.wipe_import_state();
@@ -1631,24 +1670,26 @@ impl App {
         let theme = Theme::new(choice);
         observe::emit(|| Event::ThemeApplied { dark: theme.dark });
         *self.theme.borrow_mut() = theme;
+        let dark = {
+            let t = self.theme.borrow();
+            t.dark && !t.high_contrast
+        };
         for s in [&self.main, &self.popup] {
             if s.page.get() != Page::List {
                 s.destroy_list_container();
             }
-            self.theme.borrow().style_titlebar(s.hwnd());
-            unsafe extern "system" fn restyle(child: HWND, _: LPARAM) -> BOOL {
+            style_titlebar_dark(s.hwnd(), dark);
+            unsafe extern "system" fn restyle(child: HWND, dark: LPARAM) -> BOOL {
+                let use_dark = dark != 0;
                 if is_class(child, "combobox") {
-                    app().theme.borrow().style_control(child, "DarkMode_CFD");
+                    style_control_dark(child, "DarkMode_CFD", use_dark);
                 } else if is_class(child, super::list::LIST_CLASS) || is_class(child, PAGE_CLASS) {
-                    app()
-                        .theme
-                        .borrow()
-                        .style_control(child, "DarkMode_Explorer");
+                    style_control_dark(child, "DarkMode_Explorer", use_dark);
                 }
                 1
             }
             unsafe {
-                EnumChildWindows(s.hwnd(), Some(restyle), 0);
+                EnumChildWindows(s.hwnd(), Some(restyle), LPARAM::from(dark));
                 RedrawWindow(
                     s.hwnd(),
                     null(),
@@ -1758,12 +1799,15 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
     let state_ptr = Box::into_raw(state);
     unsafe { SetWindowLongPtrW(modal, GWLP_USERDATA, state_ptr as isize) };
 
-    let fonts = app.main.fonts.borrow();
+    let (body_font, button_font) = {
+        let fonts = app.main.fonts.borrow();
+        (fonts.body, fonts.button)
+    };
     let pad = d(24);
     let lbl = make(modal, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 10);
     Style::PanelLabel.apply(lbl);
-    set_font(lbl, fonts.body);
-    let msg_h = text_height(lbl, w - pad * 2, fonts.body).max(d(56));
+    set_font(lbl, body_font);
+    let msg_h = text_height(lbl, w - pad * 2, body_font).max(d(56));
     place(lbl, pad, pad, w - pad * 2, msg_h);
 
     let btn_h = d(36);
@@ -1789,7 +1833,7 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         IDCANCEL,
     );
     Style::Outline.apply(cancel_btn);
-    set_font(cancel_btn, fonts.button);
+    set_font(cancel_btn, button_font);
     place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
 
     let del_btn = make(
@@ -1801,7 +1845,7 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         IDYES,
     );
     Style::DangerSolid.apply(del_btn);
-    set_font(del_btn, fonts.button);
+    set_font(del_btn, button_font);
     place(
         del_btn,
         w - pad - cancel_w - btn_gap - del_w,
@@ -1809,7 +1853,6 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         del_w,
         btn_h,
     );
-    drop(fonts);
 
     unsafe {
         EnableWindow(owner, 0);
@@ -2103,6 +2146,7 @@ fn on_activation(app: &App, s: &Surface, w: WPARAM) {
 
 fn on_dpi_changed(s: &Surface, dpi: i32, suggested: RECT) {
     if s.is_main() {
+        filter_popup::close();
         generator_popup::close();
     }
     s.set_dpi(dpi);
@@ -2336,7 +2380,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         app.touch();
                         pages::on_listbox_selchange(s, id);
                     }
-                    CBN_SELCHANGE => {
+                    CBN_SELCHANGE
+                        if matches!(
+                            id,
+                            pages::ID_AUTOLOCK | pages::ID_CACHE | pages::ID_CLIPCLEAR
+                        ) =>
+                    {
                         app.touch();
                         pages::on_combo_changed(s, id);
                     }
@@ -2375,9 +2424,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_APP_UNLOCKED => {
-                // SAFETY: created by Box::into_raw in begin_unlock, delivered once.
-                let done = Box::from_raw(l as *mut UnlockDone);
-                app.on_unlock_done(*done);
+                if let Some(done) = take_unlock_done(l as u64) {
+                    app.on_unlock_done(done);
+                }
                 0
             }
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST if s.is_main() => {
@@ -2497,7 +2546,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let on_panel = msg == WM_CTLCOLORLISTBOX || style.is_on_panel();
                 let text = if style.is_muted_text() {
                     theme.muted
-                } else if style == Style::Error {
+                } else if matches!(style, Style::Error | Style::PanelError) {
                     theme.danger
                 } else {
                     theme.text

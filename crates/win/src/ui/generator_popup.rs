@@ -63,7 +63,7 @@ pub fn register() {
     let class = wide(CLASS);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
+        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -132,22 +132,32 @@ pub fn on_button(s: &Surface, anchor: HWND) {
 }
 
 fn apply_fonts(s: &Surface, hwnd: HWND) {
-    let fonts = s.fonts.borrow();
+    let (body_font, small_font) = {
+        let fonts = s.fonts.borrow();
+        (fonts.body, fonts.small)
+    };
     for id in [ID_GEN_LEN_LABEL, ID_GEN_LEN] {
         let ctl = dlg(hwnd, id);
         if !ctl.is_null() {
-            set_font(ctl, fonts.body);
+            set_font(ctl, body_font);
         }
     }
     for (id, _) in CHECKBOXES {
         let ctl = dlg(hwnd, id);
         if !ctl.is_null() {
-            set_font(ctl, fonts.body);
+            set_font(ctl, body_font);
         }
     }
     let err = dlg(hwnd, ID_GEN_ERROR);
     if !err.is_null() {
-        set_font(err, fonts.small);
+        set_font(err, small_font);
+    }
+}
+
+pub(super) fn refresh_fonts(s: &Surface) {
+    let hwnd = app().generator_popup.hwnd.get();
+    if !hwnd.is_null() {
+        apply_fonts(s, hwnd);
     }
 }
 
@@ -161,9 +171,9 @@ fn open(s: &Surface, anchor: HWND) {
         return;
     }
     apply_fonts(s, hwnd);
+    set_error(hwnd, "");
     st.open.set(true);
     sync_from_controller(hwnd);
-    set_error(hwnd, "");
     apply_bounds(hwnd, anchor);
     layout_children(hwnd);
     let len_edit = dlg(hwnd, ID_GEN_LEN);
@@ -204,7 +214,10 @@ fn ensure_window(s: &Surface) -> HWND {
     }
     st.hwnd.set(hwnd);
 
-    let fonts = s.fonts.borrow();
+    let (body_font, small_font) = {
+        let fonts = s.fonts.borrow();
+        (fonts.body, fonts.small)
+    };
     let label = make(
         hwnd,
         "STATIC",
@@ -214,7 +227,7 @@ fn ensure_window(s: &Surface) -> HWND {
         ID_GEN_LEN_LABEL,
     );
     Style::PanelLabel.apply(label);
-    set_font(label, fonts.body);
+    set_font(label, body_font);
 
     let len_edit = make(
         hwnd,
@@ -225,7 +238,7 @@ fn ensure_window(s: &Surface) -> HWND {
         ID_GEN_LEN,
     );
     Style::Field.apply(len_edit);
-    set_font(len_edit, fonts.body);
+    set_font(len_edit, body_font);
     unsafe { SendMessageW(len_edit, EM_SETLIMITTEXT, 3, 0) };
 
     for (id, text) in CHECKBOXES {
@@ -238,7 +251,7 @@ fn ensure_window(s: &Surface) -> HWND {
             id,
         );
         Style::PanelLabel.apply(cb);
-        set_font(cb, fonts.body);
+        set_font(cb, body_font);
     }
 
     let err = make(
@@ -249,9 +262,8 @@ fn ensure_window(s: &Surface) -> HWND {
         0,
         ID_GEN_ERROR,
     );
-    Style::Error.apply(err);
-    set_font(err, fonts.small);
-    drop(fonts);
+    Style::PanelError.apply(err);
+    set_font(err, small_font);
 
     hwnd
 }
@@ -300,7 +312,8 @@ fn desired_height(hwnd: HWND, dpi: i32) -> i32 {
     let err = dlg(hwnd, ID_GEN_ERROR);
     let inner_w = d(POPUP_W) - pad * 2;
     let err_h = if !err.is_null() {
-        text_height(err, inner_w, app().main.fonts.borrow().small)
+        let small_font = app().main.fonts.borrow().small;
+        text_height(err, inner_w, small_font)
     } else {
         0
     };
@@ -411,7 +424,8 @@ fn layout_children(hwnd: HWND) {
 
     let err = dlg(hwnd, ID_GEN_ERROR);
     if !err.is_null() {
-        let h = text_height(err, inner_w, app().main.fonts.borrow().small);
+        let small_font = app().main.fonts.borrow().small;
+        let h = text_height(err, inner_w, small_font);
         if h > 0 {
             place(err, pad, y + d(8), inner_w, h);
         } else {
@@ -660,6 +674,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 0
             }
             WM_COMMAND => {
+                if !st.open.get() {
+                    return 0;
+                }
                 let id = loword(w) as i32;
                 let code = hiword(w);
                 match (id, code) {
@@ -720,7 +737,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let style = Style::of(l as HWND);
                 SetTextColor(
                     dc,
-                    if style == Style::Error {
+                    if matches!(style, Style::Error | Style::PanelError) {
                         theme.danger
                     } else {
                         theme.text

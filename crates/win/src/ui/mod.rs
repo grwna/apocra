@@ -1,5 +1,6 @@
-//! The Win32 front end. All windows live on one thread with one message loop;
-//! the only other thread runs the slow key derivation at unlock.
+//! The Win32 front end. All windows live on the main thread with one message
+//! loop; unlock key derivation runs on a dedicated worker thread, and the debug
+//! log writer and console-close handler run on their own threads.
 
 mod app;
 mod clipboard;

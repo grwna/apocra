@@ -352,12 +352,13 @@ impl Surface {
     pub fn set_message(&self, text: &str, error: bool) {
         let h = self.child(ID_ERROR);
         if !h.is_null() {
-            let style = if error {
-                Style::Error
-            } else if matches!(
+            let on_panel = matches!(
                 self.page.get(),
                 Page::Setup
                     | Page::Unlock
+                    | Page::AddProfile { .. }
+                    | Page::RemoveProfile
+                    | Page::DeleteProfile
                     | Page::Edit(_)
                     | Page::EditSecret(_)
                     | Page::ChangeMaster
@@ -365,10 +366,12 @@ impl Surface {
                     | Page::PendingPassword
                     | Page::Import
                     | Page::Invalid { .. }
-            ) {
-                Style::PanelMuted
-            } else {
-                Style::Muted
+            );
+            let style = match (error, on_panel) {
+                (true, true) => Style::PanelError,
+                (true, false) => Style::Error,
+                (false, true) => Style::PanelMuted,
+                (false, false) => Style::Muted,
             };
             style.apply(h);
             set_text(h, text);
@@ -492,7 +495,7 @@ impl Surface {
             Style::PanelLabel,
         );
         self.field(ID_CONFIRM, "", true);
-        self.label(ID_ERROR, "", Style::Error);
+        self.label(ID_ERROR, "", Style::PanelError);
         self.button(ID_OK, "Create profile", Style::Primary);
         if !first_run {
             self.button(ID_BACK, "Cancel", Style::Outline);
@@ -514,7 +517,7 @@ impl Surface {
             ProfileStatus::Ready | ProfileStatus::Failed(_) => None,
         };
         if let Some(message) = cannot_unlock {
-            self.label(ID_ERROR, message, Style::Error);
+            self.label(ID_ERROR, message, Style::PanelError);
         } else {
             self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
             self.field(ID_MASTER, "Master password", true);
@@ -522,7 +525,7 @@ impl Surface {
                 ProfileStatus::Failed(message) => message.as_str(),
                 _ => "",
             };
-            self.label(ID_ERROR, message, Style::Error);
+            self.label(ID_ERROR, message, Style::PanelError);
             self.button(ID_OK, "Unlock", Style::Primary);
         }
         if self.is_popup() {
@@ -591,6 +594,7 @@ impl Surface {
                 usize::MAX,
                 scale(FIELD_HEIGHT - 2, dpi) as isize,
             );
+            SendMessageW(combo, CB_SETITEMHEIGHT, 0, scale(36, dpi) as isize);
         }
     }
 
@@ -627,7 +631,7 @@ impl Surface {
                     Style::PanelLabel,
                 );
                 self.profile_name_field("");
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, BTN_REMOVE_PROFILE, Style::Danger);
                 self.button(ID_BACK, "Cancel", Style::Outline);
             }
@@ -649,7 +653,7 @@ impl Surface {
                 );
                 self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
                 self.field(ID_CURRENT, "", true);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, BTN_DELETE_PROFILE, Style::Danger);
                 self.button(ID_BACK, "Cancel", Style::Outline);
             }
@@ -664,7 +668,7 @@ impl Surface {
                     Style::PanelLabel,
                 );
                 self.field(ID_CONFIRM, "", true);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, "Create vault", Style::Primary);
             }
             Page::Unlock if profile_status.is_some() => {
@@ -676,7 +680,7 @@ impl Surface {
                 self.label(ID_TITLE, "Apocra is locked", Style::Title);
                 self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
                 self.field(ID_MASTER, "Master password", true);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, "Unlock", Style::Primary);
                 if self.is_popup() {
                     self.button(ID_OPEN, "Open window", Style::Outline);
@@ -821,7 +825,7 @@ impl Surface {
                     Style::PanelMuted,
                 );
                 self.label(ID_STATUS, "", Style::Small);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, "Save", Style::Primary);
                 self.button(ID_BACK, "Cancel", Style::Outline);
                 let open_existing = self.button(ID_OPEN_EXISTING, "Open existing", Style::Tonal);
@@ -852,7 +856,7 @@ impl Surface {
                 self.label(ID_HINT, hint, Style::PanelMuted);
                 self.label(ID_LABEL_BASE, &summary, Style::PanelStrong);
                 self.label(ID_STATUS, "", Style::Small);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_PENDING_SAVE, "Save", Style::Primary);
                 self.button(ID_COPY_NEW, "Copy", Style::Outline);
                 self.button(ID_PENDING_DISCARD, "Discard", Style::Danger);
@@ -937,7 +941,7 @@ impl Surface {
                      typing a new value.",
                     Style::PanelMuted,
                 );
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, "Save", Style::Primary);
                 self.button(ID_BACK, "Cancel", Style::Outline);
                 self.required_label(ID_REQUIRED_NOTE, "* required fields");
@@ -976,7 +980,7 @@ impl Surface {
                 self.field(ID_TAG_NAME, "1–32 characters", false);
                 self.button(ID_TAG_SAVE, "Add", Style::Primary);
                 self.button(ID_TAG_DELETE, "Delete", Style::Danger);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_BACK, "Back", Style::Outline);
                 populate_tags_list(self);
             }
@@ -1217,7 +1221,7 @@ impl Surface {
                 app().theme.borrow().style_control(lb, "DarkMode_Explorer");
 
                 self.label(ID_IMPORT_DETAIL, "", Style::PanelLabel);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_IMPORT_CHOOSE, BTN_CHOOSE_FILE, Style::Primary);
                 self.button(ID_IMPORT_CONFIRM, BTN_IMPORT, Style::Primary);
                 self.button(ID_IMPORT_DELETE, BTN_DELETE_FILE, Style::Danger);
@@ -1237,7 +1241,7 @@ impl Surface {
                     Style::PanelLabel,
                 );
                 self.field(ID_CONFIRM, "", true);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 self.button(ID_OK, "Change password", Style::Primary);
                 self.button(ID_BACK, "Cancel", Style::Outline);
             }
@@ -1270,7 +1274,7 @@ impl Surface {
                     );
                 }
                 self.label(ID_HINT, &path, Style::PanelMono);
-                self.label(ID_ERROR, "", Style::Error);
+                self.label(ID_ERROR, "", Style::PanelError);
                 if !newer {
                     self.button(ID_START_FRESH, "Start fresh", Style::Primary);
                 }
@@ -1969,7 +1973,8 @@ impl Surface {
         });
 
         let back_h = d(BUTTON_HEIGHT);
-        let err_h = text_height(self.child(ID_ERROR), inner_w, self.font(Style::Error)).max(d(18));
+        let err_h =
+            text_height(self.child(ID_ERROR), inner_w, self.font(Style::PanelError)).max(d(18));
         let row_h = d(FIELD_HEIGHT);
         let lbl_h = d(18);
         let search_h = d(FIELD_HEIGHT);
@@ -2290,6 +2295,7 @@ impl Surface {
                             usize::MAX,
                             d(FIELD_HEIGHT - 2) as isize,
                         );
+                        SendMessageW(c, CB_SETITEMHEIGHT, 0, d(36) as isize);
                     }
                 }
                 let (ry, rx) =
@@ -3432,28 +3438,31 @@ pub fn populate_tags_list(s: &Surface) {
     } else {
         normalise(&get_text(search))
     };
-    let mut ids = Vec::new();
-    let mut sel_idx: Option<usize> = None;
-    {
+    let entries: Vec<(String, apocra::TagId)> = {
         let ctrl = app().ctrl.borrow();
         let accounts = ctrl.accounts();
         let secrets = ctrl.secrets();
-        for tag in ctrl.tags() {
-            if !needle.is_empty() && !normalise(&tag.name).contains(&needle) {
-                continue;
-            }
-            let count = accounts.iter().filter(|a| a.tags.contains(&tag.id)).count()
-                + secrets
-                    .iter()
-                    .filter(|sec| sec.tags.contains(&tag.id))
-                    .count();
-            let line = format!("{} ({count})", tag.name.as_str());
-            unsafe { SendMessageW(lb, LB_ADDSTRING, 0, wide(&line).as_ptr() as isize) };
-            if selected == Some(tag.id) {
-                sel_idx = Some(ids.len());
-            }
-            ids.push(tag.id);
+        ctrl.tags()
+            .iter()
+            .filter(|tag| needle.is_empty() || normalise(&tag.name).contains(&needle))
+            .map(|tag| {
+                let count = accounts.iter().filter(|a| a.tags.contains(&tag.id)).count()
+                    + secrets
+                        .iter()
+                        .filter(|sec| sec.tags.contains(&tag.id))
+                        .count();
+                (format!("{} ({count})", tag.name.as_str()), tag.id)
+            })
+            .collect()
+    };
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut sel_idx: Option<usize> = None;
+    for (line, id) in entries {
+        unsafe { SendMessageW(lb, LB_ADDSTRING, 0, wide(&line).as_ptr() as isize) };
+        if selected == Some(id) {
+            sel_idx = Some(ids.len());
         }
+        ids.push(id);
     }
     *s.tag_ids.borrow_mut() = ids;
     if let Some(idx) = sel_idx {
@@ -3794,121 +3803,146 @@ fn sync_import_ui(s: &Surface) {
         SendMessageW(lb, LB_ADDSTRING, 0, wide(line).as_ptr() as isize);
     };
 
-    match &*s.import_state.borrow() {
-        ImportPhase::Idle => {
-            show(lb, false);
-            show(choose, true);
-            show(confirm, false);
-            show(del, false);
-            show(keep, false);
-            set_text(detail, "");
-            Style::Error.apply(err);
-            set_text(err, "");
-            set_text(back, "Cancel");
-        }
-        ImportPhase::Problems { total, lines } => {
-            show(lb, true);
-            show(choose, true);
-            show(confirm, false);
-            show(del, false);
-            show(keep, false);
-            set_text(
-                detail,
-                &format!("Found {total} problem(s). Nothing was imported."),
-            );
-            Style::Error.apply(err);
-            if *total > lines.len() {
-                set_text(
-                    err,
-                    &format!("Showing first {} of {total} problems.", lines.len()),
-                );
-            } else {
-                set_text(err, "Fix the file and choose it again.");
-            }
-            for line in lines {
-                add_line(line);
-            }
-            set_text(back, "Cancel");
-        }
-        ImportPhase::Preview { plan, .. } => {
-            let show_list = !plan.skipped.is_empty();
-            show(lb, show_list);
-            show(choose, false);
-            show(confirm, plan.to_add > 0);
-            show(del, false);
-            show(keep, false);
-            let add_word = if plan.to_add == 1 {
-                "account"
-            } else {
-                "accounts"
-            };
-            let skip_msg = if plan.skipped.is_empty() {
-                "skip 0 that already exist".to_owned()
-            } else {
-                format!("skip {} that already exist", plan.skipped.len())
-            };
-            set_text(
-                detail,
-                &format!("Add {} {add_word}, {skip_msg}.", plan.to_add),
-            );
-            Style::PanelMuted.apply(err);
-            if plan.to_add == 0 {
-                set_text(err, "Every row in this file already exists in the vault.");
-            } else {
-                set_text(err, "");
-            }
-            for skipped in &plan.skipped {
-                let ident = if !skipped.email.is_empty() {
-                    skipped.email.as_str()
-                } else if !skipped.username.is_empty() {
-                    skipped.username.as_str()
-                } else {
-                    "(no email or username)"
-                };
-                add_line(&format!("{} — {ident}", skipped.platform.as_str()));
-            }
-            set_text(back, "Cancel");
-        }
-        ImportPhase::Done {
-            added,
-            skipped,
-            deleted,
-            ..
-        } => {
-            show(lb, false);
-            show(choose, false);
-            show(confirm, false);
-            let offer_delete = deleted.is_none();
-            show(del, offer_delete);
-            show(keep, offer_delete);
-            let add_word = if *added == 1 { "account" } else { "accounts" };
-            set_text(
-                detail,
-                &format!("Imported {added} {add_word}, skipped {skipped}."),
-            );
-            match deleted {
-                None => {
-                    Style::PanelMuted.apply(err);
-                    set_text(
-                        err,
-                        "Delete the CSV file? Deleting does not securely erase it, \
-                         and synced folders may keep copies.",
-                    );
-                    set_text(back, "Close");
-                }
-                Some(true) => {
-                    Style::PanelMuted.apply(err);
-                    set_text(err, "The CSV file was deleted.");
-                    set_text(back, "Done");
-                }
-                Some(false) => {
-                    Style::Error.apply(err);
-                    set_text(err, "Could not delete the CSV file.");
-                    set_text(back, "Done");
-                }
-            }
-        }
+    struct ImportUi {
+        show_lb: bool,
+        show_choose: bool,
+        show_confirm: bool,
+        show_del: bool,
+        show_keep: bool,
+        detail: String,
+        err_style: Style,
+        err_text: String,
+        back_text: &'static str,
+        lines: Vec<String>,
     }
+
+    let ui = {
+        match &*s.import_state.borrow() {
+            ImportPhase::Idle => ImportUi {
+                show_lb: false,
+                show_choose: true,
+                show_confirm: false,
+                show_del: false,
+                show_keep: false,
+                detail: String::new(),
+                err_style: Style::PanelError,
+                err_text: String::new(),
+                back_text: "Cancel",
+                lines: Vec::new(),
+            },
+            ImportPhase::Problems { total, lines } => ImportUi {
+                show_lb: true,
+                show_choose: true,
+                show_confirm: false,
+                show_del: false,
+                show_keep: false,
+                detail: format!("Found {total} problem(s). Nothing was imported."),
+                err_style: Style::PanelError,
+                err_text: if *total > lines.len() {
+                    format!("Showing first {} of {total} problems.", lines.len())
+                } else {
+                    "Fix the file and choose it again.".to_owned()
+                },
+                back_text: "Cancel",
+                lines: lines.clone(),
+            },
+            ImportPhase::Preview { plan, .. } => {
+                let add_word = if plan.to_add == 1 {
+                    "account"
+                } else {
+                    "accounts"
+                };
+                let skip_msg = if plan.skipped.is_empty() {
+                    "skip 0 that already exist".to_owned()
+                } else {
+                    format!("skip {} that already exist", plan.skipped.len())
+                };
+                let lines = plan
+                    .skipped
+                    .iter()
+                    .map(|skipped| {
+                        let ident = if !skipped.email.is_empty() {
+                            skipped.email.as_str()
+                        } else if !skipped.username.is_empty() {
+                            skipped.username.as_str()
+                        } else {
+                            "(no email or username)"
+                        };
+                        format!("{} — {ident}", skipped.platform.as_str())
+                    })
+                    .collect();
+                ImportUi {
+                    show_lb: !plan.skipped.is_empty(),
+                    show_choose: false,
+                    show_confirm: plan.to_add > 0,
+                    show_del: false,
+                    show_keep: false,
+                    detail: format!("Add {} {add_word}, {skip_msg}.", plan.to_add),
+                    err_style: Style::PanelMuted,
+                    err_text: if plan.to_add == 0 {
+                        "Every row in this file already exists in the vault.".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    back_text: "Cancel",
+                    lines,
+                }
+            }
+            ImportPhase::Done {
+                added,
+                skipped,
+                deleted,
+                ..
+            } => {
+                let offer_delete = deleted.is_none();
+                let add_word = if *added == 1 { "account" } else { "accounts" };
+                let (err_style, err_text, back_text) = match deleted {
+                    None => (
+                        Style::PanelMuted,
+                        "Delete the CSV file? Deleting does not securely erase it, \
+                         and synced folders may keep copies."
+                            .to_owned(),
+                        "Close",
+                    ),
+                    Some(true) => (
+                        Style::PanelMuted,
+                        "The CSV file was deleted.".to_owned(),
+                        "Done",
+                    ),
+                    Some(false) => (
+                        Style::PanelError,
+                        "Could not delete the CSV file.".to_owned(),
+                        "Done",
+                    ),
+                };
+                ImportUi {
+                    show_lb: false,
+                    show_choose: false,
+                    show_confirm: false,
+                    show_del: offer_delete,
+                    show_keep: offer_delete,
+                    detail: format!("Imported {added} {add_word}, skipped {skipped}."),
+                    err_style,
+                    err_text,
+                    back_text,
+                    lines: Vec::new(),
+                }
+            }
+        }
+    };
+
+    show(lb, ui.show_lb);
+    show(choose, ui.show_choose);
+    show(confirm, ui.show_confirm);
+    show(del, ui.show_del);
+    show(keep, ui.show_keep);
+    set_text(detail, &ui.detail);
+    ui.err_style.apply(err);
+    set_text(err, &ui.err_text);
+    for line in &ui.lines {
+        add_line(line);
+    }
+    set_text(back, ui.back_text);
     s.layout();
     invalidate(s.page_hwnd());
 }
@@ -3992,7 +4026,8 @@ fn choose_import_file(s: &Surface) {
             focus(s.child(ID_IMPORT_CHOOSE));
         }
         Ok(rows) => {
-            let plan = match app().ctrl.borrow().plan_import(&rows) {
+            let planned = app().ctrl.borrow().plan_import(&rows);
+            let plan = match planned {
                 Ok(plan) => plan,
                 Err(msg) => {
                     *s.import_state.borrow_mut() = ImportPhase::Idle;

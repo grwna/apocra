@@ -76,7 +76,7 @@ pub fn register() {
     let class = wide(CLASS);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
+        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -162,6 +162,25 @@ pub fn on_button(s: &Surface, kind: FilterKind, anchor: HWND) {
     open(s, kind, anchor);
 }
 
+fn apply_fonts(s: &Surface, hwnd: HWND) {
+    let body_font = s.fonts.borrow().body;
+    let search = dlg(hwnd, ID_FILTER_POPUP_SEARCH);
+    if !search.is_null() {
+        set_font(search, body_font);
+    }
+    let list = dlg(hwnd, ID_FILTER_POPUP_LIST);
+    if !list.is_null() {
+        set_font(list, body_font);
+    }
+}
+
+pub(super) fn refresh_fonts(s: &Surface) {
+    let hwnd = app().filter_popup.hwnd.get();
+    if !hwnd.is_null() {
+        apply_fonts(s, hwnd);
+    }
+}
+
 fn open(s: &Surface, kind: FilterKind, anchor: HWND) {
     let st = &app().filter_popup;
     st.last_inactive_close.set(None);
@@ -172,6 +191,7 @@ fn open(s: &Surface, kind: FilterKind, anchor: HWND) {
         st.open_kind.set(None);
         return;
     }
+    apply_fonts(s, hwnd);
     let search = dlg(hwnd, ID_FILTER_POPUP_SEARCH);
     if !search.is_null() {
         st.suppress_search.set(true);
@@ -626,7 +646,7 @@ unsafe extern "system" fn list_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     let st = &app().filter_popup;
-    if msg == WM_LBUTTONDOWN && app().must_defer() {
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && app().must_defer() {
         unsafe { PostMessageW(hwnd, msg, w, l) };
         return 0;
     }
@@ -644,7 +664,7 @@ unsafe extern "system" fn list_subclass_proc(
             }
             1
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let res = unsafe { SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, l) } as usize;
             if hiword(res) == 0 {
                 let index = loword(res) as usize;

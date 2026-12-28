@@ -521,34 +521,43 @@ impl Theme {
 
     /// Applies the matching system chrome to a control or window.
     pub fn style_control(&self, hwnd: HWND, class_theme: &str) {
-        let use_dark = self.dark && !self.high_contrast;
-        let name = if use_dark {
-            wide(class_theme)
-        } else {
-            wide("")
-        };
-        unsafe { SetWindowTheme(hwnd, if use_dark { name.as_ptr() } else { null() }, null()) };
+        style_control_dark(hwnd, class_theme, self.dark && !self.high_contrast);
     }
 
     pub fn style_titlebar(&self, hwnd: HWND) {
-        let on = i32::from(self.dark && !self.high_contrast);
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                (&raw const on).cast(),
-                4,
-            );
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        style_titlebar_dark(hwnd, self.dark && !self.high_contrast);
+    }
+}
+
+/// Applies the matching system chrome to a control without holding a `Theme` borrow.
+pub fn style_control_dark(hwnd: HWND, class_theme: &str, use_dark: bool) {
+    let name = if use_dark {
+        wide(class_theme)
+    } else {
+        wide("")
+    };
+    unsafe { SetWindowTheme(hwnd, if use_dark { name.as_ptr() } else { null() }, null()) };
+}
+
+/// Updates a window's immersive dark title bar attribute without holding a `Theme` borrow.
+pub fn style_titlebar_dark(hwnd: HWND, use_dark: bool) {
+    let on = i32::from(use_dark);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const on).cast(),
+            4,
+        );
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -619,6 +628,7 @@ pub enum Style {
     Mono,
     PanelMono,
     RequiredLabel,
+    PanelError,
 }
 
 impl Style {
@@ -652,6 +662,7 @@ impl Style {
             26 => Style::Mono,
             27 => Style::PanelMono,
             28 => Style::RequiredLabel,
+            29 => Style::PanelError,
             _ => Style::Body,
         }
     }
@@ -669,6 +680,7 @@ impl Style {
                 | Style::PanelSmall
                 | Style::PanelMono
                 | Style::RequiredLabel
+                | Style::PanelError
         )
     }
 
@@ -817,6 +829,7 @@ impl Fonts {
             | Style::PanelLabel
             | Style::RequiredLabel
             | Style::Error
+            | Style::PanelError
             | Style::Field
             | Style::NavItem
             | Style::Segment
