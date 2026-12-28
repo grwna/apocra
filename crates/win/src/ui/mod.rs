@@ -18,6 +18,7 @@ mod profiles;
 mod startup;
 mod suggest;
 mod tray;
+mod update;
 
 pub fn run() {
     app::run();

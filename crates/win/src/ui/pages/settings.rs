@@ -5,7 +5,8 @@ use super::{
     ID_CLOSE_QUIT, ID_CLOSE_TRAY, ID_COMPACT, ID_ERROR, ID_IMPORT_CSV, ID_LABEL_BASE,
     ID_NAV_APPEARANCE, ID_NAV_GENERAL, ID_NAV_PROFILE, ID_NAV_SECURITY, ID_OS_LOCK,
     ID_PROFILE_DELETE, ID_PROFILE_NAME, ID_PROFILE_RENAME, ID_QUIT, ID_STARTUP, ID_STARTUP_LINK,
-    ID_THEME_DARK, ID_THEME_LIGHT, ID_THEME_SYSTEM, ID_TITLE, TOGGLE_WIDTH, focus, set_checked,
+    ID_THEME_DARK, ID_THEME_LIGHT, ID_THEME_SYSTEM, ID_TITLE, ID_UPDATE_CHECK_NOW,
+    ID_UPDATE_TOGGLE, TOGGLE_WIDTH, focus, set_checked,
 };
 use crate::ui::app::{Page, SettingsSection, Surface, app};
 use crate::ui::kit::*;
@@ -126,6 +127,16 @@ impl Surface {
                     Style::PanelMuted,
                 );
                 self.button(ID_IMPORT_CSV, BTN_IMPORT_CSV, Style::Tonal);
+
+                let update_on = app().ctrl.borrow().update_check_enabled();
+                self.label(ID_LABEL_BASE + 8, "Check for updates", Style::PanelLabel);
+                self.label(
+                    ID_LABEL_BASE + 9,
+                    "Check GitHub on launch.",
+                    Style::PanelMuted,
+                );
+                self.toggle(ID_UPDATE_TOGGLE, "Check for updates", update_on);
+                self.button(ID_UPDATE_CHECK_NOW, "Check now", Style::Outline);
 
                 self.label(ID_LABEL_BASE + 4, "Quit Apocra", Style::PanelLabel);
                 self.label(
@@ -253,7 +264,7 @@ impl Surface {
         let has_link = !link.is_null() && shown(link);
         let after_startup = 1 + usize::from(has_startup) + usize::from(has_link);
         let rows: usize = match section {
-            SettingsSection::General => after_startup + 2,
+            SettingsSection::General => after_startup + 3,
             SettingsSection::Security => 5,
             SettingsSection::Appearance => 2,
             SettingsSection::Profile => 3,
@@ -367,10 +378,29 @@ impl Surface {
                     d(BUTTON_HEIGHT),
                 );
 
+                let check_btn = self.child(ID_UPDATE_CHECK_NOW);
+                let cw = self.button_width(check_btn);
+                let tw = d(TOGGLE_WIDTH);
+                let gap = d(12);
+                let (ry, rx) = place_row_text(
+                    after_startup + 1,
+                    ID_LABEL_BASE + 8,
+                    ID_LABEL_BASE + 9,
+                    tw + gap + cw,
+                );
+                self.place_toggle(ID_UPDATE_TOGGLE, rx, ry, row_h);
+                place(
+                    check_btn,
+                    rx + tw + gap,
+                    ry + (row_h - d(BUTTON_HEIGHT)) / 2,
+                    cw,
+                    d(BUTTON_HEIGHT),
+                );
+
                 let quit = self.child(ID_QUIT);
                 let qw = self.button_width(quit).max(d(120));
                 let (ry, rx) =
-                    place_row_text(after_startup + 1, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
+                    place_row_text(after_startup + 2, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
                 place(
                     quit,
                     rx,
@@ -590,6 +620,17 @@ pub(super) fn toggle_compact(s: &Surface) {
         Ok(false) => {}
         Err(message) => s.set_message(&message, true),
     }
+}
+
+pub(super) fn toggle_update_check(s: &Surface) {
+    let on = !app().ctrl.borrow().update_check_enabled();
+    app().ctrl.borrow_mut().set_update_check_enabled(on);
+    set_checked(s.child(ID_UPDATE_TOGGLE), on);
+}
+
+pub(super) fn check_updates_now(s: &Surface) {
+    s.set_message("Checking…", false);
+    app().begin_update_check(true);
 }
 
 fn startup_hint(disabled: bool) -> &'static str {

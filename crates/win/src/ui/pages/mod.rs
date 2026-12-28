@@ -141,6 +141,14 @@ pub const ID_PENDING_DISCARD: i32 = 226;
 pub const ID_REQUIRED_NOTE: i32 = 230;
 pub const ID_TAGS_SEARCH: i32 = 233;
 
+// Update checker IDs (245-255).
+pub const ID_UPDATE_TOGGLE: i32 = 245;
+pub const ID_UPDATE_CHECK_NOW: i32 = 246;
+pub const ID_UPDATE_STATUS: i32 = 247;
+pub const ID_UPDATE_NOW: i32 = 248;
+pub const ID_UPDATE_SKIP: i32 = 249;
+pub const ID_UPDATE_LATER: i32 = 250;
+
 /// Secret inputs, wiped when their page goes away.
 const SECRET_FIELDS: [i32; 5] = [ID_MASTER, ID_CONFIRM, ID_CURRENT, ID_PASS, ID_SECRET_VALUE];
 
@@ -723,8 +731,14 @@ pub fn on_click(s: &'static Surface, id: i32) {
         return;
     }
     // WM_APP_CLICK is posted asynchronously; ignore stale clicks from a page
-    // that has already been torn down.
-    if id < list::ROW_BASE && id != ID_OK && id != ID_BACK && s.child(id).is_null() {
+    // that has already been torn down. Banner buttons live outside page_hwnd.
+    let is_banner_btn = matches!(id, ID_UPDATE_NOW | ID_UPDATE_SKIP | ID_UPDATE_LATER);
+    if id < list::ROW_BASE
+        && id != ID_OK
+        && id != ID_BACK
+        && !is_banner_btn
+        && s.child(id).is_null()
+    {
         return;
     }
     if id < list::ROW_BASE {
@@ -858,6 +872,11 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_STARTUP => settings::toggle_startup(s),
         ID_STARTUP_LINK => settings::open_startup_settings(s),
         ID_COMPACT => settings::toggle_compact(s),
+        ID_UPDATE_TOGGLE => settings::toggle_update_check(s),
+        ID_UPDATE_CHECK_NOW => settings::check_updates_now(s),
+        ID_UPDATE_NOW => app().begin_update_apply(),
+        ID_UPDATE_SKIP => app().skip_pending_update(),
+        ID_UPDATE_LATER => app().remind_update_later(),
         ID_LOCK => app().lock(),
         ID_OPEN => {
             app().hide_popup();
@@ -956,6 +975,11 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_COPY_CURRENT => "Copy current password",
         ID_PENDING_SAVE => "Save",
         ID_PENDING_DISCARD => "Discard",
+        ID_UPDATE_TOGGLE => "Check for updates",
+        ID_UPDATE_CHECK_NOW => "Check now",
+        ID_UPDATE_NOW => "Update",
+        ID_UPDATE_SKIP => "Skip this version",
+        ID_UPDATE_LATER => "Remind me later",
         _ => BTN_UNKNOWN,
     }
 }
