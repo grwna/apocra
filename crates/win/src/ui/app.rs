@@ -450,10 +450,13 @@ impl Surface {
             )
         };
         if !container.is_null() {
-            app()
-                .theme
-                .borrow()
-                .style_control(container, "DarkMode_Explorer");
+            let dark = {
+                let t = app().theme.borrow();
+                t.dark && !t.high_contrast
+            };
+            if dark {
+                style_control_dark(container, "DarkMode_Explorer", true);
+            }
         }
         container
     }
@@ -2258,18 +2261,6 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
     let cancel_w = d(96);
     let btn_gap = d(8);
 
-    let cancel_btn = make(
-        modal,
-        "BUTTON",
-        "Cancel",
-        BS_OWNERDRAW as u32 | WS_TABSTOP,
-        0,
-        IDCANCEL,
-    );
-    Style::Outline.apply(cancel_btn);
-    set_font(cancel_btn, button_font);
-    place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
-
     let del_btn = make(
         modal,
         "BUTTON",
@@ -2287,6 +2278,18 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         del_w,
         btn_h,
     );
+
+    let cancel_btn = make(
+        modal,
+        "BUTTON",
+        "Cancel",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        IDCANCEL,
+    );
+    Style::Outline.apply(cancel_btn);
+    set_font(cancel_btn, button_font);
+    place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
 
     unsafe {
         EnableWindow(owner, 0);
@@ -2430,9 +2433,30 @@ unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     }
 }
 
+/// Returns `true` when screen coordinates `l` fall inside the main window's
+/// resize border so child containers return `HTTRANSPARENT` and let
+/// `ApocraWindow`'s `WM_NCHITTEST` handle side and bottom resizing.
+pub(super) fn on_resize_border(top_level: HWND, l: LPARAM) -> bool {
+    let Some(s) = surface_of(top_level) else {
+        return false;
+    };
+    if !s.is_main() || unsafe { IsZoomed(top_level) } != 0 {
+        return false;
+    }
+    let mut pt = POINT {
+        x: (l & 0xFFFF) as u16 as i16 as i32,
+        y: ((l >> 16) & 0xFFFF) as u16 as i16 as i32,
+    };
+    unsafe { ScreenToClient(top_level, &mut pt) };
+    let (w_c, h_c) = client_size(top_level);
+    let edge = scale(6, s.dpi.get());
+    pt.x < edge || pt.x >= w_c - edge || pt.y < edge || pt.y >= h_c - edge
+}
+
 unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetParent(hwnd) };
     match msg {
+        WM_NCHITTEST if on_resize_border(top_level, l) => HTTRANSPARENT as LRESULT,
         WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
             SendMessageW(top_level, msg, w, l)
         },
@@ -2468,6 +2492,7 @@ unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
 unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetParent(hwnd) };
     match msg {
+        WM_NCHITTEST if on_resize_border(top_level, l) => HTTRANSPARENT as LRESULT,
         WM_COMMAND | WM_DRAWITEM | WM_MEASUREITEM | WM_NOTIFY | WM_CTLCOLORSTATIC
         | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_VSCROLL | WM_MOUSEWHEEL => unsafe {
             SendMessageW(top_level, msg, w, l)
@@ -2832,6 +2857,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         suggest::on_kill_focus(s, id);
                     }
                     EN_SETFOCUS | EN_KILLFOCUS => invalidate(s.page_hwnd()),
+                    CBN_DROPDOWN
+                        if matches!(
+                            id,
+                            ID_PROFILE_PICKER
+                                | pages::ID_AUTOLOCK
+                                | pages::ID_CACHE
+                                | pages::ID_CLIPCLEAR
+                        ) =>
+                    {
+                        let dark = {
+                            let t = app.theme.borrow();
+                            t.dark && !t.high_contrast
+                        };
+                        if dark && l != 0 {
+                            style_control_dark(l as HWND, "DarkMode_CFD", true);
+                        }
+                    }
                     CBN_SELENDCANCEL if id == ID_PROFILE_PICKER => {
                         // Esc or a click away: close-up must not commit the highlight.
                         profiles::restore_picked(s);

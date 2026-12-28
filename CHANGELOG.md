@@ -6,6 +6,15 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- The main window can now be resized from its left, right, and bottom edges on
+  Windows 11, not just the top edge.
+- Left and Right arrow keys in confirmation dialogs now move focus in the
+  matching direction instead of reversed.
+- Switching to **Settings → Security** is now snappy instead of pausing briefly
+  while dropdown themes load.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

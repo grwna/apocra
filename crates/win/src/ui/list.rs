@@ -1044,6 +1044,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     match (msg, surface) {
+        (WM_NCHITTEST, _) if super::app::on_resize_border(top_level, l) => HTTRANSPARENT as LRESULT,
         (WM_CTLCOLORSTATIC, Some(s)) => {
             let control = l as HWND;
             let dc = w as HDC;
