@@ -63,6 +63,7 @@ const WM_APP_OS_LOCK: u32 = WM_APP + 9;
 const WM_APP_AFTER_LOCK: u32 = WM_APP + 10;
 const WM_APP_UPDATE_CHECK: u32 = WM_APP + 11;
 const WM_APP_UPDATE_DONE: u32 = WM_APP + 12;
+const WM_APP_THEME_COMBOS: u32 = WM_APP + 13;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -667,6 +668,19 @@ impl Surface {
                     null_mut(),
                     RDW_INVALIDATE | RDW_ALLCHILDREN,
                 );
+            }
+        }
+        if matches!(
+            page,
+            Page::Settings(SettingsSection::Security) | Page::Unlock | Page::Invalid { .. }
+        ) && cached_security.is_none()
+        {
+            let dark = {
+                let t = app().theme.borrow();
+                t.dark && !t.high_contrast
+            };
+            if dark {
+                unsafe { PostMessageW(self.hwnd(), WM_APP_THEME_COMBOS, 0, 0) };
             }
         }
     }
@@ -2760,7 +2774,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     params.rgrc[0].right -= fx;
                     params.rgrc[0].bottom -= fy;
                 }
-                0
+                WVR_REDRAW as LRESULT
             }
             WM_NCHITTEST if s.is_main() => {
                 let mut pt = POINT {
@@ -3015,6 +3029,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 0
             }
+            WM_APP_THEME_COMBOS => {
+                let dark = {
+                    let t = app.theme.borrow();
+                    t.dark && !t.high_contrast
+                };
+                let page_h = s.page_hwnd();
+                if dark && !page_h.is_null() {
+                    unsafe extern "system" fn theme_combo(child: HWND, _l: LPARAM) -> BOOL {
+                        if is_class(child, "combobox") {
+                            style_control_dark(child, "DarkMode_CFD", true);
+                            invalidate(child);
+                        }
+                        1
+                    }
+                    EnumChildWindows(page_h, Some(theme_combo), 0);
+                }
+                0
+            }
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST if s.is_main() => {
                 match os_events::event_of(msg, w) {
                     Some(event) => {
@@ -3163,6 +3195,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if s.page.get() == Page::Settings(SettingsSection::Security) {
                     let (_, _, w, h) = s.page_bounds();
                     s.security_size.set((w, h));
+                }
+                if visible(hwnd) {
+                    RedrawWindow(
+                        hwnd,
+                        null(),
+                        null_mut(),
+                        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
                 }
                 0
             }

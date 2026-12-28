@@ -1158,7 +1158,7 @@ pub fn register() {
     let class = wide(LIST_CLASS);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
+        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
