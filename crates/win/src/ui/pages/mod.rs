@@ -319,13 +319,13 @@ impl Surface {
             id,
         );
         set_font(h, self.font(Style::Body));
-        app().theme.borrow().style_control(h, "DarkMode_CFD");
         subclass_combo(h);
         h
     }
 
     pub(super) fn combo(&self, id: i32, presets: &[(u32, &str)], current: u32) {
         let h = self.dropdown_combo(id);
+        unsafe { SendMessageW(h, WM_SETREDRAW, 0, 0) };
         let add = |value: u32, text: &str| unsafe {
             let at = SendMessageW(h, CB_ADDSTRING, 0, wide(text).as_ptr() as isize);
             SendMessageW(h, CB_SETITEMDATA, at as usize, value as isize);
@@ -339,7 +339,10 @@ impl Surface {
             }
         }
         let selected = selected.unwrap_or_else(|| add(current, &custom_seconds_label(current)));
-        unsafe { SendMessageW(h, CB_SETCURSEL, selected as usize, 0) };
+        unsafe {
+            SendMessageW(h, CB_SETCURSEL, selected as usize, 0);
+            SendMessageW(h, WM_SETREDRAW, 1, 0);
+        }
     }
 
     pub(super) fn combo_value(&self, id: i32) -> u32 {
@@ -857,15 +860,15 @@ pub fn on_click(s: &'static Surface, id: i32) {
             s.goto(Page::AddProfile { replacing: false });
         }
         ID_PROFILE_REMOVE if !app().is_unlocking() => s.goto(Page::RemoveProfile),
-        ID_NAV_PROFILE => s.goto(Page::Settings(SettingsSection::Profile)),
+        ID_NAV_PROFILE => goto_settings(s, SettingsSection::Profile),
         ID_PROFILE_RENAME => profiles::rename(s),
         ID_PROFILE_DELETE => s.goto(Page::DeleteProfile),
         ID_TAG_SAVE => tags::save_tag(s),
         ID_TAG_DELETE => tags::delete_tag(s),
         ID_SETTINGS => s.goto(Page::Settings(SettingsSection::General)),
-        ID_NAV_GENERAL => s.goto(Page::Settings(SettingsSection::General)),
-        ID_NAV_SECURITY => s.goto(Page::Settings(SettingsSection::Security)),
-        ID_NAV_APPEARANCE => s.goto(Page::Settings(SettingsSection::Appearance)),
+        ID_NAV_GENERAL => goto_settings(s, SettingsSection::General),
+        ID_NAV_SECURITY => goto_settings(s, SettingsSection::Security),
+        ID_NAV_APPEARANCE => goto_settings(s, SettingsSection::Appearance),
         ID_CLOSE_TRAY => settings::update_close_action(s, CloseAction::Tray),
         ID_CLOSE_QUIT => settings::update_close_action(s, CloseAction::Quit),
         ID_THEME_SYSTEM => settings::update_theme(s, ThemeChoice::System),
@@ -895,6 +898,13 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_SHOW => s.show_toggle(),
         _ if id >= list::ROW_BASE => list_page::on_row_click(s, id),
         _ => {}
+    }
+}
+
+fn goto_settings(s: &Surface, section: SettingsSection) {
+    let target = Page::Settings(section);
+    if s.page.get() != target {
+        s.goto(target);
     }
 }
 
