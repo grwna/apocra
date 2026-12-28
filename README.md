@@ -3,7 +3,8 @@
 ![Apocra banner](assets/branding/banner-lean.jpg)
 
 A portable offline password manager for Windows. It ships as a single `.exe`
-with no installer, webview, separate runtime, or network access.
+with no installer, webview, or separate runtime. Vault data never leaves your
+machine (an optional GitHub update checker can be turned off in Settings).
 
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 ![Size](https://img.shields.io/badge/size-3.2%20MB%20single%20exe-6CC49B?style=flat-square)
@@ -49,16 +50,21 @@ with no installer, webview, separate runtime, or network access.
   copies an existing account's saved password without displaying it.
 - Invalid-vault handling at startup: corrupt, older, or newer vault files show
   an invalid-vault screen instead of exiting or overwriting data.
+- Built-in update checker: checks GitHub Releases on launch (on by default,
+  toggleable under **Settings → General**, silently skipped when offline) and
+  prompts with **Update** (downloads and verifies the SHA-256 checksum against
+  `SHA256SUMS.txt` before replacing `apocra.exe`), **Skip this version**, or
+  **Remind me later**.
 
 ## Quick start
 
-1. Download `apocra-v0.1.0-windows-x86_64.exe` and `SHA256SUMS` from
+1. Download `apocra-v0.1.0-windows-x86_64.exe` and `SHA256SUMS.txt` from
    [GitHub Releases](../../releases).
 2. Verify the download in PowerShell by comparing the printed hash to the value
-   in `SHA256SUMS`:
+   in `SHA256SUMS.txt`:
    ```powershell
    (Get-FileHash .\apocra-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
-   Get-Content .\SHA256SUMS
+   Get-Content .\SHA256SUMS.txt
    ```
 3. Run the executable directly; no installation is needed. *(The binary is
    currently unsigned, so Windows SmartScreen may warn on first launch.)*
