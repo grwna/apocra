@@ -52,7 +52,8 @@ Windows.*
 - An unknown command-line option is now an error. Before, a misspelt one such as
   `--data-dri` was ignored, and Apocra opened your real data.
 - With profiles, hiding the window or tray popup clears a master password typed
-  but not submitted, so the next person can't submit it.
+  but not submitted, so the next person can't submit it. Hiding now clears typed
+  master passwords in `--vault` mode as well.
 - A question or file dialog that is open when Apocra locks now closes and does
   nothing.
 
@@ -77,6 +78,12 @@ Windows.*
   longer hides it again immediately.
 - Rapidly double-clicking an item in a filter dropdown now toggles it instead of
   ignoring the second click.
+- Older Settings titles and descriptions no longer clip at the minimum 600 px
+  window width.
+- Opening the same vault or data folder through a path alias (junction, `subst`
+  drive, or short name) no longer starts a second Apocra process.
+- Rows with a malformed ID in a corrupted vault are now counted and reported in
+  the debug log instead of being skipped silently.
 
 ### Security
 

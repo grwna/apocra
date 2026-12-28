@@ -778,6 +778,7 @@ struct Unlocked {
     key: SecretBuf,
     accounts: Vec<Account>,
     secrets: Vec<SecretEntry>,
+    malformed_rows: usize,
     registry: TagRegistry,
     tags_sorted: Vec<Tag>,
     settings: Settings,
@@ -1472,8 +1473,9 @@ impl Vault {
         let key = key.key;
         let registry = self.load_tag_registry(&key)?;
         let known_ids: HashSet<TagId> = registry.entries.iter().map(|e| e.id).collect();
-        let accounts = self.load_accounts(&key, &known_ids)?;
-        let secrets = self.load_secrets(&key, &known_ids)?;
+        let (accounts, malformed_accounts) = self.load_accounts(&key, &known_ids)?;
+        let (secrets, malformed_secrets) = self.load_secrets(&key, &known_ids)?;
+        let malformed_rows = malformed_accounts + malformed_secrets;
         // Damaged settings fall back to the defaults, which are the safe ones.
         let settings = get_optional_meta(&self.conn, "settings")?
             .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
@@ -1491,10 +1493,16 @@ impl Vault {
             accounts: accounts.len(),
             damaged: accounts.iter().filter(|a| a.damaged).count(),
         });
+        if malformed_rows > 0 {
+            observe::emit(|| Event::MalformedRows {
+                count: malformed_rows,
+            });
+        }
         self.unlocked = Some(Unlocked {
             key,
             accounts,
             secrets,
+            malformed_rows,
             registry,
             tags_sorted,
             settings,
@@ -1751,7 +1759,7 @@ impl Vault {
         &self,
         key: &SecretBuf,
         known_tags: &HashSet<TagId>,
-    ) -> Result<Vec<SecretEntry>> {
+    ) -> Result<(Vec<SecretEntry>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, name, key, value, tags FROM secrets")?;
@@ -1765,9 +1773,11 @@ impl Vault {
             ))
         })?;
         let mut secrets = Vec::new();
+        let mut malformed = 0;
         for row in rows {
             let (id, name, secret_key, value, tags) = row?;
             let Some(id) = value_as_blob(id).and_then(|b| SecretId::try_from(b).ok()) else {
+                malformed += 1;
                 continue;
             };
             let name = value_as_blob(name);
@@ -1849,10 +1859,14 @@ impl Vault {
             secrets.push(entry);
         }
         sort_secrets(&mut secrets);
-        Ok(secrets)
+        Ok((secrets, malformed))
     }
 
-    fn load_accounts(&self, key: &SecretBuf, known_tags: &HashSet<TagId>) -> Result<Vec<Account>> {
+    fn load_accounts(
+        &self,
+        key: &SecretBuf,
+        known_tags: &HashSet<TagId>,
+    ) -> Result<(Vec<Account>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, platform, email, username, tags FROM accounts")?;
@@ -1866,9 +1880,11 @@ impl Vault {
             ))
         })?;
         let mut accounts = Vec::new();
+        let mut malformed = 0;
         for row in rows {
             let (id, platform, email, username, tags) = row?;
             let Some(id) = value_as_blob(id).and_then(|b| AccountId::try_from(b).ok()) else {
+                malformed += 1;
                 continue;
             };
             let platform = value_as_blob(platform);
@@ -1926,7 +1942,13 @@ impl Vault {
             accounts.push(account);
         }
         sort_accounts(&mut accounts);
-        Ok(accounts)
+        Ok((accounts, malformed))
+    }
+
+    /// Number of rows skipped during unlock because their id was not a 16-byte BLOB.
+    /// Returns `0` while locked.
+    pub fn malformed_row_count(&self) -> usize {
+        self.unlocked.as_ref().map_or(0, |u| u.malformed_rows)
     }
 
     /// Accounts sorted by platform, email and username, ignoring case.
@@ -5588,5 +5610,77 @@ mod tests {
         let mut v = t.create();
         let unknown: AccountId = [0xAB; 16];
         assert!(matches!(v.delete_account(&unknown), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn malformed_row_ids_are_counted_and_reported_without_blocking_valid_rows() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<Event>>>);
+        impl observe::Sink for Capture {
+            fn record(&self, event: &Event) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let capture = Capture::default();
+        let installed = observe::install(Box::new(capture.clone()));
+
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(v.malformed_row_count(), 0);
+        let acc_id = v
+            .add_account(AccountDraft {
+                platform: "example.com",
+                email: "a@example.com",
+                username: "alice",
+                password: Some(b"pw"),
+                tags: &[],
+            })
+            .unwrap();
+        let sec_id = v
+            .add_secret(SecretDraft {
+                name: "Token",
+                key: "api",
+                value: Some(b"secret"),
+                level: SecretLevel::Secret,
+                tags: &[],
+            })
+            .unwrap();
+        drop(v);
+
+        let conn = Connection::open(&t.path).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history) VALUES (X'010203', X'', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history) VALUES ('not-a-blob', X'', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history) VALUES (X'0405', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        assert_eq!(v.malformed_row_count(), 0);
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.malformed_row_count(), 3);
+        assert_eq!(v.accounts().len(), 1);
+        assert_eq!(v.accounts()[0].id, acc_id);
+        assert_eq!(v.secrets().len(), 1);
+        assert_eq!(v.secrets()[0].id, sec_id);
+        if installed {
+            let events = capture.0.lock().unwrap();
+            assert!(events.contains(&Event::MalformedRows { count: 3 }));
+        }
+        v.lock();
+        assert_eq!(v.malformed_row_count(), 0);
     }
 }

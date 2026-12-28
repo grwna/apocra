@@ -1029,12 +1029,9 @@ impl App {
         }
     }
 
-    /// On hiding, with profiles: someone else on this login could otherwise
-    /// open the window and press Enter on a master password left in it.
+    /// On hiding: someone else on this login could otherwise open the window
+    /// and press Enter on a master password left in it.
     fn wipe_typed_master(&self, s: &Surface) {
-        if self.single_vault.is_some() {
-            return;
-        }
         self.wipe_master_fields(s);
     }
 
@@ -2812,18 +2809,52 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Names an instance after a path: a vault under `--vault`, the data directory
-/// in profiles mode. Must stay as v0.1.0 computed it, so adoption can tell
-/// whether that version has the single vault open.
+/// Names an instance after a canonicalized path: a vault under `--vault`, the
+/// data directory in profiles mode.
 fn instance_tag(path: &Path) -> String {
-    format!("Apocra-{:016x}", hash_lowered(&path.to_string_lossy()))
+    format!("Apocra-{:016x}", hash_lowered(&canonical_path_key(path)))
 }
 
 fn profiles_tag(root: &Path) -> String {
     format!(
         "Apocra-profiles-{:016x}",
-        hash_lowered(&root.to_string_lossy())
+        hash_lowered(&canonical_path_key(root))
     )
+}
+
+/// Resolves junctions, symlinks, `subst` drives, and 8.3 short names where the
+/// path (or an existing ancestor) exists, normalizing ASCII case.
+fn canonical_path_key(path: &Path) -> String {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        let Some(name) = existing.file_name() else {
+            return path.to_string_lossy().to_ascii_lowercase();
+        };
+        tail.push(name);
+        match existing.parent() {
+            Some(parent) if parent != existing => existing = parent,
+            _ => return path.to_string_lossy().to_ascii_lowercase(),
+        }
+    }
+    let resolved = match std::fs::canonicalize(existing) {
+        Ok(mut base) => {
+            for component in tail.into_iter().rev() {
+                base.push(component);
+            }
+            base
+        }
+        Err(_) => path.to_path_buf(),
+    };
+    let text = resolved.to_string_lossy();
+    let normalized = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        text.into_owned()
+    };
+    normalized.to_ascii_lowercase()
 }
 
 fn hash_lowered(text: &str) -> u64 {

@@ -192,11 +192,13 @@ impl Surface {
 
     pub(super) fn build_invalid(&self, newer: bool) {
         let path = app().vault_path().display().to_string();
-        let profile = app()
-            .ctrl
-            .borrow()
-            .selected_profile()
-            .map(|p| p.name.clone());
+        let (has_profiles, profile) = {
+            let ctrl = app().ctrl.borrow();
+            (
+                ctrl.uses_profiles(),
+                ctrl.selected_profile().map(|p| p.name.clone()),
+            )
+        };
         // A profile's path is long and has nowhere to break.
         let path = match &profile {
             Some(_) => wrap_path(&path, PATH_LINE_CHARS),
@@ -211,6 +213,11 @@ impl Surface {
             },
             Style::Title,
         );
+        if has_profiles {
+            self.label(ID_LABEL_BASE + 1, "Profile", Style::PanelLabel);
+            let picker = self.dropdown_combo(ID_PROFILE_PICKER);
+            profiles::fill_picker(self, picker);
+        }
         if let Some(name) = &profile {
             self.label(
                 ID_LABEL_BASE,
@@ -377,57 +384,27 @@ impl Surface {
     }
 
     pub(super) fn layout_invalid(&self, w: i32, top: i32, body_h: i32, newer: bool) {
-        if !self.child(ID_LABEL_BASE).is_null() {
-            self.layout_auth(
-                w,
-                top,
-                body_h,
-                if newer {
-                    &[
-                        Slot::Text(ID_LABEL_BASE),
-                        Slot::Gap(8),
-                        Slot::Text(ID_HINT),
-                        Slot::Gap(12),
-                        Slot::Text(ID_ERROR),
-                        Slot::Gap(12),
-                        Slot::Buttons(&[ID_LEAVE]),
-                    ]
-                } else {
-                    &[
-                        Slot::Text(ID_LABEL_BASE),
-                        Slot::Gap(8),
-                        Slot::Text(ID_HINT),
-                        Slot::Gap(12),
-                        Slot::Text(ID_ERROR),
-                        Slot::Gap(12),
-                        Slot::Buttons(&[ID_START_FRESH, ID_LEAVE]),
-                    ]
-                },
-            );
-        } else {
-            self.layout_auth(
-                w,
-                top,
-                body_h,
-                if newer {
-                    &[
-                        Slot::Text(ID_HINT),
-                        Slot::Gap(12),
-                        Slot::Text(ID_ERROR),
-                        Slot::Gap(12),
-                        Slot::Buttons(&[ID_LEAVE]),
-                    ]
-                } else {
-                    &[
-                        Slot::Text(ID_HINT),
-                        Slot::Gap(12),
-                        Slot::Text(ID_ERROR),
-                        Slot::Gap(12),
-                        Slot::Buttons(&[ID_START_FRESH, ID_LEAVE]),
-                    ]
-                },
-            );
+        let mut slots = Vec::new();
+        if !self.child(ID_PROFILE_PICKER).is_null() {
+            slots.push(Slot::Text(ID_LABEL_BASE + 1));
+            slots.push(Slot::Gap(6));
+            slots.push(Slot::Combo(ID_PROFILE_PICKER));
+            slots.push(Slot::Gap(12));
         }
+        if !self.child(ID_LABEL_BASE).is_null() {
+            slots.push(Slot::Text(ID_LABEL_BASE));
+            slots.push(Slot::Gap(8));
+        }
+        slots.push(Slot::Text(ID_HINT));
+        slots.push(Slot::Gap(12));
+        slots.push(Slot::Text(ID_ERROR));
+        slots.push(Slot::Gap(12));
+        slots.push(Slot::Buttons(if newer {
+            &[ID_LEAVE]
+        } else {
+            &[ID_START_FRESH, ID_LEAVE]
+        }));
+        self.layout_auth(w, top, body_h, &slots);
     }
 
     fn layout_auth(&self, w: i32, top: i32, body_h: i32, slots: &[Slot]) {

@@ -96,16 +96,8 @@ impl Surface {
             }
             SettingsSection::General => {
                 let prefs = app().ctrl.borrow().ui_prefs();
-                self.label(
-                    ID_LABEL_BASE,
-                    "When I click the X button",
-                    Style::PanelLabel,
-                );
-                self.label(
-                    ID_LABEL_BASE + 1,
-                    "Choose whether closing the window hides to tray or exits.",
-                    Style::PanelMuted,
-                );
+                self.label(ID_LABEL_BASE, "Close button", Style::PanelLabel);
+                self.label(ID_LABEL_BASE + 1, "Hide or quit.", Style::PanelMuted);
                 self.radio_segment(
                     ID_CLOSE_TRAY,
                     "Minimize to tray",
@@ -130,7 +122,7 @@ impl Surface {
                 self.label(ID_LABEL_BASE + 2, "Import from CSV", Style::PanelLabel);
                 self.label(
                     ID_LABEL_BASE + 3,
-                    "Add accounts from a four-column CSV file.",
+                    "Add accounts from a CSV file.",
                     Style::PanelMuted,
                 );
                 self.button(ID_IMPORT_CSV, BTN_IMPORT_CSV, Style::Tonal);
@@ -138,7 +130,7 @@ impl Surface {
                 self.label(ID_LABEL_BASE + 4, "Quit Apocra", Style::PanelLabel);
                 self.label(
                     ID_LABEL_BASE + 5,
-                    "Clears the clipboard and closes the app.",
+                    "Clear clipboard and exit.",
                     Style::PanelMuted,
                 );
                 self.button(ID_QUIT, "Quit Apocra", Style::Danger);
@@ -146,11 +138,7 @@ impl Surface {
             SettingsSection::Security => {
                 let settings = app().ctrl.borrow().settings().unwrap_or_default();
                 self.label(ID_LABEL_BASE, "Auto-lock", Style::PanelLabel);
-                self.label(
-                    ID_LABEL_BASE + 1,
-                    "Lock automatically after inactivity.",
-                    Style::PanelMuted,
-                );
+                self.label(ID_LABEL_BASE + 1, "Lock when idle.", Style::PanelMuted);
                 self.combo(ID_AUTOLOCK, LOCK_PRESETS, settings.auto_lock_secs);
 
                 self.label(ID_LABEL_BASE + 8, BTN_OS_LOCK, Style::PanelLabel);
@@ -163,25 +151,17 @@ impl Surface {
                 self.toggle(ID_OS_LOCK, BTN_OS_LOCK, os_lock);
 
                 self.label(ID_LABEL_BASE + 2, "Password cache", Style::PanelLabel);
-                self.label(
-                    ID_LABEL_BASE + 3,
-                    "Keep a copied password decrypted in memory.",
-                    Style::PanelMuted,
-                );
+                self.label(ID_LABEL_BASE + 3, "Cache copied secret.", Style::PanelMuted);
                 self.combo(ID_CACHE, CACHE_PRESETS, settings.plaintext_cache_secs);
 
                 self.label(ID_LABEL_BASE + 4, "Clipboard clear", Style::PanelLabel);
-                self.label(
-                    ID_LABEL_BASE + 5,
-                    "Clear the clipboard after copying.",
-                    Style::PanelMuted,
-                );
+                self.label(ID_LABEL_BASE + 5, "Clear after copy.", Style::PanelMuted);
                 self.combo(ID_CLIPCLEAR, CLIP_PRESETS, settings.clipboard_clear_secs);
 
                 self.label(ID_LABEL_BASE + 6, "Master password", Style::PanelLabel);
                 self.label(
                     ID_LABEL_BASE + 7,
-                    "Change the password used to unlock this vault.",
+                    "Change vault password.",
                     Style::PanelMuted,
                 );
                 self.button(ID_CHANGE_MASTER, "Change master password", Style::Tonal);
@@ -189,11 +169,7 @@ impl Surface {
             SettingsSection::Appearance => {
                 let prefs = app().ctrl.borrow().ui_prefs();
                 self.label(ID_LABEL_BASE, "Theme", Style::PanelLabel);
-                self.label(
-                    ID_LABEL_BASE + 1,
-                    "Follow Windows or pick light or dark.",
-                    Style::PanelMuted,
-                );
+                self.label(ID_LABEL_BASE + 1, "Light or dark.", Style::PanelMuted);
                 self.radio_segment(
                     ID_THEME_SYSTEM,
                     "System",

@@ -405,6 +405,23 @@ fn leave_goes_to_another_profile_and_quits_only_without_one() {
 }
 
 #[test]
+fn leave_skips_invalid_profiles_and_lands_on_first_ready_one() {
+    let env = Env::new();
+    env.with(&["Alice", "Bob", "Carol"]);
+    let store = env.store();
+    let list = store.list().unwrap();
+    std::fs::write(&list[0].vault, [b'x'; 4096]).unwrap();
+    std::fs::write(&list[1].vault, [b'y'; 4096]).unwrap();
+    let mut ctrl = env.start();
+    assert_eq!(selected(&ctrl), "Alice");
+    assert_eq!(ctrl.profile_home(), Some(Page::Invalid { newer: false }));
+    assert!(ctrl.leave_profile());
+    assert_eq!(selected(&ctrl), "Carol");
+    assert_eq!(ctrl.profile_status(), Some(&ProfileStatus::Ready));
+    assert_eq!(ctrl.profile_home(), Some(Page::Unlock));
+}
+
+#[test]
 fn a_newer_vault_is_reported_and_never_replaced() {
     let env = Env::new();
     env.with(&["Alice"]);

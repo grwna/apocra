@@ -217,6 +217,9 @@ pub enum Event {
         accounts: usize,
         damaged: usize,
     },
+    MalformedRows {
+        count: usize,
+    },
     UnlockRejected,
     Locked {
         accounts_wiped: usize,
@@ -355,6 +358,7 @@ impl Event {
             | Event::VaultRejected { .. }
             | Event::VaultSetAside
             | Event::Unlocked { .. }
+            | Event::MalformedRows { .. }
             | Event::UnlockRejected
             | Event::Locked { .. }
             | Event::MasterPasswordChanged

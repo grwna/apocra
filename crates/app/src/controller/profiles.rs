@@ -209,30 +209,44 @@ impl Controller {
         }
     }
 
-    /// Leave on the invalid screen: the next profile, or `false` to quit when
-    /// there is no other.
+    /// Leave on the invalid screen: tries the other profiles in order starting
+    /// after the selected one and stops at the first `Ready` profile. If none
+    /// are `Ready`, falls back to the next profile. Returns `false` to quit
+    /// when there is no other profile.
     pub fn leave_profile(&mut self) -> bool {
         if !self.is_locked() {
             return false;
         }
         self.reload_profiles();
-        let Some(state) = &self.profiles else {
+        let (order, fallback) = {
+            let Some(state) = &self.profiles else {
+                return false;
+            };
+            let list = &state.list;
+            let at = list.iter().position(|p| Some(p.id) == state.selected);
+            let order: Vec<ProfileId> = match at {
+                Some(at) if list.len() > 1 => (1..list.len())
+                    .map(|offset| list[(at + offset) % list.len()].id)
+                    .collect(),
+                None => list.iter().map(|p| p.id).collect(),
+                Some(_) => return false,
+            };
+            let fallback = order.first().copied();
+            (order, fallback)
+        };
+        let Some(fallback) = fallback else {
             return false;
         };
-        let list = &state.list;
-        let at = list.iter().position(|p| Some(p.id) == state.selected);
-        let next = match at {
-            Some(at) if list.len() > 1 => Some(list[(at + 1) % list.len()].id),
-            None => list.first().map(|p| p.id),
-            Some(_) => None,
-        };
-        match next {
-            Some(id) => {
-                self.open_profile(Some(id));
-                true
+        for id in order {
+            self.open_profile(Some(id));
+            if self.profile_status() == Some(&ProfileStatus::Ready) {
+                return true;
             }
-            None => false,
         }
+        if self.selected_profile().map(|p| p.id) != Some(fallback) {
+            self.open_profile(Some(fallback));
+        }
+        true
     }
 
     /// Creates a profile and leaves it selected and unlocked. When `replacing`,

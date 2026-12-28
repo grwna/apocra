@@ -114,6 +114,9 @@ impl fmt::Display for Event {
             Event::Unlocked { accounts, damaged } => {
                 write!(f, "unlocked: {accounts} accounts, {damaged} damaged")
             }
+            Event::MalformedRows { count } => {
+                write!(f, "{count} rows skipped (malformed id)")
+            }
             Event::UnlockRejected => f.write_str("unlock rejected: wrong master password"),
             Event::Locked {
                 accounts_wiped,
