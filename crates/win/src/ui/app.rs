@@ -63,6 +63,7 @@ const WM_APP_OS_LOCK: u32 = WM_APP + 9;
 const WM_APP_AFTER_LOCK: u32 = WM_APP + 10;
 const WM_APP_UPDATE_CHECK: u32 = WM_APP + 11;
 const WM_APP_UPDATE_DONE: u32 = WM_APP + 12;
+const WM_APP_THEME_COMBOS: u32 = WM_APP + 13;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -237,6 +238,11 @@ pub struct Surface {
     list_container: Cell<HWND>,
     /// Container size `(w, h)` last laid out for `list_container`.
     pub list_size: Cell<(i32, i32)>,
+    /// Cached `ApocraPage` container for `Page::Settings(Security)` while
+    /// navigating between Settings sections (avoids repeatedly creating and
+    /// destroying native `COMBOBOX` / `COMBOLBOX` windows).
+    security_container: Cell<HWND>,
+    security_size: Cell<(i32, i32)>,
     pub page: Cell<Page>,
     pub dpi: Cell<i32>,
     pub fonts: RefCell<Fonts>,
@@ -259,6 +265,7 @@ pub struct Surface {
     /// Parsed CSV rows and preview state while on `Page::Import`.
     pub import_state: RefCell<ImportPhase>,
     list_chrome: RefCell<PageChrome>,
+    security_chrome: RefCell<PageChrome>,
     page_chrome: RefCell<PageChrome>,
     shield_icon: Cell<HICON>,
     title_icon: Cell<HICON>,
@@ -279,6 +286,8 @@ impl Surface {
             page_hwnd: Cell::new(null_mut()),
             list_container: Cell::new(null_mut()),
             list_size: Cell::new((0, 0)),
+            security_container: Cell::new(null_mut()),
+            security_size: Cell::new((0, 0)),
             page: Cell::new(Page::Unlock),
             dpi: Cell::new(96),
             fonts: RefCell::new(Fonts::new(96)),
@@ -294,6 +303,7 @@ impl Surface {
             acting_on: Cell::new(None),
             import_state: RefCell::new(ImportPhase::Idle),
             list_chrome: RefCell::default(),
+            security_chrome: RefCell::default(),
             page_chrome: RefCell::default(),
             shield_icon: Cell::new(null_mut()),
             title_icon: Cell::new(null_mut()),
@@ -316,6 +326,8 @@ impl Surface {
     pub fn chrome(&self) -> &RefCell<PageChrome> {
         if self.page.get() == Page::List {
             &self.list_chrome
+        } else if self.page.get() == Page::Settings(SettingsSection::Security) {
+            &self.security_chrome
         } else {
             &self.page_chrome
         }
@@ -425,6 +437,19 @@ impl Surface {
         self.list_chrome.borrow_mut().clear();
     }
 
+    /// Destroys the cached `SettingsSection::Security` container.
+    pub fn destroy_security_container(&self) {
+        let old = self.security_container.replace(null_mut());
+        if !old.is_null() {
+            if self.page_hwnd.get() == old {
+                self.page_hwnd.set(null_mut());
+            }
+            unsafe { DestroyWindow(old) };
+        }
+        self.security_size.set((0, 0));
+        self.security_chrome.borrow_mut().clear();
+    }
+
     fn page_bounds(&self) -> (i32, i32, i32, i32) {
         let (w, h) = client_size(self.hwnd());
         let top = self.content_top();
@@ -450,10 +475,13 @@ impl Surface {
             )
         };
         if !container.is_null() {
-            app()
-                .theme
-                .borrow()
-                .style_control(container, "DarkMode_Explorer");
+            let dark = {
+                let t = app().theme.borrow();
+                t.dark && !t.high_contrast
+            };
+            if dark {
+                style_control_dark(container, "DarkMode_Explorer", true);
+            }
         }
         container
     }
@@ -508,10 +536,20 @@ impl Surface {
         ) {
             self.destroy_list_container();
         }
+        // Keep the cached Security settings page only while moving within Settings.
+        if !matches!(page, Page::Settings(_)) {
+            self.destroy_security_container();
+        }
 
         let old_page = self.page_hwnd.get();
         let cached_list = if page == Page::List {
             let h = self.list_container.get();
+            (!h.is_null()).then_some(h)
+        } else {
+            None
+        };
+        let cached_security = if page == Page::Settings(SettingsSection::Security) {
+            let h = self.security_container.get();
             (!h.is_null()).then_some(h)
         } else {
             None
@@ -543,6 +581,22 @@ impl Surface {
             list::refilter(self, "");
             self.list.suppress_bind.set(false);
             cached
+        } else if let Some(cached) = cached_security {
+            self.page_hwnd.set(cached);
+            self.page.set(page);
+            observe::emit(|| Event::PageShown {
+                window: self.window(),
+                page: page.name(),
+            });
+            let (x, y, w, h) = self.page_bounds();
+            if w > 0 && h > 0 {
+                place_if_changed(cached, x, y, w, h);
+                if (w, h) != self.security_size.get() {
+                    self.layout();
+                    self.security_size.set((w, h));
+                }
+            }
+            cached
         } else {
             let container = self.create_page_container();
             self.page_hwnd.set(container);
@@ -550,6 +604,9 @@ impl Surface {
                 self.list_container.set(container);
                 self.list_chrome.borrow_mut().clear();
                 self.list.suppress_bind.set(true);
+            } else if page == Page::Settings(SettingsSection::Security) {
+                self.security_container.set(container);
+                self.security_chrome.borrow_mut().clear();
             } else {
                 self.page_chrome.borrow_mut().clear();
             }
@@ -560,6 +617,10 @@ impl Surface {
             });
             self.build(page);
             self.layout();
+            if page == Page::Settings(SettingsSection::Security) {
+                let (_, _, w, h) = self.page_bounds();
+                self.security_size.set((w, h));
+            }
             if page == Page::List {
                 if self.is_main() {
                     pages::refresh_filter_buttons(self);
@@ -582,11 +643,13 @@ impl Surface {
             );
         }
         if !old_page.is_null() && old_page != next_page {
-            if old_page == self.list_container.get() {
+            if old_page == self.list_container.get() || old_page == self.security_container.get() {
                 show(old_page, false);
             } else {
                 unsafe { DestroyWindow(old_page) };
-                if next_page == self.list_container.get() {
+                if next_page == self.list_container.get()
+                    || next_page == self.security_container.get()
+                {
                     self.page_chrome.borrow_mut().clear();
                 }
             }
@@ -603,8 +666,21 @@ impl Surface {
                     next_page,
                     null(),
                     null_mut(),
-                    RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
                 );
+            }
+        }
+        if matches!(
+            page,
+            Page::Settings(SettingsSection::Security) | Page::Unlock | Page::Invalid { .. }
+        ) && cached_security.is_none()
+        {
+            let dark = {
+                let t = app().theme.borrow();
+                t.dark && !t.high_contrast
+            };
+            if dark {
+                unsafe { PostMessageW(self.hwnd(), WM_APP_THEME_COMBOS, 0, 0) };
             }
         }
     }
@@ -669,6 +745,9 @@ impl Surface {
             self.destroy_list_container();
         } else if !self.list.hwnd.get().is_null() {
             list::reset_pool(self);
+        }
+        if self.page.get() != Page::Settings(SettingsSection::Security) {
+            self.destroy_security_container();
         }
         unsafe extern "system" fn refont(child: HWND, surface: LPARAM) -> BOOL {
             // SAFETY: surface is the &Surface passed just below, valid for the call.
@@ -884,71 +963,76 @@ impl Surface {
     }
 
     fn paint_toplevel(&self) {
-        let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
-        let dc = unsafe { BeginPaint(self.hwnd(), &mut ps) };
-        let theme = app().theme.borrow();
-        if self.is_main() {
-            self.paint_titlebar(dc, &theme);
-        } else {
-            let (w, h) = client_size(self.hwnd());
-            let rc = RECT {
+        paint_buffered(self.hwnd(), |dc, w, h| {
+            let theme = app().theme.borrow();
+            let full = RECT {
                 left: 0,
                 top: 0,
                 right: w,
                 bottom: h,
             };
-            unsafe { FillRect(dc, &rc, theme.page_brush()) };
-        }
-        unsafe { EndPaint(self.hwnd(), &ps) };
+            unsafe { FillRect(dc, &full, theme.page_brush()) };
+            if self.is_main() {
+                self.paint_titlebar(dc, &theme);
+            }
+        });
     }
 
     fn paint_page(&self, hwnd: HWND) {
-        let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
-        let dc = unsafe { BeginPaint(hwnd, &mut ps) };
-        let theme = app().theme.borrow();
-        let focus = unsafe { GetFocus() };
-        let chrome = if hwnd == self.list_container.get() {
-            self.list_chrome.borrow()
-        } else {
-            self.page_chrome.borrow()
-        };
+        paint_buffered(hwnd, |dc, w, h| {
+            let theme = app().theme.borrow();
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            unsafe { FillRect(dc, &full, theme.page_brush()) };
+            let focus = unsafe { GetFocus() };
+            let chrome = if hwnd == self.list_container.get() {
+                self.list_chrome.borrow()
+            } else if hwnd == self.security_container.get() {
+                self.security_chrome.borrow()
+            } else {
+                self.page_chrome.borrow()
+            };
 
-        for bar in &chrome.bars {
-            unsafe { FillRect(dc, bar, theme.bar_brush()) };
-        }
-        for panel in &chrome.panels {
-            flat_rect(dc, panel, theme.panel_brush(), theme.border_pen());
-        }
-        for div in &chrome.dividers {
-            unsafe { FillRect(dc, div, theme.divider_brush()) };
-        }
-        if let Some(rc) = chrome.shield_rect {
-            let icon = self.shield_icon.get();
-            if !icon.is_null() {
-                unsafe {
-                    DrawIconEx(
-                        dc,
-                        rc.left,
-                        rc.top,
-                        icon,
-                        rc.right - rc.left,
-                        rc.bottom - rc.top,
-                        0,
-                        null_mut(),
-                        DI_NORMAL,
-                    );
+            for bar in &chrome.bars {
+                unsafe { FillRect(dc, bar, theme.bar_brush()) };
+            }
+            for panel in &chrome.panels {
+                flat_rect(dc, panel, theme.panel_brush(), theme.border_pen());
+            }
+            for div in &chrome.dividers {
+                unsafe { FillRect(dc, div, theme.divider_brush()) };
+            }
+            if let Some(rc) = chrome.shield_rect {
+                let icon = self.shield_icon.get();
+                if !icon.is_null() {
+                    unsafe {
+                        DrawIconEx(
+                            dc,
+                            rc.left,
+                            rc.top,
+                            icon,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
                 }
             }
-        }
-        for (edit, rc) in &chrome.frames {
-            let pen = if *edit == focus {
-                theme.accent_pen()
-            } else {
-                theme.border_pen()
-            };
-            flat_rect(dc, rc, theme.input_brush(), pen);
-        }
-        unsafe { EndPaint(hwnd, &ps) };
+            for (edit, rc) in &chrome.frames {
+                let pen = if *edit == focus {
+                    theme.accent_pen()
+                } else {
+                    theme.border_pen()
+                };
+                flat_rect(dc, rc, theme.input_brush(), pen);
+            }
+        });
     }
 }
 
@@ -2068,6 +2152,8 @@ impl App {
         self.popup.wipe_import_state();
         self.main.destroy_list_container();
         self.popup.destroy_list_container();
+        self.main.destroy_security_container();
+        self.popup.destroy_security_container();
         tray::remove(self.main.hwnd());
         self.notifications.stop(self.main.hwnd());
         observe::emit(|| Event::AppStopping);
@@ -2100,6 +2186,9 @@ impl App {
         for s in [&self.main, &self.popup] {
             if s.page.get() != Page::List {
                 s.destroy_list_container();
+            }
+            if s.page.get() != Page::Settings(SettingsSection::Security) {
+                s.destroy_security_container();
             }
             style_titlebar_dark(s.hwnd(), dark);
             unsafe extern "system" fn restyle(child: HWND, dark: LPARAM) -> BOOL {
@@ -2258,18 +2347,6 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
     let cancel_w = d(96);
     let btn_gap = d(8);
 
-    let cancel_btn = make(
-        modal,
-        "BUTTON",
-        "Cancel",
-        BS_OWNERDRAW as u32 | WS_TABSTOP,
-        0,
-        IDCANCEL,
-    );
-    Style::Outline.apply(cancel_btn);
-    set_font(cancel_btn, button_font);
-    place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
-
     let del_btn = make(
         modal,
         "BUTTON",
@@ -2287,6 +2364,18 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         del_w,
         btn_h,
     );
+
+    let cancel_btn = make(
+        modal,
+        "BUTTON",
+        "Cancel",
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        0,
+        IDCANCEL,
+    );
+    Style::Outline.apply(cancel_btn);
+    set_font(cancel_btn, button_font);
+    place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
 
     unsafe {
         EnableWindow(owner, 0);
@@ -2430,35 +2519,54 @@ unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     }
 }
 
+/// Returns `true` when screen coordinates `l` fall inside the main window's
+/// resize border so child containers return `HTTRANSPARENT` and let
+/// `ApocraWindow`'s `WM_NCHITTEST` handle side and bottom resizing.
+pub(super) fn on_resize_border(top_level: HWND, l: LPARAM) -> bool {
+    let Some(s) = surface_of(top_level) else {
+        return false;
+    };
+    if !s.is_main() || unsafe { IsZoomed(top_level) } != 0 {
+        return false;
+    }
+    let mut pt = POINT {
+        x: (l & 0xFFFF) as u16 as i16 as i32,
+        y: ((l >> 16) & 0xFFFF) as u16 as i16 as i32,
+    };
+    unsafe { ScreenToClient(top_level, &mut pt) };
+    let (w_c, h_c) = client_size(top_level);
+    let edge = scale(6, s.dpi.get());
+    pt.x < edge || pt.x >= w_c - edge || pt.y < edge || pt.y >= h_c - edge
+}
+
 unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetParent(hwnd) };
     match msg {
+        WM_NCHITTEST if on_resize_border(top_level, l) => HTTRANSPARENT as LRESULT,
         WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
             SendMessageW(top_level, msg, w, l)
         },
-        WM_ERASEBKGND => {
-            let mut rc = unsafe { std::mem::zeroed::<RECT>() };
-            unsafe {
-                GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app().theme.borrow().panel_brush());
-            }
-            1
-        }
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
-            let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
-            let dc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let (w, h) = client_size(hwnd);
-            let theme = app().theme.borrow();
-            let line = RECT {
-                left: 0,
-                top: (h - 1).max(0),
-                right: w,
-                bottom: h,
-            };
-            unsafe {
-                FillRect(dc, &line, theme.divider_brush());
-                EndPaint(hwnd, &ps);
-            }
+            paint_buffered(hwnd, |dc, w, h| {
+                let theme = app().theme.borrow();
+                let full = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let line = RECT {
+                    left: 0,
+                    top: (h - 1).max(0),
+                    right: w,
+                    bottom: h,
+                };
+                unsafe {
+                    FillRect(dc, &full, theme.panel_brush());
+                    FillRect(dc, &line, theme.divider_brush());
+                }
+            });
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
@@ -2468,18 +2576,12 @@ unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
 unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetParent(hwnd) };
     match msg {
+        WM_NCHITTEST if on_resize_border(top_level, l) => HTTRANSPARENT as LRESULT,
         WM_COMMAND | WM_DRAWITEM | WM_MEASUREITEM | WM_NOTIFY | WM_CTLCOLORSTATIC
         | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_VSCROLL | WM_MOUSEWHEEL => unsafe {
             SendMessageW(top_level, msg, w, l)
         },
-        WM_ERASEBKGND => {
-            let mut rc = unsafe { std::mem::zeroed::<RECT>() };
-            unsafe {
-                GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app().theme.borrow().page_brush());
-            }
-            1
-        }
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             if let Some(s) = surface_of(top_level) {
                 s.paint_page(hwnd);
@@ -2672,7 +2774,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     params.rgrc[0].right -= fx;
                     params.rgrc[0].bottom -= fy;
                 }
-                0
+                WVR_REDRAW as LRESULT
             }
             WM_NCHITTEST if s.is_main() => {
                 let mut pt = POINT {
@@ -2832,6 +2934,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         suggest::on_kill_focus(s, id);
                     }
                     EN_SETFOCUS | EN_KILLFOCUS => invalidate(s.page_hwnd()),
+                    CBN_DROPDOWN
+                        if matches!(
+                            id,
+                            ID_PROFILE_PICKER
+                                | pages::ID_AUTOLOCK
+                                | pages::ID_CACHE
+                                | pages::ID_CLIPCLEAR
+                        ) =>
+                    {
+                        let dark = {
+                            let t = app.theme.borrow();
+                            t.dark && !t.high_contrast
+                        };
+                        if dark && l != 0 {
+                            style_control_dark(l as HWND, "DarkMode_CFD", true);
+                        }
+                    }
                     CBN_SELENDCANCEL if id == ID_PROFILE_PICKER => {
                         // Esc or a click away: close-up must not commit the highlight.
                         profiles::restore_picked(s);
@@ -2907,6 +3026,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_APP_UPDATE_DONE if s.is_main() => {
                 if let Some(done) = take_update_apply(l as u64) {
                     app.on_update_apply_done(done);
+                }
+                0
+            }
+            WM_APP_THEME_COMBOS => {
+                let dark = {
+                    let t = app.theme.borrow();
+                    t.dark && !t.high_contrast
+                };
+                let page_h = s.page_hwnd();
+                if dark && !page_h.is_null() {
+                    unsafe extern "system" fn theme_combo(child: HWND, _l: LPARAM) -> BOOL {
+                        if is_class(child, "combobox") {
+                            style_control_dark(child, "DarkMode_CFD", true);
+                            invalidate(child);
+                        }
+                        1
+                    }
+                    EnumChildWindows(page_h, Some(theme_combo), 0);
                 }
                 0
             }
@@ -3044,12 +3181,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     theme.page_brush() as LRESULT
                 }
             }
-            WM_ERASEBKGND => {
-                let mut rc = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app.theme.borrow().page_brush());
-                1
-            }
+            WM_ERASEBKGND => 1,
             WM_PAINT => {
                 s.paint_toplevel();
                 0
@@ -3060,6 +3192,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 s.resize_page_container();
                 s.layout();
+                if s.page.get() == Page::Settings(SettingsSection::Security) {
+                    let (_, _, w, h) = s.page_bounds();
+                    s.security_size.set((w, h));
+                }
+                if visible(hwnd) {
+                    RedrawWindow(
+                        hwnd,
+                        null(),
+                        null_mut(),
+                        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
                 0
             }
             WM_VSCROLL if s.is_scrollable_form() => {

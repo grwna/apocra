@@ -982,54 +982,52 @@ fn set_hovered_row(s: &Surface, hwnd: HWND, next: Option<usize>) {
 }
 
 fn paint_rows(s: &Surface, hwnd: HWND) {
-    let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
-    let dc = unsafe { BeginPaint(hwnd, &mut ps) };
-    let (w, h) = client_size(hwnd);
     let rh = row_h(s);
     let count = current_len(s).saturating_sub(s.list.top.get());
     let hovered = s.list.hovered_row.get();
-    let theme = app().theme.borrow();
     let inset = scale(20, s.dpi.get());
 
-    unsafe {
-        let full = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        FillRect(dc, &full, theme.panel_brush());
-
-        if let Some(row) = hovered
-            && row < count
-        {
-            let y = row as i32 * rh;
-            let rc = RECT {
-                left: 1,
-                top: y.max(1),
-                right: (w - 1).max(1),
-                bottom: (y + rh).min(h - 1),
+    paint_buffered(hwnd, |dc, w, h| {
+        let theme = app().theme.borrow();
+        unsafe {
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
             };
-            FillRect(dc, &rc, theme.control_hover_brush());
-        }
+            FillRect(dc, &full, theme.panel_brush());
 
-        for row in 1..count {
-            let y = row as i32 * rh - 1;
-            if y >= h - 1 {
-                break;
+            if let Some(row) = hovered
+                && row < count
+            {
+                let y = row as i32 * rh;
+                let rc = RECT {
+                    left: 1,
+                    top: y.max(1),
+                    right: (w - 1).max(1),
+                    bottom: (y + rh).min(h - 1),
+                };
+                FillRect(dc, &rc, theme.control_hover_brush());
             }
-            let line = RECT {
-                left: inset,
-                top: y,
-                right: (w - inset).max(inset),
-                bottom: y + 1,
-            };
-            FillRect(dc, &line, theme.divider_brush());
-        }
 
-        frame_rect_pen(dc, &full, theme.border_pen());
-        EndPaint(hwnd, &ps);
-    }
+            for row in 1..count {
+                let y = row as i32 * rh - 1;
+                if y >= h - 1 {
+                    break;
+                }
+                let line = RECT {
+                    left: inset,
+                    top: y,
+                    right: (w - inset).max(inset),
+                    bottom: y + 1,
+                };
+                FillRect(dc, &line, theme.divider_brush());
+            }
+
+            frame_rect_pen(dc, &full, theme.border_pen());
+        }
+    });
 }
 
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1044,6 +1042,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     match (msg, surface) {
+        (WM_NCHITTEST, _) if super::app::on_resize_border(top_level, l) => HTTRANSPARENT as LRESULT,
         (WM_CTLCOLORSTATIC, Some(s)) => {
             let control = l as HWND;
             let dc = w as HDC;
@@ -1075,19 +1074,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         (WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORBTN, _) => unsafe {
             SendMessageW(top_level, msg, w, l)
         },
-        (WM_ERASEBKGND, _) => {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            unsafe {
-                GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app().theme.borrow().panel_brush());
-            }
-            1
-        }
+        (WM_ERASEBKGND, _) => 1,
         (WM_PAINT, Some(s)) => {
             paint_rows(s, hwnd);
             0
@@ -1171,7 +1158,7 @@ pub fn register() {
     let class = wide(LIST_CLASS);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
+        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,

@@ -155,17 +155,7 @@ pub fn has_style(hwnd: HWND, flag: u32) -> bool {
 }
 
 pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            x,
-            y,
-            w.max(0),
-            h.max(0),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
+    place_if_changed(hwnd, x, y, w, h);
 }
 
 /// Like `place`, but leaves the control alone, unpainted, if it's already there.
@@ -186,8 +176,50 @@ pub fn place_if_changed(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         && rc.right - rc.left == w.max(0)
         && rc.bottom - rc.top == h.max(0);
     if !same {
-        place(hwnd, x, y, w, h);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                w.max(0),
+                h.max(0),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
+}
+
+/// Paints `hwnd` into an off-screen bitmap and blits it once to eliminate
+/// background/chrome flicker during live resizing.
+pub fn paint_buffered(hwnd: HWND, draw: impl FnOnce(HDC, i32, i32)) {
+    let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
+    let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let (w, h) = client_size(hwnd);
+    if w > 0 && h > 0 {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(dc);
+            let bmp = if !mem_dc.is_null() {
+                CreateCompatibleBitmap(dc, w, h)
+            } else {
+                null_mut()
+            };
+            if !mem_dc.is_null() && !bmp.is_null() {
+                let old = SelectObject(mem_dc, bmp);
+                draw(mem_dc, w, h);
+                BitBlt(dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+            } else {
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                draw(dc, w, h);
+            }
+        }
+    }
+    unsafe { EndPaint(hwnd, &ps) };
 }
 
 /// Like `show`, but leaves the control alone, unpainted, if it's already so.
