@@ -23,7 +23,7 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 here="$repo/tests/e2e"
 target=x86_64-pc-windows-gnu
 pwsh_version=7.5.4
-script_parts=(main import profiles settings)
+script_parts=(main import profiles settings generator)
 other_parts=(unit rename storm)
 
 usage() {
@@ -39,6 +39,7 @@ main      e2e.ps1: everything from before profiles (about 4 minutes)
 import    e2e.ps1: CSV import by keyboard
 profiles  e2e.ps1: profiles, and their edge cases
 settings  e2e.ps1: lock with Windows, startup entry, compact rows
+generator e2e.ps1: password generator, options overlay, unsaved password
 EOF
 }
 
@@ -63,7 +64,7 @@ while (($#)); do
     --list) list; exit 0 ;;
     -h | --help) usage; exit 0 ;;
     all) parts+=("${other_parts[@]}" "${script_parts[@]}") ;;
-    unit | rename | storm | main | import | profiles | settings) parts+=("$1") ;;
+    unit | rename | storm | main | import | profiles | settings | generator) parts+=("$1") ;;
     *) die "unknown part or option: $1 (see --list)" ;;
   esac
   shift

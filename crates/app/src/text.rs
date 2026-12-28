@@ -6,6 +6,15 @@ pub const ERR_PASSWORDS_MISMATCH: &str = "The passwords don't match.";
 pub const MSG_MASTER_CHANGED: &str = "Master password changed.";
 pub const ERR_WRONG_CURRENT_MASTER: &str = "The current master password is wrong.";
 
+pub const COPIED_NEW: &str = "New password";
+pub const COPIED_CURRENT: &str = "Current password";
+pub const ERR_NOT_EDITING: &str = "Open the account again to do that.";
+pub const ERR_NOTHING_TO_COPY: &str = "Generate or type a new password first.";
+pub const ERR_NOTHING_PENDING: &str = "There is no unsaved password.";
+pub const ERR_EARLIER_UNSAVED: &str = "An earlier copied password is still unsaved, so nothing was copied. Lock and unlock to save or discard it.";
+pub const ERR_CONFIRM_FIRST: &str = "This has to be confirmed first. Nothing was saved.";
+pub const ERR_OUT_OF_DATE: &str = "Apocra locked meanwhile, so nothing was changed.";
+
 /// Checks that two newly entered master password buffers match.
 pub fn check_passwords_match(new: &[u8], confirm: &[u8]) -> Result<(), &'static str> {
     if new != confirm {

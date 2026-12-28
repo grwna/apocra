@@ -81,6 +81,16 @@ pub fn set_text(hwnd: HWND, text: &str) {
     unsafe { SetWindowTextW(hwnd, units.as_ptr()) };
 }
 
+/// Writes UTF-8 secret bytes into an edit control through a zeroized UTF-16
+/// buffer so no unwiped copy is left behind.
+pub fn set_secret(hwnd: HWND, bytes: &[u8]) {
+    let text = std::str::from_utf8(bytes).unwrap_or("");
+    let mut units = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
+    units.extend(text.encode_utf16());
+    units.push(0);
+    unsafe { SetWindowTextW(hwnd, units.as_ptr()) };
+}
+
 pub fn get_text(hwnd: HWND) -> Zeroizing<String> {
     let mut units = Zeroizing::new(read_units(hwnd));
     let text = Zeroizing::new(String::from_utf16_lossy(&units));

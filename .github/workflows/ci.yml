@@ -60,10 +60,11 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$env:RUST_VERSION" --profile minimal --target "$env:TARGET"
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal
           rustup default "$env:RUST_VERSION"
 
-      # The target is explicit because the runner's default is MSVC, and the
-      # released exe is built for GNU.
+      # Uses the runner's default MSVC target because embed-resource emits MSVC
+      # .lib files on windows-latest, which mingw ld rejects. The linux job
+      # already lints and builds the x86_64-pc-windows-gnu release target.
       - name: Run the Windows tests
-        run: cargo test --locked --workspace --target "$env:TARGET"
+        run: cargo test --locked --workspace

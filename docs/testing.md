@@ -7,7 +7,7 @@
 | Core unit tests | `#[cfg(test)]` in `crates/core/src/*.rs`, `crates/core/src/observe/` | Linux or Windows | `cargo test` |
 | Observability test | `crates/core/tests/observe_no_secrets.rs` | Linux or Windows | `cargo test` |
 | Compatibility | `crates/core/tests/compatibility.rs` with vaults made by v0.1.0 | Linux or Windows | `cargo test` |
-| Shared app tests | `crates/app/tests/controller.rs`, `profiles.rs`, `startup.rs` (fake `Platform`) | Linux or Windows | `cargo test` |
+| Shared app tests | `crates/app/tests/controller.rs`, `profiles.rs`, `startup.rs`, `generator.rs` (fake `Platform`) | Linux or Windows | `cargo test` |
 | UI unit tests | `#[cfg(test)]` in `crates/win/src/ui/` | Windows only | see below |
 | End to end | `tests/e2e/` | Windows, driven from WSL | `tests/e2e/run.sh` |
 | Windows build under Wine | `tests/e2e/run-wine.sh` | Linux | `bash tests/e2e/run-wine.sh` |
@@ -142,12 +142,16 @@ captures only the app's windows.
 5. After a failure, look at the screenshots and, for an aborted run,
    `zz-at-abort.png`.
 
+`tests/e2e/run-wine.sh` runs standalone parts (`main`, `import`, `profiles`,
+`settings`, `generator`, plus `unit`, `rename`, `storm`).
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main`. The `linux`
 job runs `tools/check.sh all`, covering formatting, lint, core and app tests and
-the Windows build. The `windows` job runs
-`cargo test --locked --workspace --target x86_64-pc-windows-gnu`, which compiles
+the `x86_64-pc-windows-gnu` release build. The `windows` job runs
+`cargo test --locked --workspace` on the runner's default MSVC target (because
+`embed-resource` emits MSVC `.lib` files on `windows-latest`), which compiles
 and runs the `crates/core`, `crates/app` and `crates/win` tests, including the
 `crates/win/src/ui` tests.
 

@@ -57,6 +57,9 @@ pub enum Page {
     /// `None` is a new secret entry.
     EditSecret(Option<SecretId>),
     Tags,
+    /// After unlock, while a copied new password is unsaved. Left only by Save
+    /// or Discard.
+    PendingPassword,
     Settings(SettingsSection),
     Import,
     ChangeMaster,
@@ -91,6 +94,7 @@ impl Page {
             Page::EditSecret(None) => "new secret",
             Page::EditSecret(Some(_)) => "edit secret",
             Page::Tags => "tags",
+            Page::PendingPassword => "unsaved password",
             Page::Settings(section) => match section {
                 SettingsSection::General => "settings (general)",
                 SettingsSection::Security => "settings (security)",
@@ -115,7 +119,11 @@ impl Page {
             Page::Edit(_) | Page::EditSecret(_) => "Save",
             Page::Import => "Import",
             Page::ChangeMaster => "Change password",
-            Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => "Enter",
+            Page::List
+            | Page::Tags
+            | Page::PendingPassword
+            | Page::Settings(_)
+            | Page::Invalid { .. } => "Enter",
         }
     }
 

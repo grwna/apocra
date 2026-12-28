@@ -9,8 +9,10 @@
 //! encrypted too.
 
 use crate::crypto::{self, KdfParams, SALT_LEN};
+use crate::generate::GeneratorOptions;
 use crate::import::ImportRow;
 use crate::observe::{self, AccountRef, Blob, Event};
+use crate::pending::{self, Pending, PendingDraft, PendingTarget};
 use crate::query::normalise;
 use crate::settings::{self, Settings, UiPrefs};
 use crate::{DuplicateReason, Error, Result, SecretBuf};
@@ -777,6 +779,7 @@ struct Unlocked {
     tags_sorted: Vec<Tag>,
     settings: Settings,
     os_lock: bool,
+    generator: GeneratorOptions,
     cache: Option<PlaintextCache>,
     decryptions: u64,
 }
@@ -1039,6 +1042,46 @@ fn get_optional_meta(conn: &Connection, key: &'static str) -> Result<Option<Vec<
         Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => Ok(None),
         other => other,
     }
+}
+
+/// What [`Vault::set_pending_password`] replaced, still sealed, so that a copy
+/// that failed can put it back.
+#[derive(Debug)]
+pub struct Replaced(Option<Vec<u8>>);
+
+const PENDING_KEY: &str = "generator_pending";
+
+/// The sealed pending record, unless it is too large or of the wrong type to be
+/// genuine: then `Some(None)`, without reading it.
+fn get_sealed_pending(conn: &Connection) -> Result<Option<Option<Vec<u8>>>> {
+    let found: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT CASE WHEN typeof(value) = 'blob' AND length(value) <= ?2 THEN value END
+             FROM meta WHERE key = ?1",
+            params![PENDING_KEY, pending::MAX_SEALED as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    observe::emit(|| Event::DbRead {
+        target: PENDING_KEY,
+        account: None,
+        value: found
+            .as_ref()
+            .and_then(Option::as_deref)
+            .map(Blob::of_stored),
+    });
+    Ok(found)
+}
+
+fn clear_pending(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [PENDING_KEY])?;
+    observe::emit(|| Event::DbWrite {
+        operation: "DELETE",
+        target: PENDING_KEY,
+        account: None,
+        bytes: 0,
+    });
+    Ok(())
 }
 
 fn require_meta<const N: usize>(conn: &Connection, key: &'static str) -> Result<[u8; N]> {
@@ -1347,6 +1390,10 @@ impl Vault {
         let os_lock = get_optional_meta(&self.conn, "os_lock")?
             .and_then(|blob| open(&key, &self.os_lock_aad(), "os-lock", None, &blob).ok())
             .is_none_or(|plain| settings::decode_os_lock(plain.as_slice()));
+        let generator = get_optional_meta(&self.conn, "generator")?
+            .and_then(|blob| open(&key, &self.generator_aad(), "generator", None, &blob).ok())
+            .and_then(|plain| GeneratorOptions::decode(plain.as_slice()))
+            .unwrap_or_default();
         let tags_sorted = registry.public_tags();
         observe::emit(|| Event::Unlocked {
             accounts: accounts.len(),
@@ -1360,6 +1407,7 @@ impl Vault {
             tags_sorted,
             settings,
             os_lock,
+            generator,
             cache: None,
             decryptions: 0,
         });
@@ -1391,6 +1439,14 @@ impl Vault {
 
     fn os_lock_aad(&self) -> Vec<u8> {
         aad(&self.header.vault_id, "os-lock", &[])
+    }
+
+    fn generator_aad(&self) -> Vec<u8> {
+        aad(&self.header.vault_id, "generator", &[])
+    }
+
+    fn pending_aad(&self) -> Vec<u8> {
+        aad(&self.header.vault_id, "generator-pending", &[])
     }
 
     fn tag_registry_aad(&self) -> Vec<u8> {
@@ -1973,6 +2029,20 @@ impl Vault {
     }
 
     pub fn add_account(&mut self, draft: AccountDraft<'_>) -> Result<AccountId> {
+        self.add_account_inner(draft, false)
+    }
+
+    /// [`Self::add_account`], clearing the pending password in the same
+    /// transaction. Only for the edit that the pending password belongs to.
+    pub fn add_account_clearing_pending(&mut self, draft: AccountDraft<'_>) -> Result<AccountId> {
+        self.add_account_inner(draft, true)
+    }
+
+    fn add_account_inner(
+        &mut self,
+        draft: AccountDraft<'_>,
+        clears_pending: bool,
+    ) -> Result<AccountId> {
         let raw_platform = draft.platform.trim();
         let raw_email = draft.email.trim();
         let username = draft.username.trim();
@@ -2049,6 +2119,9 @@ impl Vault {
         });
         if let Some(ref ct) = reg_ct {
             put_meta_logged(&tx, "tags", "meta.tags", ct)?;
+        }
+        if clears_pending {
+            clear_pending(&tx)?;
         }
         tx.commit()?;
 
@@ -2266,6 +2339,27 @@ impl Vault {
         id: &AccountId,
         draft: AccountDraft<'_>,
         rename: Rename,
+    ) -> Result<()> {
+        self.update_account_inner(id, draft, rename, false)
+    }
+
+    /// [`Self::update_account`], clearing the pending password in the same
+    /// transaction. Only for the edit that the pending password belongs to.
+    pub fn update_account_clearing_pending(
+        &mut self,
+        id: &AccountId,
+        draft: AccountDraft<'_>,
+        rename: Rename,
+    ) -> Result<()> {
+        self.update_account_inner(id, draft, rename, true)
+    }
+
+    fn update_account_inner(
+        &mut self,
+        id: &AccountId,
+        draft: AccountDraft<'_>,
+        rename: Rename,
+        clears_pending: bool,
     ) -> Result<()> {
         let raw_platform = draft.platform.trim();
         let raw_email = draft.email.trim();
@@ -2487,6 +2581,9 @@ impl Vault {
         }
         if let Some(ref ct) = reg_ct {
             put_meta_logged(&tx, "tags", "meta.tags", ct)?;
+        }
+        if clears_pending {
+            clear_pending(&tx)?;
         }
         tx.commit()?;
 
@@ -3098,6 +3195,122 @@ impl Vault {
         Ok(())
     }
 
+    pub fn generator_options(&self) -> Result<GeneratorOptions> {
+        Ok(self.state()?.generator)
+    }
+
+    pub fn set_generator_options(&mut self, options: GeneratorOptions) -> Result<()> {
+        let key = &self.state()?.key;
+        options.validate()?;
+        let blob = seal(
+            key,
+            &self.generator_aad(),
+            "generator",
+            None,
+            &options.encode(),
+        )?;
+        put_meta(&self.conn, "generator", &blob)?;
+        self.state_mut()?.generator = options;
+        observe::emit(|| Event::GeneratorOptionsChanged {
+            length: options.length,
+        });
+        Ok(())
+    }
+
+    /// The copied password that was never saved. Damaged, oversized or unknown
+    /// data is not offered.
+    pub fn pending_password(&self) -> Result<Option<Pending>> {
+        let key = &self.state()?.key;
+        let Some(sealed) = get_sealed_pending(&self.conn)? else {
+            return Ok(None);
+        };
+        let refused = |ciphertext: Blob| {
+            observe::emit(|| Event::AuthenticationFailed {
+                field: "generator-pending",
+                account: None,
+                ciphertext,
+            });
+            Ok(None)
+        };
+        let Some(blob) = sealed else {
+            return refused(Blob::of_stored(&[]));
+        };
+        let Ok(plain) = open(key, &self.pending_aad(), "generator-pending", None, &blob) else {
+            return Ok(None); // open reported it
+        };
+        match Pending::decode(plain.as_slice()) {
+            Some(pending) => Ok(Some(pending)),
+            None => refused(Blob::of_stored(&blob)),
+        }
+    }
+
+    /// Seals `draft` as the one pending password. Do this before the password
+    /// reaches the clipboard.
+    pub fn set_pending_password(&mut self, draft: PendingDraft<'_>) -> Result<Replaced> {
+        let key = &self.state()?.key;
+        let plain = draft.encode()?;
+        let blob = seal(
+            key,
+            &self.pending_aad(),
+            "generator-pending",
+            None,
+            plain.as_slice(),
+        )?;
+        let replaced = Replaced(get_sealed_pending(&self.conn)?.flatten());
+        put_meta(&self.conn, PENDING_KEY, &blob)?;
+        Ok(replaced)
+    }
+
+    /// Puts back what [`Self::set_pending_password`] replaced.
+    pub fn undo_pending_password(&mut self, replaced: Replaced) -> Result<()> {
+        self.state()?;
+        match replaced.0 {
+            Some(blob) => put_meta(&self.conn, PENDING_KEY, &blob),
+            None => clear_pending(&self.conn),
+        }
+    }
+
+    pub fn discard_pending_password(&mut self) -> Result<()> {
+        self.state()?;
+        clear_pending(&self.conn)
+    }
+
+    /// Replaces only the password of the pending password's account, and clears
+    /// it, as one transaction.
+    pub fn save_pending_password(&mut self) -> Result<()> {
+        let pending = self.pending_password()?.ok_or(Error::NotFound)?;
+        let PendingTarget::Existing(id) = pending.target else {
+            return Err(Error::Invalid("This password is for a new account."));
+        };
+        if self.account(&id).is_none() {
+            return Err(Error::NotFound);
+        }
+        let key = &self.state()?.key;
+        let mut history = self.load_account_history(key, &id)?;
+        history.password.bump()?;
+        let password_ct = self.seal_field(key, "password", &id, pending.password.as_slice())?;
+        let history_ct = self.seal_field(key, "history", &id, &history.encode())?;
+
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE accounts SET password = ?2, history = ?3 WHERE id = ?1",
+            params![&id[..], password_ct, history_ct],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        observe::emit(|| Event::DbWrite {
+            operation: "UPDATE",
+            target: "accounts",
+            account: Some(account_ref(&id)),
+            bytes: password_ct.len() + history_ct.len(),
+        });
+        clear_pending(&tx)?;
+        tx.commit()?;
+        wipe_cache(self.state_mut()?, "account edited");
+        Ok(())
+    }
+
     /// Re-wraps the vault key under a new master password and updates `key_history`.
     pub fn change_master(&mut self, current: &[u8], new: &[u8]) -> Result<()> {
         self.state()?;
@@ -3147,6 +3360,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pending::MAX_PENDING_FIELD;
     use crate::settings::{CloseAction, ThemeChoice};
 
     const FAST: KdfParams = KdfParams {
@@ -4112,6 +4326,438 @@ mod tests {
             assert_eq!(v.settings().unwrap(), Settings::default(), "{key} {value}");
             assert_eq!(v.ui_prefs(), UiPrefs::default(), "{key} {value}");
         }
+    }
+
+    fn pending_draft(target: PendingTarget, password: &[u8]) -> PendingDraft<'_> {
+        PendingDraft {
+            target,
+            platform: "PendingPlatform",
+            email: "Pending@example.test",
+            username: "PendingUser",
+            password,
+        }
+    }
+
+    fn pending_of(v: &Vault) -> Option<(PendingTarget, Vec<u8>)> {
+        v.pending_password()
+            .unwrap()
+            .map(|p| (p.target, p.password.as_slice().to_vec()))
+    }
+
+    #[test]
+    fn generator_options_round_trip_and_damage_gives_defaults() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(v.generator_options().unwrap(), GeneratorOptions::default());
+        let changed = GeneratorOptions {
+            length: 64,
+            lowercase: false,
+            uppercase: true,
+            digits: false,
+            symbols: true,
+            avoid_lookalikes: true,
+        };
+        v.set_generator_options(changed).unwrap();
+        let none = GeneratorOptions {
+            uppercase: false,
+            symbols: false,
+            ..changed
+        };
+        assert!(matches!(
+            v.set_generator_options(none),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            v.generator_options().unwrap(),
+            changed,
+            "a refusal changes nothing"
+        );
+        v.lock();
+        assert!(matches!(v.generator_options(), Err(Error::Locked)));
+        assert!(matches!(
+            v.set_generator_options(changed),
+            Err(Error::Locked)
+        ));
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.generator_options().unwrap(), changed, "kept");
+
+        let key = SecretBuf::from_slice(v.state().unwrap().key.as_slice());
+        let vault_id = v.header.vault_id;
+        let sealed = |field: &str, plain: &[u8]| {
+            crypto::seal(&key, &aad(&vault_id, field, &[]), plain).unwrap()
+        };
+        let cases = [
+            vec![1, 2, 3],
+            sealed("settings", &[1, 30, 15]),
+            sealed("generator", &[2, 30, 15]),
+            sealed("generator", &[1, 7, 15]),
+            sealed("generator", &[1, 65, 15]),
+            sealed("generator", &[1, 30, 0]),
+            sealed("generator", &[1, 30, 16]),
+            sealed("generator", &[1, 30, 32 | 15]),
+            sealed("generator", &[1, 30]),
+            sealed("generator", &[1, 30, 15, 0]),
+        ];
+        drop(v);
+        for blob in cases {
+            t.raw()
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'generator'",
+                    params![blob],
+                )
+                .unwrap();
+            let mut v = Vault::open(&t.path).unwrap();
+            v.unlock(MASTER).unwrap();
+            assert_eq!(v.generator_options().unwrap(), GeneratorOptions::default());
+        }
+        t.raw()
+            .execute("UPDATE meta SET value = 'text' WHERE key = 'generator'", [])
+            .unwrap();
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.generator_options().unwrap(), GeneratorOptions::default());
+    }
+
+    #[test]
+    fn a_pending_password_survives_lock_reopen_and_password_change() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(pending_of(&v), None);
+        let target = PendingTarget::Existing([9; 16]);
+        let secret = "p\u{e4}ss \u{1f511}".as_bytes();
+        v.set_pending_password(pending_draft(target, secret))
+            .unwrap();
+        let read = v.pending_password().unwrap().unwrap();
+        assert_eq!(read.platform.as_str(), "PendingPlatform");
+        assert_eq!(read.email.as_str(), "Pending@example.test");
+        assert_eq!(read.username.as_str(), "PendingUser");
+        assert_eq!(pending_of(&v), Some((target, secret.to_vec())));
+        let shown = format!("{read:?}");
+        assert!(!shown.contains("Pending@") && !shown.contains("PendingPlatform"));
+        assert!(!shown.contains("p\u{e4}ss"));
+
+        v.lock();
+        assert!(matches!(v.pending_password(), Err(Error::Locked)));
+        assert!(matches!(
+            v.set_pending_password(pending_draft(target, b"x")),
+            Err(Error::Locked)
+        ));
+        assert!(matches!(v.discard_pending_password(), Err(Error::Locked)));
+        drop(v);
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        v.change_master(MASTER, b"a newer master password").unwrap();
+        drop(v);
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(b"a newer master password").unwrap();
+        assert_eq!(pending_of(&v), Some((target, secret.to_vec())));
+
+        // Empty details are normal: Copy new can come before typing the platform.
+        let bare = PendingDraft {
+            target: PendingTarget::New,
+            platform: "",
+            email: "",
+            username: "",
+            password: b"bare",
+        };
+        v.set_pending_password(bare).unwrap();
+        assert_eq!(pending_of(&v), Some((PendingTarget::New, b"bare".to_vec())));
+        v.discard_pending_password().unwrap();
+        assert_eq!(pending_of(&v), None);
+    }
+
+    #[test]
+    fn replacing_a_pending_password_can_be_undone() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let first = v
+            .set_pending_password(pending_draft(PendingTarget::New, b"first"))
+            .unwrap();
+        let second = v
+            .set_pending_password(pending_draft(PendingTarget::New, b"second"))
+            .unwrap();
+        v.undo_pending_password(second).unwrap();
+        assert_eq!(
+            pending_of(&v),
+            Some((PendingTarget::New, b"first".to_vec()))
+        );
+        v.undo_pending_password(first).unwrap();
+        assert_eq!(pending_of(&v), None);
+    }
+
+    #[test]
+    fn pending_fields_are_bounded_both_ways() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let most = vec![b'x'; MAX_PENDING_FIELD];
+        let over = vec![b'x'; MAX_PENDING_FIELD + 1];
+        v.set_pending_password(pending_draft(PendingTarget::New, &most))
+            .unwrap();
+        assert!(matches!(
+            v.set_pending_password(pending_draft(PendingTarget::New, &over)),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            v.set_pending_password(pending_draft(PendingTarget::New, b"")),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            pending_of(&v),
+            Some((PendingTarget::New, most)),
+            "a refusal keeps the last"
+        );
+    }
+
+    #[test]
+    fn damaged_or_oversized_pending_data_is_not_offered() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.set_pending_password(pending_draft(PendingTarget::New, b"real"))
+            .unwrap();
+        let key = SecretBuf::from_slice(v.state().unwrap().key.as_slice());
+        let vault_id = v.header.vault_id;
+        let seal_as = |field: &str, plain: &[u8]| {
+            crypto::seal(&key, &aad(&vault_id, field, &[]), plain).unwrap()
+        };
+        let plain = |head: &[u8], fields: [&[u8]; 4]| {
+            let mut out = head.to_vec();
+            for field in fields {
+                out.extend((field.len() as u32).to_le_bytes());
+                out.extend(field);
+            }
+            out
+        };
+        let new = [&[1u8, 0][..], &[0; 16]].concat();
+        let existing = [&[1u8, 1][..], &[4; 16]].concat();
+        let good = plain(&new, [b"p", b"e", b"u", b"pw"]);
+        let check = |blob: Vec<u8>| {
+            v.conn
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'generator_pending'",
+                    params![blob],
+                )
+                .unwrap();
+            pending_of(&v).is_some()
+        };
+        assert!(
+            check(seal_as("generator-pending", &good)),
+            "the test's own encoding"
+        );
+        assert!(check(seal_as(
+            "generator-pending",
+            &plain(&existing, [b"", b"", b"", b"pw"])
+        )));
+
+        let mut huge_length = good.clone();
+        huge_length[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut flipped = seal_as("generator-pending", &good);
+        *flipped.last_mut().unwrap() ^= 1;
+        let long = vec![b'x'; MAX_PENDING_FIELD + 1];
+        let bad = [
+            ("plaintext", good.clone()),
+            ("empty", Vec::new()),
+            ("flipped", flipped),
+            ("another field", seal_as("generator", &good)),
+            (
+                "format",
+                seal_as("generator-pending", &[&[2u8][..], &good[1..]].concat()),
+            ),
+            (
+                "kind",
+                seal_as("generator-pending", &[&[1u8, 2][..], &good[2..]].concat()),
+            ),
+            (
+                "new with an id",
+                seal_as(
+                    "generator-pending",
+                    &[&[1u8, 0, 7][..], &good[3..]].concat(),
+                ),
+            ),
+            (
+                "truncated",
+                seal_as("generator-pending", &good[..good.len() - 1]),
+            ),
+            (
+                "trailing",
+                seal_as("generator-pending", &[&good[..], &[0]].concat()),
+            ),
+            ("head only", seal_as("generator-pending", &new)),
+            ("short", seal_as("generator-pending", &[1])),
+            ("huge length", seal_as("generator-pending", &huge_length)),
+            (
+                "no password",
+                seal_as("generator-pending", &plain(&new, [b"p", b"", b"", b""])),
+            ),
+            (
+                "platform not UTF-8",
+                seal_as(
+                    "generator-pending",
+                    &plain(&new, [&[0xff], b"", b"", b"pw"]),
+                ),
+            ),
+            (
+                "password not UTF-8",
+                seal_as("generator-pending", &plain(&new, [b"", b"", b"", &[0xff]])),
+            ),
+            (
+                "long field",
+                seal_as("generator-pending", &plain(&new, [&long, b"", b"", b"pw"])),
+            ),
+            ("enormous", vec![0; 5 * 1024 * 1024]),
+        ];
+        for (what, blob) in bad {
+            assert!(!check(blob), "{what}");
+        }
+        v.conn
+            .execute(
+                "UPDATE meta SET value = 'text' WHERE key = 'generator_pending'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(pending_of(&v), None, "wrong column type");
+        v.lock();
+        v.unlock(MASTER).expect("damage never blocks unlocking");
+        v.set_pending_password(pending_draft(PendingTarget::New, b"usable again"))
+            .unwrap();
+        assert!(pending_of(&v).is_some());
+    }
+
+    #[test]
+    fn saving_clears_pending_only_when_asked() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.set_pending_password(pending_draft(PendingTarget::New, b"waiting"))
+            .unwrap();
+        let id = v
+            .add_account(draft("One", "", "u", Some(b"pw"), &[]))
+            .unwrap();
+        v.update_account(&id, draft("One", "", "w", None, &[]), Rename::default())
+            .unwrap();
+        assert!(pending_of(&v).is_some(), "an ordinary save leaves it");
+
+        v.update_account_clearing_pending(&id, draft("One", "", "x", None, &[]), Rename::default())
+            .unwrap();
+        assert_eq!(pending_of(&v), None);
+        v.set_pending_password(pending_draft(PendingTarget::New, b"waiting"))
+            .unwrap();
+        v.add_account_clearing_pending(draft("Two", "", "u", Some(b"pw"), &[]))
+            .unwrap();
+        assert_eq!(pending_of(&v), None);
+    }
+
+    /// PW-15: makes clearing fail, and then the save must not have happened.
+    #[test]
+    fn saving_and_clearing_pending_are_one_transaction() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let id = v
+            .add_account(draft("One", "", "u", Some(b"old"), &[]))
+            .unwrap();
+        let target = PendingTarget::Existing(id);
+        v.set_pending_password(pending_draft(target, b"copied"))
+            .unwrap();
+        v.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER keep BEFORE DELETE ON main.meta
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            )
+            .unwrap();
+
+        assert!(
+            v.add_account_clearing_pending(draft("Two", "", "u", Some(b"pw"), &[]))
+                .is_err()
+        );
+        assert_eq!(v.accounts().len(), 1);
+        assert!(
+            v.update_account_clearing_pending(
+                &id,
+                draft("Renamed", "", "u", Some(b"new"), &[]),
+                Rename::default()
+            )
+            .is_err()
+        );
+        assert_eq!(v.account(&id).unwrap().platform.as_str(), "One");
+        assert!(v.save_pending_password().is_err());
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old");
+        assert!(pending_of(&v).is_some());
+        drop(v);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.accounts().len(), 1, "nor on disk");
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old");
+        assert_eq!(pending_of(&v), Some((target, b"copied".to_vec())));
+    }
+
+    #[test]
+    fn saving_pending_replaces_only_that_password() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let id = v
+            .add_account(draft("Site", "a@b.test", "user", Some(b"old"), &["tag"]))
+            .unwrap();
+        let other = v
+            .add_account(draft("Other", "", "o", Some(b"untouched"), &[]))
+            .unwrap();
+        let before = v.account(&id).unwrap().clone();
+        let history = read_account_history(&v, &id);
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old", "now cached");
+
+        v.set_pending_password(pending_draft(PendingTarget::Existing(id), b"new"))
+            .unwrap();
+        v.save_pending_password().unwrap();
+        assert_eq!(
+            password_of(&mut v, &id, 1).unwrap(),
+            b"new",
+            "not the cached one"
+        );
+        assert_eq!(password_of(&mut v, &other, 2).unwrap(), b"untouched");
+        let after = v.account(&id).unwrap();
+        assert_eq!(after.platform, before.platform, "not the sealed platform");
+        assert_eq!(after.email, before.email);
+        assert_eq!(after.username, before.username);
+        assert_eq!(after.tags, before.tags);
+        let now = read_account_history(&v, &id);
+        assert_ne!(now.password.current, history.password.current);
+        assert_eq!(now.platform.current, history.platform.current);
+        assert_eq!(pending_of(&v), None);
+
+        assert!(v.save_pending_password().is_err(), "nothing pending");
+        v.set_pending_password(pending_draft(PendingTarget::New, b"n"))
+            .unwrap();
+        assert!(
+            v.save_pending_password().is_err(),
+            "no account to save it to"
+        );
+        v.set_pending_password(pending_draft(PendingTarget::Existing([3; 16]), b"n"))
+            .unwrap();
+        assert!(matches!(v.save_pending_password(), Err(Error::NotFound)));
+        assert!(pending_of(&v).is_some());
+    }
+
+    #[test]
+    fn generated_and_pending_values_never_reach_the_file_in_the_clear() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let made = GeneratorOptions::default().generate().unwrap();
+        v.set_pending_password(pending_draft(PendingTarget::New, made.as_slice()))
+            .unwrap();
+        let read = || std::fs::read(&t.path).unwrap();
+        let absent = |bytes: &[u8]| {
+            for needle in [
+                made.as_slice(),
+                b"PendingPlatform",
+                b"Pending@example.test",
+                b"PendingUser",
+            ] {
+                assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+            }
+        };
+        absent(&read());
+        v.add_account_clearing_pending(draft("Saved", "", "u", Some(made.as_slice()), &[]))
+            .unwrap();
+        drop(v);
+        absent(&read());
     }
 
     #[test]

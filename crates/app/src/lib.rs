@@ -11,8 +11,9 @@ pub mod text;
 
 pub use apocra;
 pub use controller::{
-    Controller, CopyKind, CopyOutcome, DeleteApproval, Generation, OsLockEvent, OsLockOutcome,
-    ProfileStatus, Replacing, SettingChange, TimerEffect, UiPrefChange, UnlockOutcome,
+    Controller, CopyKind, CopyOutcome, DeleteApproval, EditFields, Generation, GeneratorChange,
+    OsLockEvent, OsLockOutcome, PendingOffer, ProfileStatus, Replacing, SaveQuestion,
+    SettingChange, TimerEffect, UiPrefChange, UnlockOutcome,
 };
 pub use options::{Location, Options};
 pub use page::{BackAction, ListTab, Page, SettingsSection};

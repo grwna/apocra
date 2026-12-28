@@ -42,6 +42,11 @@ with no installer, webview, separate runtime, or network access.
   support).
 - Lock when Windows locks or sleeps (on by default), optionally start in the
   tray when you sign in, and optionally show one-line compact rows.
+- Generate random passwords on the Edit page with **Generate** and **Options**
+  (length 8–64, character sets, avoid look-alikes, remembered per profile).
+  **Copy new** seals an unsaved password before copying so it survives lock,
+  quit or crash via the **Unsaved password** page; **Copy current password**
+  copies an existing account's saved password without displaying it.
 - Invalid-vault handling at startup: corrupt, older, or newer vault files show
   an invalid-vault screen instead of exiting or overwriting data.
 

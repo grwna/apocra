@@ -5,6 +5,7 @@ use super::app::{
     Surface, app, confirm_modal,
 };
 use super::filter_popup::{self, FilterKind};
+use super::generator_popup;
 use super::kit::*;
 use super::list;
 use super::profiles;
@@ -34,7 +35,9 @@ use apocra_app::startup::StartupState;
 use apocra_app::text::{
     MSG_MASTER_CHANGED, break_long_words, delete_confirm_message, delete_secret_confirm_message,
 };
-use apocra_app::{BackAction, ProfileStatus, SettingChange, UiPrefChange};
+use apocra_app::{
+    BackAction, EditFields, PendingOffer, ProfileStatus, SaveQuestion, SettingChange, UiPrefChange,
+};
 use std::io::Read;
 use std::path::PathBuf;
 use std::ptr::null_mut;
@@ -132,6 +135,12 @@ pub const ID_IMPORT_DETAIL: i32 = 212;
 pub const ID_IMPORT_CODE: i32 = 213;
 pub const ID_IMPORT_WARN: i32 = 214;
 
+// Password generator IDs (191-199, 215, 225-226).
+pub const ID_GEN: i32 = 191;
+pub const ID_GEN_OPTS: i32 = 192;
+pub const ID_COPY_NEW: i32 = 199;
+pub const ID_COPY_CURRENT: i32 = 215;
+
 // Secrets plan owns control IDs 217-224.
 pub const ID_TAB_ACCOUNTS: i32 = 217;
 pub const ID_TAB_SECRETS: i32 = 218;
@@ -141,6 +150,8 @@ pub const ID_SECRET_VALUE: i32 = 221;
 pub const ID_SECRET_VISIBLE: i32 = 222;
 pub const ID_SECRET_HIDDEN: i32 = 223;
 pub const ID_SECRET_SECRET: i32 = 224;
+pub const ID_PENDING_SAVE: i32 = 225;
+pub const ID_PENDING_DISCARD: i32 = 226;
 
 // Custom filter dropdown / required note IDs (230-239 claimed by UI polish plan).
 pub const ID_REQUIRED_NOTE: i32 = 230;
@@ -351,6 +362,7 @@ impl Surface {
                     | Page::EditSecret(_)
                     | Page::ChangeMaster
                     | Page::Tags
+                    | Page::PendingPassword
                     | Page::Import
                     | Page::Invalid { .. }
             ) {
@@ -369,7 +381,10 @@ impl Surface {
         let h = self.child(ID_STATUS);
         if !h.is_null() {
             (if error { Style::Error } else { Style::Small }).apply(h);
-            set_text(h, text);
+            let changed = set_text_if_changed(h, text);
+            if changed && matches!(self.page.get(), Page::Edit(_) | Page::PendingPassword) {
+                self.layout();
+            }
             invalidate(h);
         }
     }
@@ -789,6 +804,12 @@ impl Surface {
                 };
                 self.field(ID_PASS, cue, true);
                 self.button(ID_SHOW, BTN_SHOW, Style::Outline);
+                self.button(ID_GEN, "Generate", Style::Tonal);
+                self.button(ID_GEN_OPTS, "Options", Style::Outline);
+                self.button(ID_COPY_NEW, "Copy new", Style::Outline);
+                if id.is_some() {
+                    self.button(ID_COPY_CURRENT, "Copy current password", Style::Outline);
+                }
                 self.label(ID_LABEL_BASE + 4, "Tags", Style::PanelLabel);
                 self.button(ID_TAG_PICK, &self.edit_tag_button_text(), Style::Outline);
                 self.field(ID_TAG_NEW, "New tag", false);
@@ -799,6 +820,7 @@ impl Surface {
                      Use Show to check what you typed before saving.",
                     Style::PanelMuted,
                 );
+                self.label(ID_STATUS, "", Style::Small);
                 self.label(ID_ERROR, "", Style::Error);
                 self.button(ID_OK, "Save", Style::Primary);
                 self.button(ID_BACK, "Cancel", Style::Outline);
@@ -807,6 +829,33 @@ impl Surface {
                 self.required_label(ID_REQUIRED_NOTE, "* required fields");
                 let suggest_lb = suggest::create(self);
                 show(suggest_lb, false);
+            }
+            Page::PendingPassword => {
+                let offer = app().ctrl.borrow().pending_offer();
+                self.label(ID_TITLE, "Unsaved password", Style::Title);
+                let (hint, summary) = match offer {
+                    Some(offer) => {
+                        let hint = if offer.existing.is_some() {
+                            "A new password was copied before Apocra locked. Save replaces only \
+                             this account's password."
+                        } else {
+                            "A new password was copied before Apocra locked. Save opens New \
+                             account with these details filled and the password field empty."
+                        };
+                        (hint, format_pending_summary(&offer))
+                    }
+                    None => (
+                        "There is no unsaved password waiting to be saved.",
+                        String::new(),
+                    ),
+                };
+                self.label(ID_HINT, hint, Style::PanelMuted);
+                self.label(ID_LABEL_BASE, &summary, Style::PanelStrong);
+                self.label(ID_STATUS, "", Style::Small);
+                self.label(ID_ERROR, "", Style::Error);
+                self.button(ID_PENDING_SAVE, "Save", Style::Primary);
+                self.button(ID_COPY_NEW, "Copy", Style::Outline);
+                self.button(ID_PENDING_DISCARD, "Discard", Style::Danger);
             }
             Page::EditSecret(id) => {
                 let existing = id.and_then(|id| {
@@ -1252,6 +1301,9 @@ impl Surface {
             Page::Edit(_) => &[ID_PLATFORM],
             Page::EditSecret(_) => &[ID_SECRET_NAME],
             Page::Tags => &[ID_TAG_NAME, ID_BACK],
+            // No button gets default focus so repeated Enter from unlocking
+            // cannot trigger Save or Discard.
+            Page::PendingPassword => &[],
             Page::Import => match &*self.import_state.borrow() {
                 ImportPhase::Idle | ImportPhase::Problems { .. } => &[ID_IMPORT_CHOOSE, ID_BACK],
                 ImportPhase::Preview { .. } => &[ID_IMPORT_CONFIRM, ID_BACK],
@@ -1394,41 +1446,63 @@ impl Surface {
                 ],
             ),
             Page::Edit(_) => {
-                self.layout_panel_form(
-                    w,
-                    top,
-                    body_h,
-                    &[
-                        Slot::Text(ID_LABEL_BASE),
-                        Slot::Gap(4),
-                        Slot::Field(ID_PLATFORM),
-                        Slot::Gap(8),
-                        Slot::Text(ID_LABEL_BASE + 1),
-                        Slot::Gap(4),
-                        Slot::Field(ID_EMAIL),
-                        Slot::Gap(8),
-                        Slot::Text(ID_LABEL_BASE + 2),
-                        Slot::Gap(4),
-                        Slot::Field(ID_USER),
-                        Slot::Gap(8),
-                        Slot::Text(ID_LABEL_BASE + 3),
-                        Slot::Gap(4),
-                        Slot::FieldWith(ID_PASS, ID_SHOW),
-                        Slot::Gap(8),
-                        Slot::Text(ID_LABEL_BASE + 4),
-                        Slot::Gap(4),
-                        Slot::TagRow,
-                        Slot::Gap(6),
-                        Slot::Text(ID_HINT),
-                        Slot::Gap(6),
-                        Slot::Text(ID_ERROR),
-                        Slot::Gap(8),
-                        Slot::Buttons(&[ID_OK, ID_BACK, ID_OPEN_EXISTING]),
-                        Slot::Gap(8),
-                        Slot::Text(ID_REQUIRED_NOTE),
-                    ],
-                );
+                let has_current = !self.child(ID_COPY_CURRENT).is_null();
+                let mut slots: Vec<Slot> = vec![
+                    Slot::Text(ID_LABEL_BASE),
+                    Slot::Gap(4),
+                    Slot::Field(ID_PLATFORM),
+                    Slot::Gap(8),
+                    Slot::Text(ID_LABEL_BASE + 1),
+                    Slot::Gap(4),
+                    Slot::Field(ID_EMAIL),
+                    Slot::Gap(8),
+                    Slot::Text(ID_LABEL_BASE + 2),
+                    Slot::Gap(4),
+                    Slot::Field(ID_USER),
+                    Slot::Gap(8),
+                    Slot::Text(ID_LABEL_BASE + 3),
+                    Slot::Gap(4),
+                    Slot::FieldWith(ID_PASS, ID_SHOW),
+                    Slot::Gap(6),
+                    Slot::Buttons(&[ID_GEN, ID_GEN_OPTS, ID_COPY_NEW]),
+                ];
+                if has_current {
+                    slots.push(Slot::Gap(6));
+                    slots.push(Slot::Buttons(&[ID_COPY_CURRENT]));
+                }
+                slots.extend([
+                    Slot::Gap(8),
+                    Slot::Text(ID_LABEL_BASE + 4),
+                    Slot::Gap(4),
+                    Slot::TagRow,
+                    Slot::Gap(6),
+                    Slot::Text(ID_HINT),
+                    Slot::Gap(6),
+                    Slot::Text(ID_STATUS),
+                    Slot::Text(ID_ERROR),
+                    Slot::Gap(8),
+                    Slot::Buttons(&[ID_OK, ID_BACK, ID_OPEN_EXISTING]),
+                    Slot::Gap(8),
+                    Slot::Text(ID_REQUIRED_NOTE),
+                ]);
+                self.layout_panel_form(w, top, body_h, &slots);
             }
+            Page::PendingPassword => self.layout_panel_form(
+                w,
+                top,
+                body_h,
+                &[
+                    Slot::Text(ID_HINT),
+                    Slot::Gap(10),
+                    Slot::Text(ID_LABEL_BASE),
+                    Slot::Gap(8),
+                    Slot::Text(ID_STATUS),
+                    Slot::Gap(6),
+                    Slot::Text(ID_ERROR),
+                    Slot::Gap(12),
+                    Slot::Buttons(&[ID_PENDING_SAVE, ID_COPY_NEW, ID_PENDING_DISCARD]),
+                ],
+            ),
             Page::EditSecret(_) => {
                 self.layout_panel_form(
                     w,
@@ -2518,7 +2592,11 @@ pub fn on_click(s: &'static Surface, id: i32) {
             Page::Edit(account) => save_account(s, account),
             Page::EditSecret(secret) => save_secret(s, secret),
             Page::ChangeMaster => change_master(s),
-            Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => {}
+            Page::List
+            | Page::Tags
+            | Page::PendingPassword
+            | Page::Settings(_)
+            | Page::Invalid { .. } => {}
             Page::Import => {
                 // The borrow must end first: each action borrows it mutably.
                 let action = match &*s.import_state.borrow() {
@@ -2534,6 +2612,9 @@ pub fn on_click(s: &'static Surface, id: i32) {
             }
         },
         ID_BACK => {
+            if matches!(s.page.get(), Page::Edit(_)) && !confirm_leave_edit(s) {
+                return;
+            }
             let has_search = s.page.get() == Page::List && !get_text(s.child(ID_SEARCH)).is_empty();
             match s.page.get().back(s.is_popup(), has_search) {
                 // Where "locked" is depends on the selected profile.
@@ -2547,7 +2628,10 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_TAB_ACCOUNTS => switch_tab(s, ListTab::Accounts),
         ID_TAB_SECRETS => switch_tab(s, ListTab::Secrets),
         ID_ADD => match s.list.tab.get() {
-            ListTab::Accounts => s.goto(Page::Edit(None)),
+            ListTab::Accounts => {
+                app().ctrl.borrow_mut().begin_edit(None);
+                s.goto(Page::Edit(None));
+            }
             ListTab::Secrets => s.goto(Page::EditSecret(None)),
         },
         ID_SECRET_VISIBLE => set_secret_level(s, SecretLevel::Visible),
@@ -2602,9 +2686,19 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_TAG_ADD => add_edit_tag(s),
         ID_OPEN_EXISTING => {
             if let Some(existing) = s.duplicate_target.get() {
+                if !confirm_leave_edit(s) {
+                    return;
+                }
+                app().ctrl.borrow_mut().begin_edit(Some(existing));
                 s.goto(Page::Edit(Some(existing)));
             }
         }
+        ID_GEN => generate_password(s),
+        ID_GEN_OPTS => generator_popup::on_button(s, s.child(ID_GEN_OPTS)),
+        ID_COPY_NEW => copy_new_or_pending(s),
+        ID_COPY_CURRENT => app().copy_current(s),
+        ID_PENDING_SAVE => pending_save(s),
+        ID_PENDING_DISCARD => pending_discard(s),
         ID_START_FRESH => {
             if app().ctrl.borrow().uses_profiles() {
                 s.goto(Page::AddProfile { replacing: true });
@@ -2733,6 +2827,13 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_SECRET_VISIBLE => "Level: Visible",
         ID_SECRET_HIDDEN => "Level: Hidden",
         ID_SECRET_SECRET => "Level: Secret",
+        ID_GEN => "Generate",
+        ID_GEN_OPTS => "Options",
+        ID_COPY_NEW if s.page.get() == Page::PendingPassword => "Copy",
+        ID_COPY_NEW => "Copy new",
+        ID_COPY_CURRENT => "Copy current password",
+        ID_PENDING_SAVE => "Save",
+        ID_PENDING_DISCARD => "Discard",
         _ => BTN_UNKNOWN,
     }
 }
@@ -2839,6 +2940,9 @@ fn set_secret_level(s: &Surface, level: SecretLevel) {
 }
 
 fn on_row_click(s: &'static Surface, id: i32) {
+    if s.page.get() != Page::List {
+        return;
+    }
     let (row, slot) = list::split_row_id(id);
     if s.list.tab.get() == ListTab::Secrets {
         let Some(secret) = list::secret_at(s, row) else {
@@ -2904,6 +3008,7 @@ fn on_row_click(s: &'static Surface, id: i32) {
         }
         list::SLOT_EDIT => {
             report_press(s, RowButton::Edit.label(), Some(&account));
+            app().ctrl.borrow_mut().begin_edit(Some(account));
             s.goto(Page::Edit(Some(account)));
         }
         list::SLOT_DELETE => {
@@ -3154,6 +3259,41 @@ fn save_account(s: &'static Surface, account: Option<AccountId>) {
     // (auto-lock can fire while a modal message box is open).
     if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != Page::Edit(account) {
         return;
+    }
+
+    loop {
+        let field = get_secret(s.child(ID_PASS));
+        let next = app().ctrl.borrow().save_question(field.as_slice());
+        drop(field);
+        let question = match next {
+            Ok(Some(question)) => question,
+            Ok(None) => break,
+            Err(message) => {
+                s.set_message(&message, true);
+                return;
+            }
+        };
+        let (title, text, label) = match question {
+            SaveQuestion::DiscardCopied => (
+                "Discard copied password?",
+                "What you are saving differs from the password you copied. \
+                 Discard the copied password and save anyway?",
+                "Discard and save",
+            ),
+            SaveQuestion::ReplacePassword => (
+                "Replace password?",
+                "This replaces the saved password permanently. Save anyway?",
+                "Replace",
+            ),
+        };
+        if !confirm_modal(s.hwnd(), title, text, label) {
+            return;
+        }
+        if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != Page::Edit(account)
+        {
+            return;
+        }
+        app().ctrl.borrow_mut().confirm_save(question);
     }
 
     let password = get_secret(s.child(ID_PASS));
@@ -3918,6 +4058,176 @@ fn wrap_path(path: &str, width: usize) -> String {
         .map(|line| line.iter().collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+const PENDING_FIELD_MAX_CHARS: usize = 80;
+
+fn truncate_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= PENDING_FIELD_MAX_CHARS {
+        return break_long_words(trimmed);
+    }
+    let mut short: String = trimmed.chars().take(PENDING_FIELD_MAX_CHARS).collect();
+    short.push('\u{2026}');
+    break_long_words(&short)
+}
+
+fn format_pending_summary(offer: &PendingOffer) -> String {
+    let mut lines = Vec::new();
+    let platform = truncate_display(&offer.platform);
+    if !platform.is_empty() {
+        lines.push(format!("Platform: {platform}"));
+    }
+    let email = truncate_display(&offer.email);
+    if !email.is_empty() {
+        lines.push(format!("Email: {email}"));
+    }
+    let username = truncate_display(&offer.username);
+    if !username.is_empty() {
+        lines.push(format!("Username: {username}"));
+    }
+    if lines.is_empty() {
+        "Unnamed account".to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn generate_password(s: &Surface) {
+    let result = app().ctrl.borrow_mut().generate();
+    match result {
+        Ok(value) => {
+            set_secret(s.child(ID_PASS), value.as_slice());
+            s.set_message("", false);
+        }
+        Err(message) => s.set_message(&message, true),
+    }
+}
+
+fn copy_new_or_pending(s: &Surface) {
+    if s.page.get() == Page::PendingPassword {
+        app().copy_pending(s);
+        return;
+    }
+    let page = s.page.get();
+    let asks = {
+        let field = get_secret(s.child(ID_PASS));
+        app().ctrl.borrow().copy_new_asks(field.as_slice())
+    };
+    if asks {
+        let opened = app().ctrl.borrow().generation();
+        if !confirm_modal(
+            s.hwnd(),
+            "Discard copied password?",
+            "Replace the earlier unsaved password with this one?",
+            "Replace",
+        ) {
+            return;
+        }
+        if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != page {
+            return;
+        }
+    }
+    let platform = get_text(s.child(ID_PLATFORM));
+    let email = get_text(s.child(ID_EMAIL));
+    let username = get_text(s.child(ID_USER));
+    let field = get_secret(s.child(ID_PASS));
+    let fields = EditFields {
+        platform: &platform,
+        email: &email,
+        username: &username,
+    };
+    app().copy_new(s, fields, field.as_slice());
+}
+
+fn confirm_leave_edit(s: &Surface) -> bool {
+    let asks = app().ctrl.borrow().leave_asks();
+    if !asks {
+        let _ = app().ctrl.borrow_mut().leave_edit();
+        return true;
+    }
+    let page = s.page.get();
+    let opened = app().ctrl.borrow().generation();
+    if !confirm_modal(
+        s.hwnd(),
+        "Discard copied password?",
+        "Discard the copied password? This destroys the only copy.",
+        "Discard",
+    ) {
+        return false;
+    }
+    if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != page {
+        return false;
+    }
+    let result = app().ctrl.borrow_mut().leave_edit();
+    if let Err(message) = result {
+        s.set_message(&message, true);
+        return false;
+    }
+    true
+}
+
+fn pending_save(s: &Surface) {
+    let Some(offer) = app().ctrl.borrow().pending_offer() else {
+        s.goto(Page::List);
+        return;
+    };
+    if offer.existing.is_some() {
+        let opened = app().ctrl.borrow().generation();
+        let name = truncate_display(&offer.platform);
+        let msg = if name.is_empty() {
+            "Replace the saved password for this account permanently?".to_owned()
+        } else {
+            format!("Replace the saved password for \"{name}\" permanently?")
+        };
+        if !confirm_modal(s.hwnd(), "Save unsaved password?", &msg, "Save") {
+            return;
+        }
+        if !app().ctrl.borrow().still_unlocked_since(opened)
+            || s.page.get() != Page::PendingPassword
+        {
+            return;
+        }
+        let result = app().ctrl.borrow_mut().save_pending(opened);
+        match result {
+            Ok(()) => {
+                s.goto(Page::List);
+                app().refresh_other_list(s);
+            }
+            Err(message) => s.set_message(&message, true),
+        }
+    } else {
+        let result = app().ctrl.borrow_mut().begin_edit_pending();
+        match result {
+            Ok(offer) => {
+                s.goto(Page::Edit(None));
+                set_text(s.child(ID_PLATFORM), &offer.platform);
+                set_text(s.child(ID_EMAIL), &offer.email);
+                set_text(s.child(ID_USER), &offer.username);
+            }
+            Err(message) => s.set_message(&message, true),
+        }
+    }
+}
+
+fn pending_discard(s: &Surface) {
+    let opened = app().ctrl.borrow().generation();
+    if !confirm_modal(
+        s.hwnd(),
+        "Discard unsaved password?",
+        "Discard the copied password? This destroys the only copy.",
+        "Discard",
+    ) {
+        return;
+    }
+    if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != Page::PendingPassword {
+        return;
+    }
+    let result = app().ctrl.borrow_mut().discard_pending(opened);
+    match result {
+        Ok(()) => s.goto(Page::List),
+        Err(message) => s.set_message(&message, true),
+    }
 }
 
 #[cfg(test)]

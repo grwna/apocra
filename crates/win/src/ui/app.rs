@@ -4,6 +4,7 @@
 use super::clipboard;
 use super::debug_console;
 use super::filter_popup::{self, FilterPopupState};
+use super::generator_popup::{self, GeneratorPopupState};
 use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
@@ -25,8 +26,8 @@ use apocra::{
 };
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
 use apocra_app::{
-    Cleared, Controller, CopyKind, CopyOutcome, Generation, Location, OsLockEvent, OsLockOutcome,
-    Platform, ProfileStatus, Timer, TimerEffect, UnlockOutcome,
+    Cleared, Controller, CopyKind, CopyOutcome, EditFields, Generation, Location, OsLockEvent,
+    OsLockOutcome, Platform, ProfileStatus, Timer, TimerEffect, UnlockOutcome,
 };
 pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
@@ -474,6 +475,7 @@ impl Surface {
         self.profile_ids.borrow_mut().clear();
         self.acting_on.set(None);
         filter_popup::close();
+        generator_popup::close();
 
         // Always tear down the cached list when locking or showing auth/invalid pages.
         if matches!(
@@ -584,7 +586,7 @@ impl Surface {
         }
     }
 
-    fn set_edit_scroll(&self, next: i32) {
+    pub fn set_edit_scroll(&self, next: i32) {
         let clamped = next.clamp(0, self.edit_max_scroll.get());
         if clamped != self.edit_scroll.get() {
             self.edit_scroll.set(clamped);
@@ -600,6 +602,35 @@ impl Surface {
                     );
                 }
             }
+        }
+    }
+
+    pub fn scroll_focus_into_view(&self) {
+        if !self.is_scrollable_form() || self.edit_max_scroll.get() == 0 {
+            return;
+        }
+        let active = self.page_hwnd();
+        let focus = unsafe { GetFocus() };
+        if active.is_null() || focus.is_null() || unsafe { IsChild(active, focus) } == 0 {
+            return;
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetWindowRect(focus, &mut rc);
+            MapWindowPoints(null_mut(), active, (&raw mut rc).cast(), 2);
+        }
+        let page_h = self.edit_page_h.get();
+        let margin = scale(20, self.dpi.get());
+        let cur = self.edit_scroll.get();
+        if rc.top < margin {
+            self.set_edit_scroll(cur + rc.top - margin);
+        } else if rc.bottom > page_h - margin {
+            self.set_edit_scroll(cur + rc.bottom - (page_h - margin));
         }
     }
 
@@ -898,6 +929,7 @@ pub struct App {
     pub main: Surface,
     pub popup: Surface,
     pub filter_popup: FilterPopupState,
+    pub generator_popup: GeneratorPopupState,
     /// `None` under `--vault`, which has no "Start with Windows".
     pub startup: Option<startup::Entry>,
     notifications: Notifications,
@@ -908,7 +940,7 @@ pub struct App {
     pending_os_lock: Cell<Option<OsLockEvent>>,
     unlocking: Cell<bool>,
     popup_hidden_at: Cell<u64>,
-    hover: Cell<HWND>,
+    pub(super) hover: Cell<HWND>,
     title_hover: Cell<TitleBtn>,
     title_pressed: Cell<TitleBtn>,
     msg_taskbar_created: u32,
@@ -1113,7 +1145,7 @@ impl App {
     }
 
     /// Counts as user activity for the auto-lock timer.
-    fn touch(&self) {
+    pub(super) fn touch(&self) {
         let p = self.platform();
         self.ctrl.borrow_mut().touch(&p);
     }
@@ -1388,8 +1420,13 @@ impl App {
             tray::set_locked(self.main.hwnd(), true);
             return;
         }
-        self.main.goto(Page::List);
+        let next = self.ctrl.borrow().page_after_unlock();
+        self.main.goto(next);
         self.popup.goto(Page::List);
+        if next == Page::PendingPassword {
+            self.popup
+                .set_status("Unsaved password waiting in the main window.", false);
+        }
     }
 
     /// Locks immediately: keys and plaintext are wiped, and everything showing
@@ -1439,6 +1476,42 @@ impl App {
                 s.list.copied_secret.set(Some(secret));
                 list::bind(s);
             }
+        }
+    }
+
+    pub fn copy_new(&self, s: &Surface, fields: EditFields<'_>, value: &[u8]) {
+        let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
+        let outcome = self.ctrl.borrow_mut().copy_new(&p, fields, value);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => s.set_status(&status, false),
+        }
+    }
+
+    pub fn copy_current(&self, s: &Surface) {
+        let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
+        let outcome = self.ctrl.borrow_mut().copy_current(&p);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => s.set_status(&status, false),
+        }
+    }
+
+    pub fn copy_pending(&self, s: &Surface) {
+        let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
+        let outcome = self.ctrl.borrow_mut().copy_pending(&p);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => s.set_status(&status, false),
         }
     }
 
@@ -1585,6 +1658,7 @@ impl App {
             }
         }
         filter_popup::on_theme_changed();
+        generator_popup::on_theme_changed();
     }
 
     fn set_hover(&self, hwnd: HWND) {
@@ -2021,12 +2095,16 @@ fn on_activation(app: &App, s: &Surface, w: WPARAM) {
         }
     } else if s.is_main() {
         filter_popup::on_main_activated();
+        generator_popup::on_main_activated();
         // It may have been changed in Windows Settings meanwhile.
         pages::refresh_startup(s);
     }
 }
 
 fn on_dpi_changed(s: &Surface, dpi: i32, suggested: RECT) {
+    if s.is_main() {
+        generator_popup::close();
+    }
     s.set_dpi(dpi);
     if s.is_main() {
         unsafe {
@@ -2275,6 +2353,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_APP_CLICK => {
+                // Ignore clicks posted to a top-level window disabled by a modal.
+                if IsWindowEnabled(hwnd) == 0 {
+                    return 0;
+                }
                 pages::on_click(s, w as i32);
                 0
             }
@@ -2550,6 +2632,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         window: Window::Main,
                     });
                     filter_popup::close();
+                    generator_popup::close();
                     s.mask_revealed();
                     s.wipe_import_state();
                     app.wipe_typed_master(s);
@@ -2866,6 +2949,7 @@ pub fn run() {
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
         filter_popup: FilterPopupState::new(),
+        generator_popup: GeneratorPopupState::new(),
         startup,
         notifications: Notifications::new(),
         os_lock_cancels_copy: Cell::new(true),
@@ -2883,6 +2967,7 @@ pub fn run() {
     register_window_class();
     list::register();
     filter_popup::register();
+    generator_popup::register();
     create_window(
         &state.main,
         "Apocra",
@@ -2935,10 +3020,17 @@ pub fn run() {
         {
             continue;
         }
-        if filter_popup::handle_key(&msg) {
+        if filter_popup::handle_key(&msg) || generator_popup::handle_key(&msg) {
             continue;
         }
-        let handled = surface.is_some() && unsafe { IsDialogMessageW(root, &msg) } != 0;
+        let handled = (surface.is_some() || generator_popup::is_open_for(root))
+            && unsafe { IsDialogMessageW(root, &msg) } != 0;
+        if handled
+            && msg.message == WM_KEYDOWN
+            && let Some(s) = surface
+        {
+            s.scroll_focus_into_view();
+        }
         if !handled {
             unsafe {
                 TranslateMessage(&msg);

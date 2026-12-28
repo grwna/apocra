@@ -101,6 +101,43 @@ secrets take one line each in the window and the tray popup. Compact secrets
 show only name and key: **no value, and no Show button**. Copy and search work
 as before. To view a Hidden value, turn compact rows off.
 
+## Password generator
+
+On the **Add** or **Edit** account page, **Generate** fills the password field
+with a random password and keeps it masked (**Show** reveals it).
+
+- **Options** opens an overlay above the page with **Length** (8–64, default
+  20), checkboxes for lowercase, uppercase, digits and symbols
+  (``!@#$%^&*()-_=+[]{};:,.?``), and **Avoid look-alikes** (`0 O 1 l I`). At
+  least one character set must stay checked. Options are saved per profile.
+  Close the overlay with **Esc**, **Options**, or clicking outside.
+- **Copy new** seals the password in the vault before writing it to the
+  clipboard (with history/cloud exclusions and auto-clear). If sealing fails,
+  nothing is copied.
+- When editing an existing account, **Copy current password** copies its saved
+  password without displaying it in any control.
+- Saving a generated password on an existing account asks for confirmation once,
+  even if you edited the value afterwards. Cancel keeps the old password.
+
+### Unsaved password recovery
+
+If Apocra locks, quits, or crashes after **Copy new** and before **Save**, the
+next unlock opens the **Unsaved password** page in the main window (the tray
+popup unlocks to the list as usual). It names the account and never displays the
+password.
+
+- On an **existing account**, **Save** asks for confirmation and replaces only
+  that account's password.
+- On a **new or since-deleted account**, **Save** opens **New account** with
+  platform, email and username filled and the password field empty; saving uses
+  the sealed password.
+- **Copy** puts the pending password back on the clipboard.
+- **Discard** asks for confirmation and deletes the pending copy.
+- Repeated **Enter** on this page never triggers **Save** or **Discard** unless
+  that button has focus.
+- Leaving an Edit page with an unsaved copied password (**Cancel**, **Esc**, or
+  **Open existing**) asks before discarding it.
+
 ## Command-line options
 
 | Option | Effect |

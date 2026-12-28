@@ -24,6 +24,15 @@ Windows.*
   hidden in the tray at sign-in.
 - **Compact rows**, off by default, under **Settings → Appearance**: one line for
   each account and secret. Compact secrets show no value and no Show button.
+- **Password generator** on the Edit page: **Generate** fills the password
+  field masked (with **Show** to reveal), **Options** opens an overlay for
+  length (8–64, default 20), character sets (lowercase, uppercase, digits, 23
+  symbols), and avoiding look-alikes (`0 O 1 l I`), remembered per profile.
+  **Copy new** seals the password before copying so it survives lock, quit, or
+  crash and is offered on the **Unsaved password** page after the next unlock.
+  **Copy current password** copies an existing account's saved password without
+  displaying it. Saving a generated password on an existing account asks once
+  before replacing the old one.
 - The exe carries its name and version, which Windows shows in Task Manager and
   Startup settings.
 

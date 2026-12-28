@@ -231,6 +231,13 @@ pub enum Event {
     OsLockChanged {
         on: bool,
     },
+    // The generator. Lengths only, never which characters.
+    GeneratorOptionsChanged {
+        length: u8,
+    },
+    PasswordGenerated {
+        length: usize,
+    },
     MasterPasswordChanged,
     ImportFinished {
         added: usize,
@@ -355,7 +362,9 @@ impl Event {
             | Event::ImportRejected { .. } => (Vault, App),
             Event::SettingsChanged { .. }
             | Event::PrefsChanged { .. }
-            | Event::OsLockChanged { .. } => (App, Vault),
+            | Event::OsLockChanged { .. }
+            | Event::GeneratorOptionsChanged { .. } => (App, Vault),
+            Event::PasswordGenerated { .. } => (Crypto, App),
             Event::ProfileSelected { .. } => (User, App),
             Event::ProfileCreated { .. }
             | Event::ProfileRenamed { .. }
