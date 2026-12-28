@@ -133,3 +133,34 @@ impl Pending {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_raw(format: u8, kind: u8, id: AccountId, fields: [&[u8]; 4]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEAD_LEN + 4 * LEN_BYTES + 16);
+        out.push(format);
+        out.push(kind);
+        out.extend_from_slice(&id);
+        for field in fields {
+            out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+
+    #[test]
+    fn decode_rejects_unknown_format_for_existing_target() {
+        let id = [7u8; ID_LEN];
+        let valid = encode_raw(FORMAT, KIND_EXISTING, id, [b"p", b"e", b"u", b"pw"]);
+        let decoded = Pending::decode(&valid).expect("valid existing record decodes");
+        assert_eq!(decoded.target, PendingTarget::Existing(id));
+
+        let bad_format = encode_raw(2, KIND_EXISTING, id, [b"p", b"e", b"u", b"pw"]);
+        assert!(
+            Pending::decode(&bad_format).is_none(),
+            "format 2 with KIND_EXISTING must be rejected"
+        );
+    }
+}

@@ -755,6 +755,95 @@ fn pending_for_a_since_deleted_account_becomes_a_new_one() {
 }
 
 #[test]
+fn pending_for_deleted_account_does_not_match_another_account() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.save_account(
+        None,
+        AccountDraft {
+            platform: "Other",
+            email: "other@example.test",
+            username: "other",
+            password: Some(b"other-password"),
+            tags: &[],
+        },
+        Rename::default(),
+    )
+    .unwrap();
+    ctrl.begin_edit(Some(id));
+    copy_new(&mut ctrl, &env, SITE, b"copied");
+    ctrl.delete_account(&id).unwrap();
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+
+    let offer = ctrl.pending_offer().unwrap();
+    assert_eq!(offer.existing, None);
+    assert_eq!(offer.platform.as_str(), "Site");
+}
+
+#[test]
+fn pending_offer_uses_current_account_fields() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.begin_edit(Some(id));
+    let edited = EditFields {
+        platform: "Edited platform",
+        email: "edited@example.test",
+        username: "edited",
+    };
+    copy_new(&mut ctrl, &env, edited, b"copied");
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+
+    let offer = ctrl.pending_offer().unwrap();
+    assert_eq!(offer.existing, Some(id));
+    assert_eq!(offer.platform.as_str(), "Site");
+    assert_eq!(offer.email.as_str(), "me@example.test");
+    assert_eq!(offer.username.as_str(), "me");
+}
+
+#[test]
+fn end_generation_clears_edit_session() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.begin_edit(Some(id));
+    copy_new(&mut ctrl, &env, SITE, b"copied");
+    assert!(ctrl.leave_asks());
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+    assert!(!ctrl.leave_asks());
+    assert!(ctrl.generate().is_err());
+}
+
+#[test]
+fn copy_new_blank_on_restored_page_resets_discard_confirmed() {
+    let env = Env::new();
+    let (mut ctrl, _) = env.start();
+    ctrl.begin_edit(None);
+    copy_new(&mut ctrl, &env, NEW_SITE, b"earlier");
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+    ctrl.begin_edit_pending().unwrap();
+
+    assert_eq!(
+        ctrl.save_question(b"typed"),
+        Ok(Some(SaveQuestion::DiscardCopied))
+    );
+    ctrl.confirm_save(SaveQuestion::DiscardCopied);
+    assert_eq!(ctrl.save_question(b"typed"), Ok(None));
+
+    assert!(is_copied(&copy_new(&mut ctrl, &env, NEW_SITE, b"")));
+    assert_eq!(last_copy(&env).as_deref(), Some(&b"earlier"[..]));
+    assert!(ctrl.is_clip_pending());
+
+    assert_eq!(
+        ctrl.save_question(b"typed"),
+        Ok(Some(SaveQuestion::DiscardCopied)),
+        "copying the pending password again must reset discard_confirmed"
+    );
+}
+
+#[test]
 fn a_restored_password_is_not_dropped_unasked() {
     let env = Env::new();
     let (mut ctrl, _) = env.start();
@@ -948,41 +1037,33 @@ fn whatever_happens_a_copied_password_is_saved_or_discarded_knowingly() {
                     if stop {
                         continue;
                     }
-                    match save(&mut ctrl, target, fields, value) {
-                        Ok(true) => {
-                            if let Some(account) = target {
-                                if let Some(value) = value {
-                                    assert!(
-                                        !generated || agreed_replace,
-                                        "seed {seed} step {step}"
-                                    );
-                                    saved = value.to_vec();
-                                }
-                                if let Some(promise) = promised.as_ref().filter(|_| !agreed_discard)
-                                {
-                                    assert_eq!(
-                                        &env.saved(&account),
-                                        promise,
-                                        "seed {seed} step {step}"
-                                    );
-                                }
-                            } else if let Some(promise) =
-                                promised.as_ref().filter(|_| !agreed_discard)
-                            {
-                                let made = ctrl
-                                    .accounts()
-                                    .iter()
-                                    .find(|a| a.platform.as_str() == new_name)
-                                    .unwrap()
-                                    .id;
-                                assert_eq!(&env.saved(&made), promise, "seed {seed} step {step}");
+                    // A save that failed changes nothing, checked below.
+                    if let Ok(true) = save(&mut ctrl, target, fields, value) {
+                        if let Some(account) = target {
+                            if let Some(value) = value {
+                                assert!(!generated || agreed_replace, "seed {seed} step {step}");
+                                saved = value.to_vec();
                             }
-                            promised = None;
-                            page = None;
-                            restored = false;
+                            if let Some(promise) = promised.as_ref().filter(|_| !agreed_discard) {
+                                assert_eq!(
+                                    &env.saved(&account),
+                                    promise,
+                                    "seed {seed} step {step}"
+                                );
+                            }
+                        } else if let Some(promise) = promised.as_ref().filter(|_| !agreed_discard)
+                        {
+                            let made = ctrl
+                                .accounts()
+                                .iter()
+                                .find(|a| a.platform.as_str() == new_name)
+                                .unwrap()
+                                .id;
+                            assert_eq!(&env.saved(&made), promise, "seed {seed} step {step}");
                         }
-                        // A save that failed changes nothing, checked below.
-                        _ => {}
+                        promised = None;
+                        page = None;
+                        restored = false;
                     }
                 }
                 (Some(_), _) => {
