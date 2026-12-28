@@ -114,6 +114,9 @@ impl fmt::Display for Event {
             Event::Unlocked { accounts, damaged } => {
                 write!(f, "unlocked: {accounts} accounts, {damaged} damaged")
             }
+            Event::MalformedRows { count } => {
+                write!(f, "{count} rows skipped (malformed id)")
+            }
             Event::UnlockRejected => f.write_str("unlock rejected: wrong master password"),
             Event::Locked {
                 accounts_wiped,
@@ -159,6 +162,9 @@ impl fmt::Display for Event {
             Event::OsLock { cause, result } => write!(f, "{cause}: {result}"),
             Event::OsNotifications { kind, state } => write!(f, "{kind} notifications: {state}"),
             Event::StartupEntry { state } => write!(f, "start with Windows: {state}"),
+            Event::UpdateCheckStarted => f.write_str("update check started"),
+            Event::UpdateCheckResult { status } => write!(f, "update check: {status}"),
+            Event::UpdateApplyResult { status } => write!(f, "update apply: {status}"),
             Event::MasterPasswordChanged => {
                 f.write_str("master password changed: vault key re-wrapped")
             }

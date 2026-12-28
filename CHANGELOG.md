@@ -6,9 +6,6 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-*New features in this version have been tested under Wine and not yet fully tested on
-Windows.*
-
 ### Added
 
 - **Profiles:** several people sharing one Windows login can each keep a private
@@ -35,6 +32,14 @@ Windows.*
   before replacing the old one.
 - The exe carries its name and version, which Windows shows in Task Manager and
   Startup settings.
+- **Update checker:** checks GitHub Releases on app launch (on by default,
+  toggleable under **Settings → General**, with a manual **Check now** button)
+  and silently skips when offline. When a newer release is available, prompts
+  with **Update** (downloads the binary, verifies its SHA-256 hash against the
+  `SHA256SUMS.txt` release asset, replaces `apocra.exe`, and relaunches),
+  **Skip this version**, or **Remind me later** (until next launch).
+- Release checksums are now published as `SHA256SUMS.txt` and `SHA512SUMS.txt`
+  release assets rather than embedded in the release notes message.
 
 ### Changed
 
@@ -47,12 +52,12 @@ Windows.*
   vaults.** Turn it off under Settings → Security to keep the old behaviour.
 - Quit any running older Apocra before upgrading. Until then the vault is not moved.
 - `--vault` means a single vault without profiles, as before. `--vault`,
-  `--data-dir` or `--log-file` without a path, or joined to it with `=`, is now
-  an error.
+  `--data-dir`, and `--log-file` require a separate path argument; omitting the
+  path or joining it with `=` is rejected.
 - An unknown command-line option is now an error. Before, a misspelt one such as
-  `--data-dri` was ignored, and Apocra opened your real data.
-- With profiles, hiding the window or tray popup clears a master password typed
-  but not submitted, so the next person can't submit it.
+  `--vaul` was ignored, and Apocra opened your real data.
+- Hiding the window or tray popup now clears any master password typed but not
+  submitted, so the next person can't submit it.
 - A question or file dialog that is open when Apocra locks now closes and does
   nothing.
 
@@ -67,9 +72,28 @@ Windows.*
 - Pressing Enter on the CSV import page could crash Apocra.
 - A settings record of the wrong type in the file no longer stops the vault
   opening: the defaults apply.
+- A damaged database row with an unexpected column type no longer prevents
+  unlocking the rest of the vault.
+- Error messages inside panels now match the panel background instead of showing
+  a page-coloured band.
+- Moving Apocra to a monitor with different display scaling no longer leaves
+  filter dropdowns or dropdown menus with stale fonts or clipped rows.
+- Clicking **Show** on a partially visible bottom row in the Secrets list no
+  longer hides it again immediately.
+- Rapidly double-clicking an item in a filter dropdown now toggles it instead of
+  ignoring the second click.
+- Settings titles and descriptions no longer clip at the minimum 600 px window
+  width.
+- Opening the same vault through a path alias (junction, `subst` drive, or short
+  name) no longer starts a second Apocra process.
+- Rows with a malformed ID in a corrupted vault are now counted and reported in
+  the debug log instead of being skipped silently.
 
 ### Security
 
+- Copying a password or secret while the clipboard was busy could leave the
+  decrypted value cached in memory past its cache expiry time. The cache timer
+  is now always armed when a value is cached.
 - Vault files whose internal structure was altered (added triggers, tables,
   constraints) are refused with the invalid-vault screen. Such files could
   silently discard saved entries or keep old keys across a password change. This

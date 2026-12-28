@@ -4,10 +4,11 @@ use super::app::{Surface, app};
 use super::kit::*;
 use super::list;
 use super::pages;
+use super::popup;
 use apocra::TagId;
 use apocra::query::normalise;
 use std::cell::{Cell, RefCell};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::*;
@@ -23,7 +24,6 @@ pub const ID_FILTER_POPUP_LIST: i32 = 232;
 
 const ROW_H: i32 = 36;
 const MAX_VISIBLE_ROWS: i32 = 8;
-const REOPEN_GUARD_MS: u64 = 250;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
@@ -73,22 +73,7 @@ impl FilterPopupState {
 }
 
 pub fn register() {
-    let class = wide(CLASS);
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
-        lpfnWndProc: Some(wndproc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hinstance(),
-        hIcon: null_mut(),
-        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-        hbrBackground: null_mut(),
-        lpszMenuName: null(),
-        lpszClassName: class.as_ptr(),
-        hIconSm: null_mut(),
-    };
-    unsafe { RegisterClassExW(&wc) };
+    popup::register_class(&wide(CLASS), Some(wndproc));
 }
 
 fn hide_only() {
@@ -154,12 +139,31 @@ pub fn on_button(s: &Surface, kind: FilterKind, anchor: HWND) {
     }
     if let Some((closed_kind, at)) = st.last_inactive_close.get()
         && closed_kind == kind
-        && tick().saturating_sub(at) <= REOPEN_GUARD_MS
+        && popup::reopen_guarded(at, popup::REOPEN_GUARD_MS)
     {
         st.last_inactive_close.set(None);
         return;
     }
     open(s, kind, anchor);
+}
+
+fn apply_fonts(s: &Surface, hwnd: HWND) {
+    let body_font = s.fonts.borrow().body;
+    let search = dlg(hwnd, ID_FILTER_POPUP_SEARCH);
+    if !search.is_null() {
+        set_font(search, body_font);
+    }
+    let list = dlg(hwnd, ID_FILTER_POPUP_LIST);
+    if !list.is_null() {
+        set_font(list, body_font);
+    }
+}
+
+pub(super) fn refresh_fonts(s: &Surface) {
+    let hwnd = app().filter_popup.hwnd.get();
+    if !hwnd.is_null() {
+        apply_fonts(s, hwnd);
+    }
 }
 
 fn open(s: &Surface, kind: FilterKind, anchor: HWND) {
@@ -172,6 +176,7 @@ fn open(s: &Surface, kind: FilterKind, anchor: HWND) {
         st.open_kind.set(None);
         return;
     }
+    apply_fonts(s, hwnd);
     let search = dlg(hwnd, ID_FILTER_POPUP_SEARCH);
     if !search.is_null() {
         st.suppress_search.set(true);
@@ -200,22 +205,7 @@ fn ensure_window(s: &Surface) -> HWND {
     if !existing.is_null() {
         return existing;
     }
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            wide(CLASS).as_ptr(),
-            wide("").as_ptr(),
-            WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
-            0,
-            0,
-            s.hwnd(),
-            null_mut(),
-            hinstance(),
-            null(),
-        )
-    };
+    let hwnd = popup::create_popup_window(&wide(CLASS), s.hwnd(), WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
     if hwnd.is_null() {
         return hwnd;
     }
@@ -287,22 +277,8 @@ fn apply_bounds(activate: bool) {
         right: 0,
         bottom: 0,
     };
-    let work = unsafe {
-        GetWindowRect(anchor, &mut arc);
-        let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            info.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: GetSystemMetrics(SM_CXSCREEN),
-                bottom: GetSystemMetrics(SM_CYSCREEN),
-            }
-        }
-    };
+    unsafe { GetWindowRect(anchor, &mut arc) };
+    let work = popup::monitor_work_area(anchor);
     let row_count = st.rows.borrow().len();
     let mut w = (arc.right - arc.left).max(d(260));
     let max_w = (work.right - work.left).max(1);
@@ -626,7 +602,7 @@ unsafe extern "system" fn list_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     let st = &app().filter_popup;
-    if msg == WM_LBUTTONDOWN && app().must_defer() {
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && app().must_defer() {
         unsafe { PostMessageW(hwnd, msg, w, l) };
         return 0;
     }
@@ -644,7 +620,7 @@ unsafe extern "system" fn list_subclass_proc(
             }
             1
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let res = unsafe { SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, l) } as usize;
             if hiword(res) == 0 {
                 let index = loword(res) as usize;

@@ -3,7 +3,8 @@
 ![Apocra banner](assets/branding/banner-lean.jpg)
 
 A portable offline password manager for Windows. It ships as a single `.exe`
-with no installer, webview, separate runtime, or network access.
+with no installer, webview, or separate runtime. Vault data never leaves your
+machine.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 ![Size](https://img.shields.io/badge/size-3.2%20MB%20single%20exe-6CC49B?style=flat-square)
@@ -33,32 +34,23 @@ with no installer, webview, separate runtime, or network access.
 - Copy passwords, secret values, emails, and usernames directly from the main
   window or the system tray popup. Everything copied is excluded from Windows
   clipboard history and cloud sync, and cleared automatically after a delay.
-- Narrow down entries with live search, collapsible multi-select dropdown
-  filters (platform, email, tags), and a **Tags** management page.
-- Import accounts atomically from CSV under **Settings → General → Import from
-  CSV**, with full-file validation and a duplicate preview before saving.
-- Configure activity-based auto-lock, plaintext cache expiry, close-button
-  behaviour, and Light / Dark / System themes (with Windows High Contrast
-  support).
-- Lock when Windows locks or sleeps (on by default), optionally start in the
-  tray when you sign in, and optionally show one-line compact rows.
+- Activity-based auto-lock, automatic lock when Windows locks or sleeps, and
+  configurable plaintext cache expiry.
 - Generate random passwords on the Edit page with **Generate** and **Options**
   (length 8–64, character sets, avoid look-alikes, remembered per profile).
   **Copy new** seals an unsaved password before copying so it survives lock,
   quit or crash via the **Unsaved password** page; **Copy current password**
   copies an existing account's saved password without displaying it.
-- Invalid-vault handling at startup: corrupt, older, or newer vault files show
-  an invalid-vault screen instead of exiting or overwriting data.
 
 ## Quick start
 
-1. Download `apocra-v0.1.0-windows-x86_64.exe` and `SHA256SUMS` from
+1. Download `apocra-v0.1.0-windows-x86_64.exe` and `SHA256SUMS.txt` from
    [GitHub Releases](../../releases).
 2. Verify the download in PowerShell by comparing the printed hash to the value
-   in `SHA256SUMS`:
+   in `SHA256SUMS.txt`:
    ```powershell
    (Get-FileHash .\apocra-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
-   Get-Content .\SHA256SUMS
+   Get-Content .\SHA256SUMS.txt
    ```
 3. Run the executable directly; no installation is needed. *(The binary is
    currently unsigned, so Windows SmartScreen may warn on first launch.)*

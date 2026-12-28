@@ -204,6 +204,15 @@ pub enum Event {
         state: &'static str,
     },
 
+    // Updates (fixed labels only; never URLs, filenames, or bodies).
+    UpdateCheckStarted,
+    UpdateCheckResult {
+        status: &'static str,
+    },
+    UpdateApplyResult {
+        status: &'static str,
+    },
+
     // Vault lifecycle.
     VaultCreated,
     VaultOpened {
@@ -216,6 +225,9 @@ pub enum Event {
     Unlocked {
         accounts: usize,
         damaged: usize,
+    },
+    MalformedRows {
+        count: usize,
     },
     UnlockRejected,
     Locked {
@@ -340,7 +352,10 @@ impl Event {
             | Event::AppStopping
             | Event::Failed { .. }
             | Event::OsNotifications { .. }
-            | Event::StartupEntry { .. } => (App, App),
+            | Event::StartupEntry { .. }
+            | Event::UpdateCheckStarted
+            | Event::UpdateCheckResult { .. }
+            | Event::UpdateApplyResult { .. } => (App, App),
             Event::OsLock { .. } => (System, App),
             Event::WindowShown { .. }
             | Event::WindowHidden { .. }
@@ -355,6 +370,7 @@ impl Event {
             | Event::VaultRejected { .. }
             | Event::VaultSetAside
             | Event::Unlocked { .. }
+            | Event::MalformedRows { .. }
             | Event::UnlockRejected
             | Event::Locked { .. }
             | Event::MasterPasswordChanged

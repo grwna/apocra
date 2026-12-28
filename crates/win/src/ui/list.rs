@@ -272,7 +272,8 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
         .style_control(list, "DarkMode_Explorer");
     let empty = make(list, "STATIC", "", SS_CENTER | SS_NOPREFIX, 0, ID_EMPTY);
     Style::PanelMuted.apply(empty);
-    set_font(empty, s.fonts.borrow().for_style(Style::PanelMuted));
+    let muted_font = s.fonts.borrow().for_style(Style::PanelMuted);
+    set_font(empty, muted_font);
     list
 }
 
@@ -352,13 +353,15 @@ fn make_button(s: &Surface, list: HWND, row: usize, slot: i32, text: &str, style
         row_id(row, slot),
     );
     style.apply(b);
-    set_font(b, s.fonts.borrow().for_style(style));
+    let font = s.fonts.borrow().for_style(style);
+    set_font(b, font);
 }
 
 fn make_static(s: &Surface, list: HWND, row: usize, slot: i32, style: Style, flags: u32) {
     let h = make(list, "STATIC", "", flags, 0, row_id(row, slot));
     style.apply(h);
-    set_font(h, s.fonts.borrow().for_style(style));
+    let font = s.fonts.borrow().for_style(style);
+    set_font(h, font);
 }
 
 /// Grows the row pool to cover the current height. It never shrinks: a few
@@ -468,7 +471,8 @@ fn bind_secrets(s: &Surface) {
     // Mask a revealed Hidden secret as soon as its row scrolls out of view.
     let revealed_id = s.revealed.borrow().as_ref().map(|(id, _)| *id);
     if let Some(rid) = revealed_id {
-        let end = (top + fits).min(ids.len());
+        let visible_rows = ((h + rh - 1) / rh.max(1)).max(1) as usize;
+        let end = (top + visible_rows).min(ids.len());
         if !ids[top..end].contains(&rid) {
             s.clear_revealed_state();
             app().ctrl.borrow().cancel_reveal(&app().platform());
@@ -667,7 +671,8 @@ fn bind_secrets(s: &Surface) {
             let style_changed = Style::of(show_btn) != show_style;
             if style_changed {
                 show_style.apply(show_btn);
-                set_font(show_btn, s.fonts.borrow().for_style(show_style));
+                let show_font = s.fonts.borrow().for_style(show_style);
+                set_font(show_btn, show_font);
             }
             if text_changed || style_changed {
                 invalidate(show_btn);

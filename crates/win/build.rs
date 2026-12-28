@@ -1,5 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
+    check_manifest_version();
     // Embeds the icons and manifest (DPI awareness, modern common controls).
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
         embed_resource::compile("assets/app.rc", embed_resource::NONE)
@@ -7,6 +9,20 @@ fn main() {
             .expect("failed to embed Windows resources");
         embed_version();
     }
+}
+
+/// Ensures the embedded manifest version stays in sync with Cargo.toml.
+fn check_manifest_version() {
+    let expected = format!(r#"version="{}.0""#, env!("CARGO_PKG_VERSION"));
+    let manifest =
+        std::fs::read_to_string("assets/app.manifest").expect("failed to read assets/app.manifest");
+    let has_match = manifest
+        .lines()
+        .any(|line| line.contains(r#"name="Apocra""#) && line.contains(&expected));
+    assert!(
+        has_match,
+        "assets/app.manifest assemblyIdentity must contain {expected} to match Cargo.toml"
+    );
 }
 
 /// The version resource, which is what Task Manager and Settings name a startup

@@ -64,8 +64,8 @@ inside it also opens current data.
   any dialog opened before it.
 - Unlock keys are bound to the vault and wrapped key they came from, and results
   from before a lock or switch are dropped.
-- With profiles, hiding either window wipes a typed, unsubmitted master
-  password: the next person could otherwise press Enter on it.
+- Hiding either window wipes a typed, unsubmitted master password: the next
+  person could otherwise press Enter on it.
 - Running `--vault` on a profile's file while the app is open lets two processes
   use that file.
 
@@ -174,7 +174,8 @@ Check these before merging any change to `vault`, `crypto`, `secret`,
 
 ## Known limitations
 
-- Typed secrets may remain in hidden windows until their page is rebuilt
-  (master passwords only under `--vault`).
-- Malformed rows may be skipped silently.
-- Release binaries are not signed.
+- Passwords or secret values typed on Edit pages may remain in hidden controls
+  while the window is hidden in the tray, until the page is rebuilt or locked.
+  Typed master passwords are wiped on hide.
+- Release binaries are not signed. The update checker relies on HTTPS to pinned
+  GitHub release hosts and SHA-256 verification against `SHA256SUMS.txt`.

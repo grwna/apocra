@@ -12,12 +12,13 @@ use super::os_events::{self, Notifications};
 use super::pages::{
     self, ID_CONFIRM, ID_CURRENT, ID_EMAIL, ID_LOCK, ID_MASTER, ID_OK, ID_PLATFORM, ID_PROFILE_ADD,
     ID_PROFILE_PICKER, ID_PROFILE_REMOVE, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
-    ID_TAGS_SEARCH,
+    ID_TAGS_SEARCH, ID_UPDATE_LATER, ID_UPDATE_NOW, ID_UPDATE_SKIP, ID_UPDATE_STATUS,
 };
 use super::profiles;
 use super::startup;
 use super::suggest::{self, SuggestState};
 use super::tray;
+use super::update;
 use apocra::observe::{self, Event, Window};
 use apocra::vault::VaultKey;
 use apocra::{
@@ -25,15 +26,18 @@ use apocra::{
     SecretId, SecretLevel, TagId, ThemeChoice, UiPrefs, Vault,
 };
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
+use apocra_app::update::{ReleaseInfo, UpdateDecision};
 use apocra_app::{
     Cleared, Controller, CopyKind, CopyOutcome, EditFields, Generation, Location, OsLockEvent,
     OsLockOutcome, Platform, ProfileStatus, Timer, TimerEffect, UnlockOutcome,
 };
 pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -57,6 +61,8 @@ const WM_APP_DPI: u32 = WM_APP + 7;
 const WM_APP_ACTIVATION: u32 = WM_APP + 8;
 const WM_APP_OS_LOCK: u32 = WM_APP + 9;
 const WM_APP_AFTER_LOCK: u32 = WM_APP + 10;
+const WM_APP_UPDATE_CHECK: u32 = WM_APP + 11;
+const WM_APP_UPDATE_DONE: u32 = WM_APP + 12;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -76,6 +82,8 @@ const MENU_QUIT: u32 = 3;
 const WINDOW_CLASS: &str = "ApocraWindow";
 const PAGE_CLASS: &str = "ApocraPage";
 const MODAL_CLASS: &str = "ApocraModal";
+const BANNER_CLASS: &str = "ApocraUpdateBanner";
+const BANNER_HEIGHT: i32 = 44;
 const POPUP_W: i32 = 340;
 const POPUP_H: i32 = 460;
 /// Title-bar height in logical pixels (96 DPI). Adjust alongside `TITLEBAR_ICON_PX`
@@ -333,6 +341,18 @@ impl Surface {
         }
     }
 
+    pub fn content_top(&self) -> i32 {
+        self.top_offset() + self.banner_height()
+    }
+
+    fn banner_height(&self) -> i32 {
+        if self.is_main() && app().banner_visible() {
+            scale(BANNER_HEIGHT, self.dpi.get())
+        } else {
+            0
+        }
+    }
+
     pub fn window(&self) -> Window {
         match self.kind {
             Kind::Main => Window::Main,
@@ -407,7 +427,7 @@ impl Surface {
 
     fn page_bounds(&self) -> (i32, i32, i32, i32) {
         let (w, h) = client_size(self.hwnd());
-        let top = self.top_offset();
+        let top = self.content_top();
         (0, top, w, (h - top).max(0))
     }
 
@@ -447,7 +467,7 @@ impl Surface {
         if w == 0 || h == 0 {
             return;
         }
-        let top = self.top_offset();
+        let top = self.content_top();
         place_if_changed(active, 0, top, w, (h - top).max(0));
     }
 
@@ -571,6 +591,9 @@ impl Surface {
                 }
             }
         }
+        if self.is_main() {
+            app().sync_update_banner();
+        }
         if self.is_active() {
             pages::focus(self.default_focus());
         }
@@ -589,6 +612,8 @@ impl Surface {
     pub fn set_edit_scroll(&self, next: i32) {
         let clamped = next.clamp(0, self.edit_max_scroll.get());
         if clamped != self.edit_scroll.get() {
+            suggest::hide(self);
+            generator_popup::close();
             self.edit_scroll.set(clamped);
             self.layout();
             let active = self.page_hwnd.get();
@@ -636,7 +661,9 @@ impl Surface {
 
     fn set_dpi(&self, dpi: i32) {
         self.dpi.set(dpi);
-        *self.fonts.borrow_mut() = Fonts::new(dpi);
+        // Keep the old HFONT handles alive until every control has been re-fonted
+        // or destroyed below.
+        let _old_fonts = std::mem::replace(&mut *self.fonts.borrow_mut(), Fonts::new(dpi));
         self.reload_icons(dpi);
         if self.page.get() != Page::List {
             self.destroy_list_container();
@@ -646,12 +673,18 @@ impl Surface {
         unsafe extern "system" fn refont(child: HWND, surface: LPARAM) -> BOOL {
             // SAFETY: surface is the &Surface passed just below, valid for the call.
             let s = unsafe { &*(surface as *const Surface) };
-            set_font(child, s.fonts.borrow().for_style(Style::of(child)));
+            let font = s.fonts.borrow().for_style(Style::of(child));
+            set_font(child, font);
             1
         }
         let active = self.page_hwnd.get();
         if !active.is_null() {
             unsafe { EnumChildWindows(active, Some(refont), self as *const Surface as isize) };
+        }
+        if self.is_main() {
+            filter_popup::refresh_fonts(self);
+            generator_popup::refresh_fonts(self);
+            app().layout_update_banner();
         }
         self.layout();
         if self.page.get() == Page::List && !self.list.hwnd.get().is_null() {
@@ -939,6 +972,14 @@ pub struct App {
     /// A system lock put off by `defer_reentered`.
     pending_os_lock: Cell<Option<OsLockEvent>>,
     unlocking: Cell<bool>,
+    /// Handle to the single-instance mutex, released right before self-update
+    /// relaunches the new binary.
+    instance_mutex: Cell<HANDLE>,
+    /// Lazily created main-window banner shown only when an update is pending.
+    banner_hwnd: Cell<HWND>,
+    update_checking: Cell<bool>,
+    update_check_manual: Cell<bool>,
+    update_applying: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     pub(super) hover: Cell<HWND>,
     title_hover: Cell<TitleBtn>,
@@ -984,6 +1025,92 @@ struct UnlockDone {
     result: Result<VaultKey>,
 }
 
+static NEXT_UNLOCK_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UNLOCKS: Mutex<Option<HashMap<u64, UnlockDone>>> = Mutex::new(None);
+
+fn store_unlock_done(id: u64, done: UnlockDone) {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_unlock_done(id: u64) -> Option<UnlockDone> {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_unlocks() {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
+struct UpdateCheckDone {
+    manual: bool,
+    result: std::result::Result<ReleaseInfo, &'static str>,
+}
+
+struct UpdateApplyDone {
+    generation: Generation,
+    new_exe: PathBuf,
+    result: std::result::Result<(), &'static str>,
+}
+
+static NEXT_UPDATE_CHECK_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UPDATE_CHECKS: Mutex<Option<HashMap<u64, UpdateCheckDone>>> = Mutex::new(None);
+static NEXT_UPDATE_APPLY_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UPDATE_APPLIES: Mutex<Option<HashMap<u64, UpdateApplyDone>>> = Mutex::new(None);
+
+fn store_update_check(id: u64, done: UpdateCheckDone) {
+    let mut guard = PENDING_UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_update_check(id: u64) -> Option<UpdateCheckDone> {
+    let mut guard = PENDING_UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_update_checks() {
+    let mut guard = PENDING_UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
+fn store_update_apply(id: u64, done: UpdateApplyDone) {
+    let mut guard = PENDING_UPDATE_APPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_update_apply(id: u64) -> Option<UpdateApplyDone> {
+    let mut guard = PENDING_UPDATE_APPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_update_applies() {
+    let mut guard = PENDING_UPDATE_APPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        for (_, done) in map.drain() {
+            if done.result.is_ok() {
+                let _ = std::fs::remove_file(&done.new_exe);
+            }
+        }
+    }
+}
+
 impl App {
     /// The vault file in use: the selected profile's, or the `--vault` one.
     pub fn vault_path(&self) -> PathBuf {
@@ -998,12 +1125,9 @@ impl App {
         }
     }
 
-    /// On hiding, with profiles: someone else on this login could otherwise
-    /// open the window and press Enter on a master password left in it.
+    /// On hiding: someone else on this login could otherwise open the window
+    /// and press Enter on a master password left in it.
     fn wipe_typed_master(&self, s: &Surface) {
-        if self.single_vault.is_some() {
-            return;
-        }
         self.wipe_master_fields(s);
     }
 
@@ -1074,7 +1198,6 @@ impl App {
 
     /// After a lock: everything showing account data is torn down.
     fn show_locked(&self) {
-        tray::set_locked(self.main.hwnd(), true);
         // An open tag menu lists names.
         unsafe { EndMenu() };
         close_dialogs();
@@ -1092,6 +1215,7 @@ impl App {
         // A dialog or menu still being opened was missed above: look again once
         // its loop runs. This also wakes a modal loop, like `wake_modal`.
         unsafe { PostMessageW(self.main.hwnd(), WM_APP_AFTER_LOCK, 0, 0) };
+        tray::set_locked(self.main.hwnd(), self.is_locked());
     }
 
     /// A lock can arrive as a sent message, which is handled inside
@@ -1356,16 +1480,22 @@ impl App {
 
         let target = self.main.hwnd() as isize;
         let surface_is_popup = s.is_popup();
+        let unlock_id = NEXT_UNLOCK_ID.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let result = request.derive(password.as_slice());
             drop(password);
-            let done = Box::into_raw(Box::new(UnlockDone {
-                surface_is_popup,
-                requested,
-                result,
-            }));
-            // SAFETY: ownership of `done` passes to the WM_APP_UNLOCKED handler.
-            unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, done as isize) };
+            store_unlock_done(
+                unlock_id,
+                UnlockDone {
+                    surface_is_popup,
+                    requested,
+                    result,
+                },
+            );
+            if unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, unlock_id as isize) } == 0
+            {
+                let _ = take_unlock_done(unlock_id);
+            }
         });
     }
 
@@ -1596,10 +1726,342 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
+    pub(super) fn has_banner(&self) -> bool {
+        !self.banner_hwnd.get().is_null()
+    }
+
+    pub fn banner_visible(&self) -> bool {
+        self.main.page.get() != Page::PendingPassword
+            && self.ctrl.borrow().pending_update().is_some()
+    }
+
+    fn ensure_banner(&self) -> HWND {
+        let existing = self.banner_hwnd.get();
+        if !existing.is_null() {
+            return existing;
+        }
+        let main_hwnd = self.main.hwnd();
+        let banner = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                wide(BANNER_CLASS).as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                self.main.top_offset(),
+                0,
+                0,
+                main_hwnd,
+                null_mut(),
+                hinstance(),
+                null(),
+            )
+        };
+        if banner.is_null() {
+            return null_mut();
+        }
+        let status = make(
+            banner,
+            "STATIC",
+            "",
+            SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS | WS_CLIPSIBLINGS,
+            0,
+            ID_UPDATE_STATUS,
+        );
+        Style::PanelLabel.apply(status);
+        set_font(status, self.main.font(Style::PanelLabel));
+
+        for (id, label, style) in [
+            (ID_UPDATE_NOW, "Update", Style::Primary),
+            (ID_UPDATE_SKIP, "Skip this version", Style::Outline),
+            (ID_UPDATE_LATER, "Remind me later", Style::Outline),
+        ] {
+            let btn = make(
+                banner,
+                "BUTTON",
+                label,
+                BS_OWNERDRAW as u32 | WS_TABSTOP | WS_CLIPSIBLINGS,
+                0,
+                id,
+            );
+            style.apply(btn);
+            set_font(btn, self.main.font(style));
+        }
+        self.banner_hwnd.set(banner);
+        banner
+    }
+
+    fn destroy_banner(&self) {
+        let old = self.banner_hwnd.replace(null_mut());
+        if !old.is_null() {
+            unsafe { DestroyWindow(old) };
+        }
+    }
+
+    fn layout_update_banner(&self) {
+        let banner = self.banner_hwnd.get();
+        if banner.is_null() {
+            return;
+        }
+        let dpi = self.main.dpi.get();
+        let d = |v| scale(v, dpi);
+        let (w, _) = client_size(self.main.hwnd());
+        let bh = d(BANNER_HEIGHT);
+        let top = self.main.top_offset();
+        place_if_changed(banner, 0, top, w, bh);
+
+        let pad = d(12);
+        let gap = d(8);
+        let btn_h = d(28);
+        let btn_y = (bh - btn_h) / 2;
+
+        let mut x = w - pad;
+        for id in [ID_UPDATE_LATER, ID_UPDATE_SKIP, ID_UPDATE_NOW] {
+            let btn = dlg(banner, id);
+            if btn.is_null() {
+                continue;
+            }
+            set_font(btn, self.main.font(Style::of(btn)));
+            let bw = (text_width(btn, self.main.font(Style::of(btn))) + d(20)).max(d(64));
+            x -= bw;
+            place(btn, x, btn_y, bw, btn_h);
+            x -= gap;
+        }
+
+        let status = dlg(banner, ID_UPDATE_STATUS);
+        if !status.is_null() {
+            let font = self.main.font(Style::PanelLabel);
+            set_font(status, font);
+            let text_h = d(20);
+            place(status, pad, (bh - text_h) / 2, (x - pad).max(0), text_h);
+        }
+        invalidate(banner);
+    }
+
+    pub fn sync_update_banner(&self) {
+        let version = if self.main.page.get() == Page::PendingPassword {
+            None
+        } else {
+            self.ctrl.borrow().pending_update().map(|r| r.version)
+        };
+        let was_shown = !self.banner_hwnd.get().is_null();
+        if let Some(ver) = version {
+            let banner = self.ensure_banner();
+            if banner.is_null() {
+                return;
+            }
+            if !self.update_applying.get() {
+                let status = dlg(banner, ID_UPDATE_STATUS);
+                if !status.is_null() {
+                    set_text_if_changed(status, &format!("Apocra v{ver} is available"));
+                }
+                self.set_banner_buttons_enabled(true);
+            }
+            self.layout_update_banner();
+            unsafe {
+                SetWindowPos(
+                    banner,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            self.destroy_banner();
+        }
+        if was_shown != version.is_some() {
+            self.main.resize_page_container();
+            self.main.layout();
+        }
+    }
+
+    fn set_banner_buttons_enabled(&self, enabled: bool) {
+        let banner = self.banner_hwnd.get();
+        if banner.is_null() {
+            return;
+        }
+        for id in [ID_UPDATE_NOW, ID_UPDATE_SKIP, ID_UPDATE_LATER] {
+            let btn = dlg(banner, id);
+            if !btn.is_null() {
+                unsafe { EnableWindow(btn, i32::from(enabled)) };
+            }
+        }
+    }
+
+    fn set_banner_status(&self, text: &str) {
+        let banner = self.banner_hwnd.get();
+        if banner.is_null() {
+            return;
+        }
+        let status = dlg(banner, ID_UPDATE_STATUS);
+        if !status.is_null() {
+            set_text_if_changed(status, text);
+            invalidate(status);
+        }
+    }
+
+    pub fn begin_update_check(&self, manual: bool) {
+        if self.update_checking.get() {
+            if manual {
+                self.update_check_manual.set(true);
+            }
+            return;
+        }
+        self.update_check_manual.set(false);
+        self.update_checking.set(true);
+        observe::emit(|| Event::UpdateCheckStarted);
+
+        let target = self.main.hwnd() as isize;
+        let check_id = NEXT_UPDATE_CHECK_ID.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let result = update::fetch_latest_release();
+            store_update_check(check_id, UpdateCheckDone { manual, result });
+            if unsafe { PostMessageW(target as HWND, WM_APP_UPDATE_CHECK, 0, check_id as isize) }
+                == 0
+            {
+                let _ = take_update_check(check_id);
+            }
+        });
+    }
+
+    fn on_update_check_done(&self, done: UpdateCheckDone) {
+        self.update_checking.set(false);
+        let manual = done.manual || self.update_check_manual.replace(false);
+        let decision = self
+            .ctrl
+            .borrow_mut()
+            .on_update_check_result(done.result, manual);
+        match decision {
+            UpdateDecision::Prompt(release) => {
+                self.sync_update_banner();
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                    self.main
+                        .set_message(&format!("v{} available.", release.version), false);
+                }
+            }
+            UpdateDecision::UpToDate => {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                    self.main.set_message("You are up to date.", false);
+                }
+            }
+            UpdateDecision::ShowError(msg) => {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                    self.main.set_message(msg, true);
+                }
+            }
+            UpdateDecision::SilentIgnore => {}
+        }
+    }
+
+    pub fn begin_update_apply(&self) {
+        if self.update_applying.get() {
+            return;
+        }
+        let Some(release) = self.ctrl.borrow().pending_update().cloned() else {
+            return;
+        };
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.set_banner_status("Could not locate executable.");
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        };
+        let generation = self.ctrl.borrow().generation();
+        let new_exe = update::exe_with_suffix(&current_exe, ".new");
+        self.update_applying.set(true);
+        self.set_banner_buttons_enabled(false);
+        self.set_banner_status("Downloading and verifying…");
+
+        let target = self.main.hwnd() as isize;
+        let apply_id = NEXT_UPDATE_APPLY_ID.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let result = update::download_and_verify(&release, &new_exe);
+            store_update_apply(
+                apply_id,
+                UpdateApplyDone {
+                    generation,
+                    new_exe,
+                    result,
+                },
+            );
+            if unsafe { PostMessageW(target as HWND, WM_APP_UPDATE_DONE, 0, apply_id as isize) }
+                == 0
+                && let Some(done) = take_update_apply(apply_id)
+            {
+                let _ = std::fs::remove_file(&done.new_exe);
+            }
+        });
+    }
+
+    fn on_update_apply_done(&self, done: UpdateApplyDone) {
+        self.update_applying.set(false);
+        if self.ctrl.borrow().generation() != done.generation
+            || unsafe { IsWindowEnabled(self.main.hwnd()) } == 0
+            || self.main.page.get() == Page::PendingPassword
+            || self.ctrl.borrow().pending_update().is_none()
+        {
+            let _ = std::fs::remove_file(&done.new_exe);
+            return;
+        }
+        if let Err(msg) = done.result {
+            let _ = std::fs::remove_file(&done.new_exe);
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status(msg);
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        }
+        let Ok(current_exe) = std::env::current_exe() else {
+            let _ = std::fs::remove_file(&done.new_exe);
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status("Could not locate executable.");
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        };
+        if let Err(msg) = update::swap_binaries(&current_exe, &done.new_exe) {
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status(msg);
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        }
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        self.shutdown();
+        let mutex = self.instance_mutex.replace(null_mut());
+        if !mutex.is_null() {
+            unsafe { CloseHandle(mutex) };
+        }
+        let _ = update::relaunch(&current_exe, &args);
+        observe::emit(|| Event::UpdateApplyResult { status: "applied" });
+        observe::flush();
+        unsafe { PostQuitMessage(0) };
+    }
+
+    pub fn skip_pending_update(&self) {
+        let Some(ver) = self.ctrl.borrow().pending_update().map(|r| r.version) else {
+            return;
+        };
+        self.ctrl.borrow_mut().skip_update_version(ver);
+        self.sync_update_banner();
+    }
+
+    pub fn remind_update_later(&self) {
+        self.ctrl.borrow_mut().remind_update_later();
+        self.sync_update_banner();
+    }
+
     /// Runs on quit and at Windows session end.
     fn shutdown(&self) {
         let p = self.platform();
         self.ctrl.borrow_mut().shutdown(&p);
+        clear_pending_unlocks();
+        clear_pending_update_checks();
+        clear_pending_update_applies();
+        self.destroy_banner();
+        self.main.clear_revealed_state();
+        self.popup.clear_revealed_state();
+        filter_popup::close();
+        generator_popup::close();
         self.main.wipe_secret_fields();
         self.popup.wipe_secret_fields();
         self.main.wipe_import_state();
@@ -1631,24 +2093,26 @@ impl App {
         let theme = Theme::new(choice);
         observe::emit(|| Event::ThemeApplied { dark: theme.dark });
         *self.theme.borrow_mut() = theme;
+        let dark = {
+            let t = self.theme.borrow();
+            t.dark && !t.high_contrast
+        };
         for s in [&self.main, &self.popup] {
             if s.page.get() != Page::List {
                 s.destroy_list_container();
             }
-            self.theme.borrow().style_titlebar(s.hwnd());
-            unsafe extern "system" fn restyle(child: HWND, _: LPARAM) -> BOOL {
+            style_titlebar_dark(s.hwnd(), dark);
+            unsafe extern "system" fn restyle(child: HWND, dark: LPARAM) -> BOOL {
+                let use_dark = dark != 0;
                 if is_class(child, "combobox") {
-                    app().theme.borrow().style_control(child, "DarkMode_CFD");
+                    style_control_dark(child, "DarkMode_CFD", use_dark);
                 } else if is_class(child, super::list::LIST_CLASS) || is_class(child, PAGE_CLASS) {
-                    app()
-                        .theme
-                        .borrow()
-                        .style_control(child, "DarkMode_Explorer");
+                    style_control_dark(child, "DarkMode_Explorer", use_dark);
                 }
                 1
             }
             unsafe {
-                EnumChildWindows(s.hwnd(), Some(restyle), 0);
+                EnumChildWindows(s.hwnd(), Some(restyle), LPARAM::from(dark));
                 RedrawWindow(
                     s.hwnd(),
                     null(),
@@ -1659,6 +2123,17 @@ impl App {
         }
         filter_popup::on_theme_changed();
         generator_popup::on_theme_changed();
+        let banner = self.banner_hwnd.get();
+        if !banner.is_null() {
+            unsafe {
+                RedrawWindow(
+                    banner,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+        }
     }
 
     fn set_hover(&self, hwnd: HWND) {
@@ -1758,12 +2233,15 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
     let state_ptr = Box::into_raw(state);
     unsafe { SetWindowLongPtrW(modal, GWLP_USERDATA, state_ptr as isize) };
 
-    let fonts = app.main.fonts.borrow();
+    let (body_font, button_font) = {
+        let fonts = app.main.fonts.borrow();
+        (fonts.body, fonts.button)
+    };
     let pad = d(24);
     let lbl = make(modal, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 10);
     Style::PanelLabel.apply(lbl);
-    set_font(lbl, fonts.body);
-    let msg_h = text_height(lbl, w - pad * 2, fonts.body).max(d(56));
+    set_font(lbl, body_font);
+    let msg_h = text_height(lbl, w - pad * 2, body_font).max(d(56));
     place(lbl, pad, pad, w - pad * 2, msg_h);
 
     let btn_h = d(36);
@@ -1789,7 +2267,7 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         IDCANCEL,
     );
     Style::Outline.apply(cancel_btn);
-    set_font(cancel_btn, fonts.button);
+    set_font(cancel_btn, button_font);
     place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
 
     let del_btn = make(
@@ -1801,7 +2279,7 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         IDYES,
     );
     Style::DangerSolid.apply(del_btn);
-    set_font(del_btn, fonts.button);
+    set_font(del_btn, button_font);
     place(
         del_btn,
         w - pad - cancel_w - btn_gap - del_w,
@@ -1809,7 +2287,6 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         del_w,
         btn_h,
     );
-    drop(fonts);
 
     unsafe {
         EnableWindow(owner, 0);
@@ -1953,6 +2430,41 @@ unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     }
 }
 
+unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let top_level = unsafe { GetParent(hwnd) };
+    match msg {
+        WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
+            SendMessageW(top_level, msg, w, l)
+        },
+        WM_ERASEBKGND => {
+            let mut rc = unsafe { std::mem::zeroed::<RECT>() };
+            unsafe {
+                GetClientRect(hwnd, &mut rc);
+                FillRect(w as HDC, &rc, app().theme.borrow().panel_brush());
+            }
+            1
+        }
+        WM_PAINT => {
+            let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
+            let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let (w, h) = client_size(hwnd);
+            let theme = app().theme.borrow();
+            let line = RECT {
+                left: 0,
+                top: (h - 1).max(0),
+                right: w,
+                bottom: h,
+            };
+            unsafe {
+                FillRect(dc, &line, theme.divider_brush());
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
 unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetParent(hwnd) };
     match msg {
@@ -2034,7 +2546,7 @@ unsafe fn defer_reentered(
             WM_COMMAND | WM_CLOSE | WM_TIMER | WM_SIZE | WM_SETFOCUS | WM_VSCROLL
             | WM_MOUSEWHEEL | WM_APP_TRAY | WM_APP_UNLOCKED | WM_APP_CLICK | WM_APP_QUIT
             | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION | WM_APP_OS_LOCK
-            | WM_APP_AFTER_LOCK => {
+            | WM_APP_AFTER_LOCK | WM_APP_UPDATE_CHECK | WM_APP_UPDATE_DONE => {
                 PostMessageW(hwnd, msg, w, l);
                 Some(0)
             }
@@ -2103,6 +2615,7 @@ fn on_activation(app: &App, s: &Surface, w: WPARAM) {
 
 fn on_dpi_changed(s: &Surface, dpi: i32, suggested: RECT) {
     if s.is_main() {
+        filter_popup::close();
         generator_popup::close();
     }
     s.set_dpi(dpi);
@@ -2336,7 +2849,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         app.touch();
                         pages::on_listbox_selchange(s, id);
                     }
-                    CBN_SELCHANGE => {
+                    CBN_SELCHANGE
+                        if matches!(
+                            id,
+                            pages::ID_AUTOLOCK | pages::ID_CACHE | pages::ID_CLIPCLEAR
+                        ) =>
+                    {
                         app.touch();
                         pages::on_combo_changed(s, id);
                     }
@@ -2375,9 +2893,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_APP_UNLOCKED => {
-                // SAFETY: created by Box::into_raw in begin_unlock, delivered once.
-                let done = Box::from_raw(l as *mut UnlockDone);
-                app.on_unlock_done(*done);
+                if let Some(done) = take_unlock_done(l as u64) {
+                    app.on_unlock_done(done);
+                }
+                0
+            }
+            WM_APP_UPDATE_CHECK if s.is_main() => {
+                if let Some(done) = take_update_check(l as u64) {
+                    app.on_update_check_done(done);
+                }
+                0
+            }
+            WM_APP_UPDATE_DONE if s.is_main() => {
+                if let Some(done) = take_update_apply(l as u64) {
+                    app.on_update_apply_done(done);
+                }
                 0
             }
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST if s.is_main() => {
@@ -2497,7 +3027,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let on_panel = msg == WM_CTLCOLORLISTBOX || style.is_on_panel();
                 let text = if style.is_muted_text() {
                     theme.muted
-                } else if style == Style::Error {
+                } else if matches!(style, Style::Error | Style::PanelError) {
                     theme.danger
                 } else {
                     theme.text
@@ -2525,6 +3055,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_SIZE => {
+                if s.is_main() {
+                    app.layout_update_banner();
+                }
                 s.resize_page_container();
                 s.layout();
                 0
@@ -2654,6 +3187,7 @@ fn register_window_class() {
     let class = wide(WINDOW_CLASS);
     let page_class = wide(PAGE_CLASS);
     let modal_class = wide(MODAL_CLASS);
+    let banner_class = wide(BANNER_CLASS);
     unsafe {
         let icon = LoadIconW(hinstance(), wide_id(tray::ICON_APP));
         let wc = WNDCLASSEXW {
@@ -2703,6 +3237,22 @@ fn register_window_class() {
             hIconSm: icon,
         };
         RegisterClassExW(&mc);
+
+        let bc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(banner_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance(),
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: banner_class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&bc);
     }
 }
 
@@ -2760,18 +3310,52 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Names an instance after a path: a vault under `--vault`, the data directory
-/// in profiles mode. Must stay as v0.1.0 computed it, so adoption can tell
-/// whether that version has the single vault open.
+/// Names an instance after a canonicalized path: a vault under `--vault`, the
+/// data directory in profiles mode.
 fn instance_tag(path: &Path) -> String {
-    format!("Apocra-{:016x}", hash_lowered(&path.to_string_lossy()))
+    format!("Apocra-{:016x}", hash_lowered(&canonical_path_key(path)))
 }
 
 fn profiles_tag(root: &Path) -> String {
     format!(
         "Apocra-profiles-{:016x}",
-        hash_lowered(&root.to_string_lossy())
+        hash_lowered(&canonical_path_key(root))
     )
+}
+
+/// Resolves junctions, symlinks, `subst` drives, and 8.3 short names where the
+/// path (or an existing ancestor) exists, normalizing ASCII case.
+fn canonical_path_key(path: &Path) -> String {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        let Some(name) = existing.file_name() else {
+            return path.to_string_lossy().to_ascii_lowercase();
+        };
+        tail.push(name);
+        match existing.parent() {
+            Some(parent) if parent != existing => existing = parent,
+            _ => return path.to_string_lossy().to_ascii_lowercase(),
+        }
+    }
+    let resolved = match std::fs::canonicalize(existing) {
+        Ok(mut base) => {
+            for component in tail.into_iter().rev() {
+                base.push(component);
+            }
+            base
+        }
+        Err(_) => path.to_path_buf(),
+    };
+    let text = resolved.to_string_lossy();
+    let normalized = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        text.into_owned()
+    };
+    normalized.to_ascii_lowercase()
 }
 
 fn hash_lowered(text: &str) -> u64 {
@@ -2852,11 +3436,15 @@ pub fn run() {
     };
     let msg_activate = unsafe { RegisterWindowMessageW(wide(&format!("{tag}-activate")).as_ptr()) };
 
-    // The handle stays open for the life of the process, holding the name.
-    unsafe {
-        CreateMutexW(null(), 0, wide(&tag).as_ptr());
+    // The handle stays open for the life of the process (or until self-update
+    // releases it right before relaunch), holding the name.
+    let instance_mutex = unsafe {
+        let handle = CreateMutexW(null(), 0, wide(&tag).as_ptr());
         // Access denied is an instance we may not open, such as an elevated one.
         if matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED) {
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
             AllowSetForegroundWindow(ASFW_ANY);
             PostMessageW(HWND_BROADCAST, msg_activate, 0, 0);
             return;
@@ -2866,7 +3454,10 @@ pub fn run() {
             dwICC: ICC_STANDARD_CLASSES,
         };
         InitCommonControlsEx(&controls);
-    }
+        handle
+    };
+
+    update::cleanup_stale_binaries();
 
     if options.debug
         && let Some(problem) = debug_console::start(options.log_file.as_deref(), request_quit)
@@ -2912,7 +3503,13 @@ pub fn run() {
                 Some(newer) => Page::Invalid { newer },
                 None => Page::initial(vault.is_some()),
             };
-            (Controller::new(vault, tick()), Some(path), page)
+            let mut ctrl = Controller::new(vault, tick());
+            let state_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            ctrl.set_update_state_dir(state_dir);
+            (ctrl, Some(path), page)
         }
         Location::DataDir(root) => {
             // The data directory is logged, and profiles only by their random ids.
@@ -2955,6 +3552,11 @@ pub fn run() {
         os_lock_cancels_copy: Cell::new(true),
         pending_os_lock: Cell::new(None),
         unlocking: Cell::new(false),
+        instance_mutex: Cell::new(instance_mutex),
+        banner_hwnd: Cell::new(null_mut()),
+        update_checking: Cell::new(false),
+        update_check_manual: Cell::new(false),
+        update_applying: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
         title_hover: Cell::new(TitleBtn::None),
@@ -3004,6 +3606,10 @@ pub fn run() {
 
     if !start_in_tray || !ready_for_tray {
         state.show_main();
+    }
+
+    if state.ctrl.borrow().should_check_update_on_launch() {
+        state.begin_update_check(false);
     }
 
     let mut msg = unsafe { std::mem::zeroed::<MSG>() };

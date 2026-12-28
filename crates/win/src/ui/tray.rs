@@ -50,6 +50,9 @@ pub fn add(hwnd: HWND, callback_msg: u32, locked: bool) {
         Shell_NotifyIconW(NIM_ADD, &data);
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &data);
+        if !data.hIcon.is_null() {
+            DestroyIcon(data.hIcon);
+        }
     }
 }
 
@@ -57,7 +60,12 @@ pub fn set_locked(hwnd: HWND, locked: bool) {
     let mut data = base(hwnd);
     set_appearance(&mut data, locked);
     // SAFETY: as in add().
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+        if !data.hIcon.is_null() {
+            DestroyIcon(data.hIcon);
+        }
+    }
 }
 
 pub fn remove(hwnd: HWND) {

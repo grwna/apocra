@@ -69,7 +69,8 @@ pub fn command(exe: &str, data_dir: Option<&str>) -> Result<String, CommandError
 /// everything written here does.
 fn split(command: &str) -> Option<(&str, &str)> {
     let (exe, rest) = command.strip_prefix('"')?.split_once('"')?;
-    (!exe.is_empty()).then_some((exe, rest))
+    let valid_boundary = rest.is_empty() || rest.starts_with([' ', '\t']);
+    (!exe.is_empty() && valid_boundary).then_some((exe, rest))
 }
 
 /// The exe a stored command starts.

@@ -6,7 +6,9 @@ import pathlib
 import re
 
 
-def build_release_notes(version: str, changelog: str, generated: str, checksums: str) -> str:
+def build_release_notes(
+    version: str, changelog: str, generated: str, checksums: str | None = None
+) -> str:
     """Combines changelog notes, generated PR/contributor lists, and checksums."""
     # Extract the matching ## [<version>] section from CHANGELOG.md.
     pattern = rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)"
@@ -39,7 +41,8 @@ def build_release_notes(version: str, changelog: str, generated: str, checksums:
         parts.append("## Merged PRs\n\n" + "\n".join(prs))
     if full_log:
         parts.append(full_log)
-    parts.append(checksums.strip())
+    if checksums and checksums.strip():
+        parts.append(checksums.strip())
     if contrib:
         parts.append("## New Contributors\n\n" + "\n".join(contrib))
 
@@ -70,8 +73,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checksums",
         type=pathlib.Path,
-        required=True,
-        help="Path to the checksums markdown file.",
+        default=None,
+        help="Optional path to the verification/checksums markdown file.",
     )
     parser.add_argument(
         "--output",
@@ -87,7 +90,7 @@ def main() -> None:
     version = args.version.removeprefix("v")
     changelog = args.changelog.read_text(encoding="utf-8")
     generated = args.generated_notes.read_text(encoding="utf-8")
-    checksums = args.checksums.read_text(encoding="utf-8")
+    checksums = args.checksums.read_text(encoding="utf-8") if args.checksums else None
 
     notes = build_release_notes(version, changelog, generated, checksums)
     args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -540,8 +540,8 @@ struct TagRegistry {
 }
 
 impl TagRegistry {
-    fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut out = Zeroizing::new(Vec::new());
         out.push(TAG_REGISTRY_FORMAT);
         let count: u32 = self
             .entries
@@ -603,6 +603,9 @@ impl TagRegistry {
         }
         let deleted_count = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
         at += 4;
+        if deleted_count.checked_mul(16 + REV_LEN) != Some(bytes.len() - at) {
+            return None;
+        }
         let mut deleted = Vec::with_capacity(deleted_count);
         for _ in 0..deleted_count {
             let id: TagId = bytes.get(at..at + 16)?.try_into().ok()?;
@@ -775,6 +778,7 @@ struct Unlocked {
     key: SecretBuf,
     accounts: Vec<Account>,
     secrets: Vec<SecretEntry>,
+    malformed_rows: usize,
     registry: TagRegistry,
     tags_sorted: Vec<Tag>,
     settings: Settings,
@@ -958,34 +962,84 @@ fn verify_schema(conn: &Connection) -> Result<()> {
     if matches { Ok(()) } else { Err(unexpected()) }
 }
 
-/// Renames an invalid vault file (and its rollback journal if present) aside
-/// without overwriting any existing file.
+const MAX_WRAPPED_KEY_LEN: i64 = 1024;
+const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn path_present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn value_as_blob(value: rusqlite::types::Value) -> Option<Vec<u8>> {
+    match value {
+        rusqlite::types::Value::Blob(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Renames an invalid vault file (and its rollback journal, WAL, and SHM
+/// sidecars if present) aside without overwriting any existing file or symlink.
 pub fn set_aside(path: &Path, stamp: &str) -> Result<PathBuf> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or(Error::Invalid("Invalid vault path."))?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let src_journal = parent.join(format!("{file_name}-journal"));
+    let src_sidecars: Vec<PathBuf> = SIDECARS
+        .iter()
+        .map(|s| parent.join(format!("{file_name}{s}")))
+        .collect();
 
     let mut suffix = 1u32;
-    let (dest, dest_journal) = loop {
+    let (dest, dest_sidecars) = loop {
         let name = if suffix == 1 {
             format!("{file_name}.invalid-{stamp}")
         } else {
             format!("{file_name}.invalid-{stamp}-{suffix}")
         };
         let candidate = parent.join(&name);
-        let candidate_journal = parent.join(format!("{name}-journal"));
-        if !candidate.exists() && !candidate_journal.exists() {
-            break (candidate, candidate_journal);
+        let candidates: Vec<PathBuf> = SIDECARS
+            .iter()
+            .map(|s| parent.join(format!("{name}{s}")))
+            .collect();
+        let mut occupied = path_present(&candidate)?;
+        if !occupied {
+            for c in &candidates {
+                if path_present(c)? {
+                    occupied = true;
+                    break;
+                }
+            }
         }
-        suffix += 1;
+        if !occupied {
+            break (candidate, candidates);
+        }
+        suffix = suffix
+            .checked_add(1)
+            .ok_or(Error::Invalid("Too many set-aside vaults."))?;
     };
 
     std::fs::rename(path, &dest)?;
-    if src_journal.exists() {
-        std::fs::rename(&src_journal, &dest_journal)?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = vec![(path.to_path_buf(), dest.clone())];
+    for (src, dst) in src_sidecars.iter().zip(dest_sidecars.iter()) {
+        if path_present(src)? {
+            if let Err(err) = std::fs::rename(src, dst) {
+                for (orig, target) in moved.into_iter().rev() {
+                    let _ = std::fs::rename(target, orig);
+                }
+                return Err(err.into());
+            }
+            moved.push((src.clone(), dst.clone()));
+        }
     }
     observe::emit(|| Event::VaultSetAside);
     Ok(dest)
@@ -1085,9 +1139,17 @@ fn clear_pending(conn: &Connection) -> Result<()> {
 }
 
 fn require_meta<const N: usize>(conn: &Connection, key: &'static str) -> Result<[u8; N]> {
-    get_meta(conn, key)?
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| reject_vault("missing or invalid header", Error::UnsupportedFormat))
+    match get_meta(conn, key) {
+        Ok(Some(v)) => v
+            .try_into()
+            .ok()
+            .ok_or_else(|| reject_vault("missing or invalid header", Error::UnsupportedFormat)),
+        Ok(None) | Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => Err(reject_vault(
+            "missing or invalid header",
+            Error::UnsupportedFormat,
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 fn kdf_bytes(kdf: KdfParams) -> [u8; 12] {
@@ -1236,8 +1298,10 @@ impl Vault {
     /// As [`Vault::create`] with explicit KDF costs, so tests can run quickly.
     pub fn create_with_kdf(path: &Path, master: &[u8], kdf: KdfParams) -> Result<Self> {
         check_master(master)?;
-        if path.exists() {
-            return Err(Error::AlreadyExists);
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(Error::AlreadyExists),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -1264,25 +1328,38 @@ impl Vault {
         )?;
 
         // Built under a temporary name and renamed once complete, so a crash
-        // here can never leave a half-made file that blocks first-run setup.
-        let tmp = path.with_extension("db.creating");
-        let _ = std::fs::remove_file(&tmp);
-        let mut conn = open_connection(&tmp)?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(&format!(
-            "PRAGMA application_id = {APPLICATION_ID};
-             PRAGMA user_version = {SCHEMA_VERSION};"
-        ))?;
-        for (_, sql) in SCHEMA {
-            tx.execute_batch(sql)?;
+        // here can never leave a half-made file that blocks initial setup.
+        let tmp = sidecar_path(path, ".creating");
+        let remove_tmp = |tmp: &Path| {
+            let _ = std::fs::remove_file(tmp);
+            for s in SIDECARS {
+                let _ = std::fs::remove_file(sidecar_path(tmp, s));
+            }
+        };
+        remove_tmp(&tmp);
+        let write_result = (|| -> Result<()> {
+            let mut conn = open_connection(&tmp)?;
+            let tx = conn.transaction()?;
+            tx.execute_batch(&format!(
+                "PRAGMA application_id = {APPLICATION_ID};
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?;
+            for (_, sql) in SCHEMA {
+                tx.execute_batch(sql)?;
+            }
+            put_meta(&tx, "vault_id", &vault_id)?;
+            put_meta(&tx, "salt", &salt)?;
+            put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
+            put_meta(&tx, "wrapped_key", &wrapped_key)?;
+            put_meta(&tx, "key_history", &key_history_ct)?;
+            tx.commit()?;
+            drop(conn);
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            remove_tmp(&tmp);
+            return Err(err);
         }
-        put_meta(&tx, "vault_id", &vault_id)?;
-        put_meta(&tx, "salt", &salt)?;
-        put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
-        put_meta(&tx, "wrapped_key", &wrapped_key)?;
-        put_meta(&tx, "key_history", &key_history_ct)?;
-        tx.commit()?;
-        drop(conn);
         std::fs::rename(&tmp, path)?;
 
         let conn = open_connection(path)?;
@@ -1336,14 +1413,30 @@ impl Vault {
             ));
         }
         verify_schema(&conn)?;
+        let wrapped_key: Vec<u8> = conn
+            .query_row(
+                "SELECT CASE WHEN typeof(value) = 'blob' AND length(value) <= ?2 THEN value END
+                 FROM meta WHERE key = ?1",
+                params!["wrapped_key", MAX_WRAPPED_KEY_LEN],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+            .flatten()
+            .ok_or_else(|| {
+                reject_vault("missing or invalid wrapped key", Error::UnsupportedFormat)
+            })?;
+        observe::emit(|| Event::DbRead {
+            target: "wrapped_key",
+            account: None,
+            value: Some(Blob::of_stored(&wrapped_key)),
+        });
         let header = UnlockRequest {
             vault_id: require_meta(&conn, "vault_id")?,
             salt: require_meta(&conn, "salt")?,
             kdf: kdf_from_bytes(require_meta(&conn, "kdf")?)
                 .validate()
                 .map_err(|e| reject_vault("invalid kdf params", e))?,
-            wrapped_key: get_meta(&conn, "wrapped_key")?
-                .ok_or_else(|| reject_vault("missing wrapped key", Error::UnsupportedFormat))?,
+            wrapped_key,
         };
         // Vaults made before these preferences existed have no row: defaults apply.
         let ui_prefs = get_optional_meta(&conn, "ui_prefs")?
@@ -1380,8 +1473,9 @@ impl Vault {
         let key = key.key;
         let registry = self.load_tag_registry(&key)?;
         let known_ids: HashSet<TagId> = registry.entries.iter().map(|e| e.id).collect();
-        let accounts = self.load_accounts(&key, &known_ids)?;
-        let secrets = self.load_secrets(&key, &known_ids)?;
+        let (accounts, malformed_accounts) = self.load_accounts(&key, &known_ids)?;
+        let (secrets, malformed_secrets) = self.load_secrets(&key, &known_ids)?;
+        let malformed_rows = malformed_accounts + malformed_secrets;
         // Damaged settings fall back to the defaults, which are the safe ones.
         let settings = get_optional_meta(&self.conn, "settings")?
             .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
@@ -1399,10 +1493,16 @@ impl Vault {
             accounts: accounts.len(),
             damaged: accounts.iter().filter(|a| a.damaged).count(),
         });
+        if malformed_rows > 0 {
+            observe::emit(|| Event::MalformedRows {
+                count: malformed_rows,
+            });
+        }
         self.unlocked = Some(Unlocked {
             key,
             accounts,
             secrets,
+            malformed_rows,
             registry,
             tags_sorted,
             settings,
@@ -1550,8 +1650,12 @@ impl Vault {
     }
 
     fn load_tag_registry(&self, key: &SecretBuf) -> Result<TagRegistry> {
-        let Some(blob) = get_meta_logged(&self.conn, "tags", "meta.tags")? else {
-            return Ok(TagRegistry::default());
+        let blob = match get_meta_logged(&self.conn, "tags", "meta.tags") {
+            Ok(Some(blob)) => blob,
+            Ok(None) | Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => {
+                return Ok(TagRegistry::default());
+            }
+            Err(e) => return Err(e),
         };
         let Ok(plain) = open(key, &self.tag_registry_aad(), "tag-registry", None, &blob) else {
             return Ok(TagRegistry::default());
@@ -1655,162 +1759,196 @@ impl Vault {
         &self,
         key: &SecretBuf,
         known_tags: &HashSet<TagId>,
-    ) -> Result<Vec<SecretEntry>> {
+    ) -> Result<(Vec<SecretEntry>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, name, key, value, tags FROM secrets")?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, rusqlite::types::Value>(0)?,
+                r.get::<_, rusqlite::types::Value>(1)?,
+                r.get::<_, rusqlite::types::Value>(2)?,
+                r.get::<_, rusqlite::types::Value>(3)?,
+                r.get::<_, rusqlite::types::Value>(4)?,
             ))
         })?;
         let mut secrets = Vec::new();
+        let mut malformed = 0;
         for row in rows {
             let (id, name, secret_key, value, tags) = row?;
-            let Ok(id) = SecretId::try_from(id) else {
+            let Some(id) = value_as_blob(id).and_then(|b| SecretId::try_from(b).ok()) else {
+                malformed += 1;
                 continue;
             };
+            let name = value_as_blob(name);
+            let secret_key = value_as_blob(secret_key);
+            let value = value_as_blob(value);
+            let tags = value_as_blob(tags);
             observe::emit(|| Event::DbRead {
                 target: "secrets.name",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&name)),
+                value: name.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "secrets.key",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&secret_key)),
+                value: secret_key.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "secrets.value",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&value)),
+                value: value.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "secrets.tags",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&tags)),
+                value: tags.as_deref().map(Blob::of_stored),
             });
-            // Decrypt value into a SecretBuf only to read its level; wipe immediately
-            // when the entry is Hidden or Secret.
-            let opened_value = open(
-                key,
-                &self.field_aad("secret.value", &id),
-                "secrets.value",
-                Some(&id),
-                &value,
-            )
-            .and_then(|plain| {
-                let (level, rest) = decode_secret_value(&plain)?;
-                let visible = if level == SecretLevel::Visible {
-                    let text = std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?;
-                    Some(Zeroizing::new(text.to_owned()))
-                } else {
-                    None
-                };
-                Ok((level, visible))
-            });
-            let entry = match (
-                self.open_secret_text(key, "secret.name", "secrets.name", &id, &name),
-                self.open_secret_text(key, "secret.key", "secrets.key", &id, &secret_key),
-                opened_value,
-                self.open_secret_tags(key, &id, &tags, known_tags),
-            ) {
-                (Ok(name), Ok(secret_key), Ok((level, visible_value)), Ok(tags)) => SecretEntry {
-                    id,
-                    name,
-                    key: secret_key,
-                    level,
-                    visible_value,
-                    tags,
-                    damaged: false,
-                },
-                _ => SecretEntry {
-                    id,
-                    name: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
-                    key: Zeroizing::new(String::new()),
-                    level: SecretLevel::Secret,
-                    visible_value: None,
-                    tags: Vec::new(),
-                    damaged: true,
-                },
+            let damaged = || SecretEntry {
+                id,
+                name: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
+                key: Zeroizing::new(String::new()),
+                level: SecretLevel::Secret,
+                visible_value: None,
+                tags: Vec::new(),
+                damaged: true,
+            };
+            let entry = match (name, secret_key, value, tags) {
+                (Some(name), Some(secret_key), Some(value), Some(tags)) => {
+                    // Decrypt value into a SecretBuf only to read its level; wipe immediately
+                    // when the entry is Hidden or Secret.
+                    let opened_value = open(
+                        key,
+                        &self.field_aad("secret.value", &id),
+                        "secrets.value",
+                        Some(&id),
+                        &value,
+                    )
+                    .and_then(|plain| {
+                        let (level, rest) = decode_secret_value(&plain)?;
+                        let visible = if level == SecretLevel::Visible {
+                            let text = std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?;
+                            Some(Zeroizing::new(text.to_owned()))
+                        } else {
+                            None
+                        };
+                        Ok((level, visible))
+                    });
+                    match (
+                        self.open_secret_text(key, "secret.name", "secrets.name", &id, &name),
+                        self.open_secret_text(key, "secret.key", "secrets.key", &id, &secret_key),
+                        opened_value,
+                        self.open_secret_tags(key, &id, &tags, known_tags),
+                    ) {
+                        (Ok(name), Ok(secret_key), Ok((level, visible_value)), Ok(tags)) => {
+                            SecretEntry {
+                                id,
+                                name,
+                                key: secret_key,
+                                level,
+                                visible_value,
+                                tags,
+                                damaged: false,
+                            }
+                        }
+                        _ => damaged(),
+                    }
+                }
+                _ => damaged(),
             };
             secrets.push(entry);
         }
         sort_secrets(&mut secrets);
-        Ok(secrets)
+        Ok((secrets, malformed))
     }
 
-    fn load_accounts(&self, key: &SecretBuf, known_tags: &HashSet<TagId>) -> Result<Vec<Account>> {
+    fn load_accounts(
+        &self,
+        key: &SecretBuf,
+        known_tags: &HashSet<TagId>,
+    ) -> Result<(Vec<Account>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, platform, email, username, tags FROM accounts")?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, rusqlite::types::Value>(0)?,
+                r.get::<_, rusqlite::types::Value>(1)?,
+                r.get::<_, rusqlite::types::Value>(2)?,
+                r.get::<_, rusqlite::types::Value>(3)?,
+                r.get::<_, rusqlite::types::Value>(4)?,
             ))
         })?;
         let mut accounts = Vec::new();
+        let mut malformed = 0;
         for row in rows {
             let (id, platform, email, username, tags) = row?;
-            let Ok(id) = AccountId::try_from(id) else {
+            let Some(id) = value_as_blob(id).and_then(|b| AccountId::try_from(b).ok()) else {
+                malformed += 1;
                 continue;
             };
+            let platform = value_as_blob(platform);
+            let email = value_as_blob(email);
+            let username = value_as_blob(username);
+            let tags = value_as_blob(tags);
             observe::emit(|| Event::DbRead {
                 target: "accounts.platform",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&platform)),
+                value: platform.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "accounts.email",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&email)),
+                value: email.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "accounts.username",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&username)),
+                value: username.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "accounts.tags",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&tags)),
+                value: tags.as_deref().map(Blob::of_stored),
             });
+            let damaged = || Account {
+                id,
+                platform: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
+                email: Zeroizing::new(String::new()),
+                username: Zeroizing::new(String::new()),
+                tags: Vec::new(),
+                damaged: true,
+            };
             // One damaged row must not lock the user out of all the others.
-            let account = match (
-                self.open_text(key, "platform", &id, &platform),
-                self.open_text(key, "email", &id, &email),
-                self.open_text(key, "username", &id, &username),
-                self.open_tags(key, &id, &tags, known_tags),
-            ) {
-                (Ok(platform), Ok(email), Ok(username), Ok(tags)) => Account {
-                    id,
-                    platform,
-                    email,
-                    username,
-                    tags,
-                    damaged: false,
+            let account = match (platform, email, username, tags) {
+                (Some(platform), Some(email), Some(username), Some(tags)) => match (
+                    self.open_text(key, "platform", &id, &platform),
+                    self.open_text(key, "email", &id, &email),
+                    self.open_text(key, "username", &id, &username),
+                    self.open_tags(key, &id, &tags, known_tags),
+                ) {
+                    (Ok(platform), Ok(email), Ok(username), Ok(tags)) => Account {
+                        id,
+                        platform,
+                        email,
+                        username,
+                        tags,
+                        damaged: false,
+                    },
+                    _ => damaged(),
                 },
-                _ => Account {
-                    id,
-                    platform: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
-                    email: Zeroizing::new(String::new()),
-                    username: Zeroizing::new(String::new()),
-                    tags: Vec::new(),
-                    damaged: true,
-                },
+                _ => damaged(),
             };
             accounts.push(account);
         }
         sort_accounts(&mut accounts);
-        Ok(accounts)
+        Ok((accounts, malformed))
+    }
+
+    /// Number of rows skipped during unlock because their id was not a 16-byte BLOB.
+    /// Returns `0` while locked.
+    pub fn malformed_row_count(&self) -> usize {
+        self.unlocked.as_ref().map_or(0, |u| u.malformed_rows)
     }
 
     /// Accounts sorted by platform, email and username, ignoring case.
@@ -2600,15 +2738,13 @@ impl Vault {
 
     pub fn delete_account(&mut self, id: &AccountId) -> Result<()> {
         let key = &self.state()?.key;
-        let existed = self.account(id).is_some();
-        let tombstone_ct = if existed {
-            let history = self.load_account_history(key, id)?;
-            let delete_rev: [u8; REV_LEN] = crypto::random_bytes()?;
-            let deleted_plain = history.encode_deleted(delete_rev);
-            Some(self.seal_field(key, "deleted", id, &deleted_plain)?)
-        } else {
-            None
-        };
+        if self.account(id).is_none() {
+            return Err(Error::NotFound);
+        }
+        let history = self.load_account_history(key, id)?;
+        let delete_rev: [u8; REV_LEN] = crypto::random_bytes()?;
+        let deleted_plain = history.encode_deleted(delete_rev);
+        let tombstone_ct = self.seal_field(key, "deleted", id, &deleted_plain)?;
 
         let tx = self.conn.transaction()?;
         let removed = tx.execute("DELETE FROM accounts WHERE id = ?1", [&id[..]])?;
@@ -2618,19 +2754,17 @@ impl Vault {
             account: Some(account_ref(id)),
             bytes: 0,
         });
-        if removed > 0
-            && let Some(ref ct) = tombstone_ct
-        {
+        if removed > 0 {
             tx.execute(
                 "INSERT INTO deleted (id, history) VALUES (?1, ?2)
                  ON CONFLICT (id) DO UPDATE SET history = excluded.history",
-                params![&id[..], ct],
+                params![&id[..], tombstone_ct],
             )?;
             observe::emit(|| Event::DbWrite {
                 operation: "INSERT",
                 target: "deleted",
                 account: Some(account_ref(id)),
-                bytes: ct.len(),
+                bytes: tombstone_ct.len(),
             });
         }
         tx.commit()?;
@@ -2879,7 +3013,12 @@ impl Vault {
                 Some(id),
                 &blob,
             )?;
-            let (_, existing_bytes) = decode_secret_value(&plain)?;
+            let (stored_level, existing_bytes) = decode_secret_value(&plain)?;
+            if stored_level == SecretLevel::Secret && draft.level != SecretLevel::Secret {
+                return Err(Error::Invalid(
+                    "Enter a new value when changing away from Secret.",
+                ));
+            }
             let reencoded = encode_secret_value(draft.level, existing_bytes);
             let ct = self.seal_secret_field(
                 key,
@@ -5286,5 +5425,262 @@ mod tests {
         // lock clears secrets from memory.
         v.lock();
         assert!(v.secrets().is_empty());
+    }
+
+    #[test]
+    fn non_blob_columns_in_accounts_secrets_and_tags_do_not_block_unlock() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let good_acct = v
+            .add_account(draft("good", "a@b.com", "", Some(b"pw-good"), &["tag"]))
+            .unwrap();
+        let bad_acct = v
+            .add_account(draft("bad", "b@b.com", "", Some(b"pw-bad"), &[]))
+            .unwrap();
+        let good_sec = v
+            .add_secret(SecretDraft {
+                name: "GoodSec",
+                key: "GOOD",
+                value: Some(b"val-good"),
+                level: SecretLevel::Visible,
+                tags: &["tag"],
+            })
+            .unwrap();
+        let bad_sec = v
+            .add_secret(SecretDraft {
+                name: "BadSec",
+                key: "BAD",
+                value: Some(b"val-bad"),
+                level: SecretLevel::Hidden,
+                tags: &[],
+            })
+            .unwrap();
+        drop(v);
+
+        let raw = t.raw();
+        raw.execute(
+            "UPDATE accounts SET platform = 'not-a-blob' WHERE id = ?1",
+            [&bad_acct[..]],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history)
+             VALUES ('non-blob-id', x'00', x'00', x'00', x'00', x'00', x'00')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE secrets SET value = 42 WHERE id = ?1",
+            [&bad_sec[..]],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history)
+             VALUES (123, x'00', x'00', x'00', x'00', x'00')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE meta SET value = 'not-a-blob' WHERE key = 'tags'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert!(v.tags().is_empty());
+        assert_eq!(v.accounts().len(), 2);
+        assert!(!v.account(&good_acct).unwrap().damaged);
+        assert!(v.account(&good_acct).unwrap().tags.is_empty());
+        assert!(v.account(&bad_acct).unwrap().damaged);
+        assert_eq!(v.secrets().len(), 2);
+        assert!(!v.secret(&good_sec).unwrap().damaged);
+        assert!(v.secret(&bad_sec).unwrap().damaged);
+    }
+
+    #[test]
+    fn non_blob_and_oversized_header_meta_are_unsupported_format() {
+        // Non-BLOB vault_id.
+        let t1 = TempVault::new();
+        drop(t1.create());
+        t1.raw()
+            .execute("UPDATE meta SET value = 'bad' WHERE key = 'vault_id'", [])
+            .unwrap();
+        assert!(matches!(
+            Vault::open(&t1.path),
+            Err(Error::UnsupportedFormat)
+        ));
+
+        // Non-BLOB wrapped_key.
+        let t2 = TempVault::new();
+        drop(t2.create());
+        t2.raw()
+            .execute("UPDATE meta SET value = 99 WHERE key = 'wrapped_key'", [])
+            .unwrap();
+        assert!(matches!(
+            Vault::open(&t2.path),
+            Err(Error::UnsupportedFormat)
+        ));
+
+        // Oversized wrapped_key (> 1024 bytes).
+        let t3 = TempVault::new();
+        drop(t3.create());
+        let big = vec![0u8; MAX_WRAPPED_KEY_LEN as usize + 1];
+        t3.raw()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'wrapped_key'",
+                params![big],
+            )
+            .unwrap();
+        assert!(matches!(
+            Vault::open(&t3.path),
+            Err(Error::UnsupportedFormat)
+        ));
+    }
+
+    #[test]
+    fn tag_registry_decode_rejects_huge_deleted_count_without_allocating() {
+        let mut bytes = Vec::new();
+        bytes.push(TAG_REGISTRY_FORMAT);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 entries
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // huge deleted_count
+        assert!(TagRegistry::decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn set_aside_moves_wal_and_shm_sidecars() {
+        let t = TempVault::new();
+        std::fs::write(&t.path, b"db").unwrap();
+        let wal = t.dir.join("vault.db-wal");
+        let shm = t.dir.join("vault.db-shm");
+        std::fs::write(&wal, b"wal").unwrap();
+        std::fs::write(&shm, b"shm").unwrap();
+
+        let dest = set_aside(&t.path, "20261228-010203").unwrap();
+        assert!(!t.path.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"db");
+        assert_eq!(std::fs::read(sidecar_path(&dest, "-wal")).unwrap(), b"wal");
+        assert_eq!(std::fs::read(sidecar_path(&dest, "-shm")).unwrap(), b"shm");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_aside_and_create_do_not_overwrite_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let t = TempVault::new();
+        let dangling = t.dir.join("vault.db.invalid-20261228-010203");
+        symlink(t.dir.join("missing-target"), &dangling).unwrap();
+        std::fs::write(&t.path, b"db").unwrap();
+
+        let dest = set_aside(&t.path, "20261228-010203").unwrap();
+        assert_eq!(
+            dest.file_name().unwrap().to_str().unwrap(),
+            "vault.db.invalid-20261228-010203-2"
+        );
+        assert!(std::fs::symlink_metadata(&dangling).is_ok());
+
+        let t2 = TempVault::new();
+        symlink(t2.dir.join("missing-target"), &t2.path).unwrap();
+        assert!(matches!(
+            Vault::create_with_kdf(&t2.path, MASTER, FAST),
+            Err(Error::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn create_with_kdf_cleans_stale_tmp_journal() {
+        let t = TempVault::new();
+        let tmp = sidecar_path(&t.path, ".creating");
+        let tmp_journal = sidecar_path(&tmp, "-journal");
+        std::fs::write(&tmp, b"stale-tmp").unwrap();
+        std::fs::write(&tmp_journal, b"stale-journal").unwrap();
+
+        let _v = Vault::create_with_kdf(&t.path, MASTER, FAST).unwrap();
+        assert!(!tmp.exists());
+        assert!(!tmp_journal.exists());
+    }
+
+    #[test]
+    fn delete_account_returns_not_found_for_unknown_id() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let unknown: AccountId = [0xAB; 16];
+        assert!(matches!(v.delete_account(&unknown), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn malformed_row_ids_are_counted_and_reported_without_blocking_valid_rows() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<Event>>>);
+        impl observe::Sink for Capture {
+            fn record(&self, event: &Event) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let capture = Capture::default();
+        let installed = observe::install(Box::new(capture.clone()));
+
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(v.malformed_row_count(), 0);
+        let acc_id = v
+            .add_account(AccountDraft {
+                platform: "example.com",
+                email: "a@example.com",
+                username: "alice",
+                password: Some(b"pw"),
+                tags: &[],
+            })
+            .unwrap();
+        let sec_id = v
+            .add_secret(SecretDraft {
+                name: "Token",
+                key: "api",
+                value: Some(b"secret"),
+                level: SecretLevel::Secret,
+                tags: &[],
+            })
+            .unwrap();
+        drop(v);
+
+        let conn = Connection::open(&t.path).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history) VALUES (X'010203', X'', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history) VALUES ('not-a-blob', X'', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history) VALUES (X'0405', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        assert_eq!(v.malformed_row_count(), 0);
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.malformed_row_count(), 3);
+        assert_eq!(v.accounts().len(), 1);
+        assert_eq!(v.accounts()[0].id, acc_id);
+        assert_eq!(v.secrets().len(), 1);
+        assert_eq!(v.secrets()[0].id, sec_id);
+        if installed {
+            let events = capture.0.lock().unwrap();
+            assert!(events.contains(&Event::MalformedRows { count: 3 }));
+        }
+        v.lock();
+        assert_eq!(v.malformed_row_count(), 0);
     }
 }
