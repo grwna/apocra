@@ -66,4 +66,4 @@ jobs:
       # The target is explicit because the runner's default is MSVC, and the
       # released exe is built for GNU.
       - name: Run the Windows tests
-        run: cargo test --locked --workspace --target "$env:TARGET" 
+        run: cargo test --locked --workspace --target "$env:TARGET"
