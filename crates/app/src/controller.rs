@@ -332,7 +332,7 @@ impl Controller {
         requested: Generation,
         key: CoreResult<VaultKey>,
     ) -> UnlockOutcome {
-        if requested != self.generation {
+        if requested != self.generation || !self.is_locked() {
             return UnlockOutcome::Stale;
         }
         match key.and_then(|k| self.vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(k)) {
@@ -428,10 +428,10 @@ impl Controller {
         if self.is_locked() {
             return false;
         }
-        self.clear_clipboard(platform);
         if let Some(vault) = self.vault.as_mut() {
             vault.lock();
         }
+        self.clear_clipboard(platform);
         for timer in [
             Timer::AutoLock,
             Timer::Cache,
@@ -485,6 +485,57 @@ impl Controller {
         self.copy_field(platform, account, CopyKind::Username)
     }
 
+    fn sync_cache_timer(&self, platform: &dyn Platform, now: u64) {
+        match self.vault.as_ref().and_then(Vault::cache_deadline) {
+            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
+            None => platform.cancel_timer(Timer::Cache),
+        }
+    }
+
+    fn finish_copy(
+        &mut self,
+        platform: &dyn Platform,
+        now: u64,
+        uses_cache: bool,
+        label: &str,
+        outcome: CoreResult<Result<(), &'static str>>,
+        read_during: &'static str,
+    ) -> CopyOutcome {
+        // with_password/with_secret populate or extend the cache even if the clipboard write fails.
+        if uses_cache && outcome.is_ok() {
+            self.sync_cache_timer(platform, now);
+        }
+        match outcome {
+            Ok(Ok(())) => {
+                self.clip_pending = true;
+                let clear_secs = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.settings().ok())
+                    .map_or(0, |s| s.clipboard_clear_secs);
+                Self::arm_copy_timers(platform, clear_secs);
+                CopyOutcome::Copied {
+                    status: copied_what_status(label, clear_secs),
+                }
+            }
+            Ok(Err(message)) => {
+                observe::emit(|| Event::Failed {
+                    during: "copying to the clipboard",
+                    error: message,
+                });
+                CopyOutcome::Failed {
+                    message: message.to_owned(),
+                }
+            }
+            Err(e) => {
+                report_failure(read_during, &e);
+                CopyOutcome::Failed {
+                    message: e.to_string(),
+                }
+            }
+        }
+    }
+
     /// Copies an account value. Only [`CopyKind::Password`] touches the
     /// plaintext password cache; all kinds arm clipboard clearing and feedback.
     pub fn copy_field(
@@ -511,44 +562,14 @@ impl Controller {
                 },
             }
         };
-        match outcome {
-            Ok(Ok(())) => self.clip_pending = true,
-            Ok(Err(message)) => {
-                observe::emit(|| Event::Failed {
-                    during: "copying to the clipboard",
-                    error: message,
-                });
-                return CopyOutcome::Failed {
-                    message: message.to_owned(),
-                };
-            }
-            Err(e) => {
-                report_failure("reading the account value", &e);
-                return CopyOutcome::Failed {
-                    message: e.to_string(),
-                };
-            }
-        }
-
-        let (deadline, clear_secs) = {
-            let v = self.vault.as_ref();
-            (
-                v.and_then(Vault::cache_deadline),
-                v.and_then(|v| v.settings().ok())
-                    .map_or(0, |s| s.clipboard_clear_secs),
-            )
-        };
-        if kind == CopyKind::Password {
-            match deadline {
-                Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
-                None => platform.cancel_timer(Timer::Cache),
-            }
-        }
-        Self::arm_copy_timers(platform, clear_secs);
-
-        CopyOutcome::Copied {
-            status: copied_what_status(kind.label(), clear_secs),
-        }
+        self.finish_copy(
+            platform,
+            now,
+            kind == CopyKind::Password,
+            kind.label(),
+            outcome,
+            "reading the account value",
+        )
     }
 
     /// Handles a timer firing from the host event loop.
@@ -593,6 +614,9 @@ impl Controller {
     /// Best-effort clipboard clear and vault lock during quit or session end.
     pub fn shutdown(&mut self, platform: &dyn Platform) {
         self.end_generation();
+        if let Some(vault) = self.vault.as_mut() {
+            vault.lock();
+        }
         // The retry timer won't outlive the app, so this is the last chance to
         // take a password off the clipboard.
         for _ in 0..SHUTDOWN_CLIPBOARD_ATTEMPTS {
@@ -600,9 +624,6 @@ impl Controller {
             if !self.clip_pending {
                 break;
             }
-        }
-        if let Some(vault) = self.vault.as_mut() {
-            vault.lock();
         }
     }
 
@@ -615,6 +636,7 @@ impl Controller {
         check_passwords_match(master, confirm).map_err(str::to_owned)?;
         match Vault::create(path, master) {
             Ok(vault) => {
+                self.end_generation();
                 self.vault = Some(vault);
                 self.adopt_prefs();
                 Ok(())
@@ -701,42 +723,14 @@ impl Controller {
             };
             vault.with_secret(secret, now, |plain| platform.copy_value("value", plain))
         };
-        match outcome {
-            Ok(Ok(())) => self.clip_pending = true,
-            Ok(Err(message)) => {
-                observe::emit(|| Event::Failed {
-                    during: "copying to the clipboard",
-                    error: message,
-                });
-                return CopyOutcome::Failed {
-                    message: message.to_owned(),
-                };
-            }
-            Err(e) => {
-                report_failure("reading the secret value", &e);
-                return CopyOutcome::Failed {
-                    message: e.to_string(),
-                };
-            }
-        }
-
-        let (deadline, clear_secs) = {
-            let v = self.vault.as_ref();
-            (
-                v.and_then(Vault::cache_deadline),
-                v.and_then(|v| v.settings().ok())
-                    .map_or(0, |s| s.clipboard_clear_secs),
-            )
-        };
-        match deadline {
-            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
-            None => platform.cancel_timer(Timer::Cache),
-        }
-        Self::arm_copy_timers(platform, clear_secs);
-
-        CopyOutcome::Copied {
-            status: copied_what_status("Value", clear_secs),
-        }
+        self.finish_copy(
+            platform,
+            now,
+            true,
+            "Value",
+            outcome,
+            "reading the secret value",
+        )
     }
 
     /// Decrypts a `Visible` or `Hidden` secret entry for temporary display and

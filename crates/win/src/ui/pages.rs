@@ -4127,6 +4127,7 @@ fn copy_new_or_pending(s: &Surface) {
         if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != page {
             return;
         }
+        app().ctrl.borrow_mut().confirm_replace_earlier(opened);
     }
     let platform = get_text(s.child(ID_PLATFORM));
     let email = get_text(s.child(ID_EMAIL));
@@ -4143,7 +4144,8 @@ fn copy_new_or_pending(s: &Surface) {
 fn confirm_leave_edit(s: &Surface) -> bool {
     let asks = app().ctrl.borrow().leave_asks();
     if !asks {
-        let _ = app().ctrl.borrow_mut().leave_edit();
+        let opened = app().ctrl.borrow().generation();
+        let _ = app().ctrl.borrow_mut().leave_edit(opened);
         return true;
     }
     let page = s.page.get();
@@ -4159,7 +4161,10 @@ fn confirm_leave_edit(s: &Surface) -> bool {
     if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != page {
         return false;
     }
-    let result = app().ctrl.borrow_mut().leave_edit();
+    let mut ctrl = app().ctrl.borrow_mut();
+    ctrl.confirm_leave_edit(opened);
+    let result = ctrl.leave_edit(opened);
+    drop(ctrl);
     if let Err(message) = result {
         s.set_message(&message, true);
         return false;
@@ -4172,7 +4177,7 @@ fn pending_save(s: &Surface) {
         s.goto(Page::List);
         return;
     };
-    if offer.existing.is_some() {
+    if let Some(expected) = offer.existing {
         let opened = app().ctrl.borrow().generation();
         let name = truncate_display(&offer.platform);
         let msg = if name.is_empty() {
@@ -4188,7 +4193,7 @@ fn pending_save(s: &Surface) {
         {
             return;
         }
-        let result = app().ctrl.borrow_mut().save_pending(opened);
+        let result = app().ctrl.borrow_mut().save_pending(opened, expected);
         match result {
             Ok(()) => {
                 s.goto(Page::List);

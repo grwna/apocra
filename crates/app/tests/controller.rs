@@ -1087,6 +1087,72 @@ fn os_lock_without_a_vault_still_ends_the_session() {
 }
 
 #[test]
+fn cache_timer_is_armed_when_password_or_secret_copy_fails() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(1_000);
+    let mut ctrl = make_controller(&dir, &p);
+    add(&mut ctrl, "Bank", "", "", b"pw", &[]);
+    let acct_id = ctrl.accounts()[0].id;
+    ctrl.save_secret(
+        None,
+        SecretDraft {
+            name: "API Key",
+            key: "API_KEY",
+            value: Some(b"sec"),
+            level: SecretLevel::Secret,
+            tags: &[],
+        },
+    )
+    .unwrap();
+    let sec_id = ctrl.secrets()[0].id;
+
+    p.copy_result.set(Err("Clipboard busy"));
+    assert_eq!(
+        ctrl.copy_password(&p, &acct_id),
+        CopyOutcome::Failed {
+            message: "Clipboard busy".to_owned(),
+        }
+    );
+    assert!(!ctrl.is_clip_pending());
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+    assert_eq!(p.timer(Timer::Clipboard), None);
+    assert_eq!(p.timer(Timer::Feedback), None);
+
+    p.cancel_timer(Timer::Cache);
+    p.advance(1_000);
+    assert_eq!(
+        ctrl.copy_secret_value(&p, &sec_id),
+        CopyOutcome::Failed {
+            message: "Clipboard busy".to_owned(),
+        }
+    );
+    assert!(!ctrl.is_clip_pending());
+    assert_eq!(p.timer(Timer::Cache), Some(Duration::from_secs(5)));
+    assert_eq!(p.timer(Timer::Clipboard), None);
+    assert_eq!(p.timer(Timer::Feedback), None);
+}
+
+#[test]
+fn duplicate_finish_unlock_while_unlocked_is_stale() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.lock(&p);
+
+    let requested = ctrl.generation();
+    let key1 = ctrl
+        .unlock_request()
+        .expect("request")
+        .derive(b"correct-horse");
+    let key2 = ctrl
+        .unlock_request()
+        .expect("request")
+        .derive(b"correct-horse");
+    assert_eq!(ctrl.finish_unlock(requested, key1), UnlockOutcome::Unlocked);
+    assert_eq!(ctrl.finish_unlock(requested, key2), UnlockOutcome::Stale);
+}
+
+#[test]
 fn compact_rows_change_alone() {
     let dir = TempDir::new();
     let p = FakePlatform::new(0);

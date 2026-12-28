@@ -149,7 +149,19 @@ const NEW_SITE: EditFields<'static> = EditFields {
     username: "newbie",
 };
 
+fn leave_edit(ctrl: &mut Controller) -> Result<(), String> {
+    let asked = ctrl.generation();
+    if ctrl.leave_asks() {
+        ctrl.confirm_leave_edit(asked);
+    }
+    ctrl.leave_edit(asked)
+}
+
 fn copy_new(ctrl: &mut Controller, env: &Env, fields: EditFields<'_>, value: &[u8]) -> CopyOutcome {
+    if ctrl.copy_new_asks(value) {
+        let asked = ctrl.generation();
+        ctrl.confirm_replace_earlier(asked);
+    }
     ctrl.copy_new(&env.os, fields, value)
 }
 
@@ -422,7 +434,7 @@ fn a_confirmation_is_forgotten_with_the_page_and_by_a_lock() {
             ctrl.lock(&env.os);
             unlock(&mut ctrl);
         } else {
-            ctrl.leave_edit().unwrap();
+            leave_edit(&mut ctrl).unwrap();
         }
         ctrl.begin_edit(Some(id));
         ctrl.generate().unwrap();
@@ -540,7 +552,7 @@ fn cancel_keeps_the_old_password() {
     ctrl.begin_edit(Some(id));
     ctrl.generate().unwrap();
     assert!(!ctrl.leave_asks(), "only a copy is worth asking about");
-    ctrl.leave_edit().unwrap();
+    leave_edit(&mut ctrl).unwrap();
     assert_eq!(env.saved(&id), OLD);
 }
 
@@ -552,7 +564,7 @@ fn leaving_after_copy_asks_then_discards() {
     copy_new(&mut ctrl, &env, SITE, b"copied");
     assert!(ctrl.leave_asks());
     assert!(env.pending().is_some(), "asking alone discards nothing");
-    ctrl.leave_edit().unwrap();
+    leave_edit(&mut ctrl).unwrap();
     assert_eq!(env.pending(), None);
     assert_eq!(env.saved(&id), OLD);
 }
@@ -576,7 +588,7 @@ fn a_single_slot_is_never_overwritten_unnoticed() {
         CopyOutcome::Failed { .. }
     ));
     assert!(!ctrl.leave_asks());
-    ctrl.leave_edit().unwrap();
+    leave_edit(&mut ctrl).unwrap();
     ctrl.begin_edit(None);
     assert!(matches!(
         save(&mut ctrl, None, NEW_SITE, Some(b"typed")),
@@ -666,7 +678,7 @@ fn pending_for_an_existing_account_replaces_only_the_password() {
     assert_eq!(offer.platform.as_str(), "Site", "named as it is now");
 
     let asked = ctrl.generation();
-    assert_eq!(ctrl.save_pending(asked), Ok(()));
+    assert_eq!(ctrl.save_pending(asked, id), Ok(()));
     assert_eq!(env.saved(&id), b"copied");
     assert_eq!(ctrl.account(&id).unwrap().platform.as_str(), "Site");
     assert_eq!(env.pending(), None);
@@ -682,7 +694,7 @@ fn answers_from_before_a_lock_neither_save_nor_discard() {
     let asked = ctrl.generation();
     ctrl.lock(&env.os);
     unlock(&mut ctrl);
-    assert!(ctrl.save_pending(asked).is_err());
+    assert!(ctrl.save_pending(asked, id).is_err());
     assert!(ctrl.discard_pending(asked).is_err());
     assert_eq!(env.saved(&id), OLD);
     assert_eq!(env.pending().as_deref(), Some(&b"copied"[..]));
@@ -696,7 +708,7 @@ fn answers_from_before_a_lock_neither_save_nor_discard() {
 #[test]
 fn pending_for_a_new_account_fills_the_page_but_not_the_password() {
     let env = Env::new();
-    let (mut ctrl, _) = env.start();
+    let (mut ctrl, id) = env.start();
     ctrl.begin_edit(None);
     copy_new(&mut ctrl, &env, NEW_SITE, b"copied");
     ctrl.lock(&env.os);
@@ -705,7 +717,7 @@ fn pending_for_a_new_account_fills_the_page_but_not_the_password() {
     let offer = ctrl.pending_offer().unwrap();
     assert_eq!(offer.existing, None);
     assert!(
-        ctrl.save_pending(ctrl.generation()).is_err(),
+        ctrl.save_pending(ctrl.generation(), id).is_err(),
         "no account yet"
     );
 
@@ -901,7 +913,7 @@ fn nothing_here_works_while_locked() {
     assert!(!is_copied(&ctrl.copy_pending(&env.os)));
     assert!(ctrl.pending_offer().is_none());
     assert!(ctrl.update_generator(GeneratorChange::Length(30)).is_err());
-    assert!(ctrl.save_pending(ctrl.generation()).is_err());
+    assert!(ctrl.save_pending(ctrl.generation(), id).is_err());
     assert!(ctrl.discard_pending(ctrl.generation()).is_err());
     assert_eq!(env.os.copied.borrow().len(), copies);
     assert_eq!(env.pending().as_deref(), Some(&b"copied"[..]));
@@ -967,8 +979,8 @@ fn whatever_happens_a_copied_password_is_saved_or_discarded_knowingly() {
                     if roll < 30 {
                         ctrl.discard_pending(asked).unwrap();
                         promised = None;
-                    } else if offer.existing.is_some() {
-                        ctrl.save_pending(asked).unwrap();
+                    } else if let Some(expected) = offer.existing {
+                        ctrl.save_pending(asked, expected).unwrap();
                         saved = promised.take().unwrap();
                     } else {
                         ctrl.begin_edit_pending().unwrap();
@@ -1076,7 +1088,7 @@ fn whatever_happens_a_copied_password_is_saved_or_discarded_knowingly() {
                     } else {
                         assert!(promised.is_none(), "seed {seed} step {step}: left unasked");
                     }
-                    ctrl.leave_edit().unwrap();
+                    leave_edit(&mut ctrl).unwrap();
                     page = None;
                     restored = false;
                 }
@@ -1085,4 +1097,111 @@ fn whatever_happens_a_copied_password_is_saved_or_discarded_knowingly() {
             assert_eq!(env.saved(&id), saved, "seed {seed} step {step}");
         }
     }
+}
+
+#[test]
+fn replacing_restored_pending_clears_restored_flag() {
+    let env = Env::new();
+    let (mut ctrl, _) = env.start();
+    ctrl.begin_edit(None);
+    copy_new(&mut ctrl, &env, NEW_SITE, b"P1");
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+
+    ctrl.begin_edit_pending().unwrap();
+    let asked = ctrl.generation();
+    ctrl.confirm_replace_earlier(asked);
+    assert!(is_copied(&ctrl.copy_new(&env.os, NEW_SITE, b"P2")));
+    assert_eq!(
+        ctrl.save_question(b""),
+        Ok(Some(SaveQuestion::DiscardCopied))
+    );
+    assert!(matches!(
+        ctrl.copy_new(&env.os, NEW_SITE, b""),
+        CopyOutcome::Failed { .. }
+    ));
+}
+
+#[test]
+fn save_account_rejects_mismatched_edit_session() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.begin_edit(Some(id));
+    let err = save(&mut ctrl, None, NEW_SITE, Some(b"typed")).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+}
+
+#[test]
+fn copy_new_over_earlier_requires_confirmation() {
+    let env = Env::new();
+    let (mut ctrl, _) = env.start();
+    ctrl.begin_edit(None);
+    copy_new(&mut ctrl, &env, NEW_SITE, b"earlier");
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+
+    ctrl.begin_edit_pending().unwrap();
+    assert!(matches!(
+        ctrl.copy_new(&env.os, NEW_SITE, b"replacement"),
+        CopyOutcome::Failed { .. }
+    ));
+    assert_eq!(env.pending().as_deref(), Some(&b"earlier"[..]));
+
+    let asked = ctrl.generation();
+    ctrl.confirm_replace_earlier(asked);
+    assert!(is_copied(&ctrl.copy_new(&env.os, NEW_SITE, b"replacement")));
+    assert_eq!(env.pending().as_deref(), Some(&b"replacement"[..]));
+}
+
+#[test]
+fn leave_edit_requires_confirmation_and_current_generation() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.begin_edit(Some(id));
+    copy_new(&mut ctrl, &env, SITE, b"copied");
+    assert!(ctrl.leave_asks());
+
+    let asked = ctrl.generation();
+    assert!(ctrl.leave_edit(asked).is_err());
+    assert!(env.pending().is_some());
+
+    ctrl.confirm_leave_edit(asked);
+    ctrl.lock(&env.os);
+    unlock(&mut ctrl);
+    assert!(ctrl.leave_edit(asked).is_err());
+    assert!(env.pending().is_some());
+}
+
+#[test]
+fn save_and_discard_pending_rejected_while_editing() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.begin_edit(Some(id));
+    copy_new(&mut ctrl, &env, SITE, b"copied");
+    let asked = ctrl.generation();
+    assert!(ctrl.save_pending(asked, id).is_err());
+    assert!(ctrl.discard_pending(asked).is_err());
+    assert_eq!(env.pending().as_deref(), Some(&b"copied"[..]));
+}
+
+#[test]
+fn pending_offer_treats_damaged_existing_account_as_none() {
+    let env = Env::new();
+    let (mut ctrl, id) = env.start();
+    ctrl.begin_edit(Some(id));
+    copy_new(&mut ctrl, &env, SITE, b"copied");
+    drop(ctrl);
+
+    let mut bytes = std::fs::read(env.path()).unwrap();
+    let pos = bytes
+        .windows(id.len())
+        .position(|w| w == id)
+        .expect("account id present in vault file");
+    bytes[pos + id.len()] ^= 0xFF;
+    std::fs::write(env.path(), bytes).unwrap();
+
+    let ctrl = env.restart();
+    assert!(ctrl.account(&id).unwrap().damaged);
+    let offer = ctrl.pending_offer().unwrap();
+    assert_eq!(offer.existing, None);
 }

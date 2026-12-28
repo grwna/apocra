@@ -208,6 +208,8 @@ fn repair_only_when_enabled_and_the_stored_exe_is_missing() {
         "\"\" --tray",
         r"C:\apocra.exe --tray",
         r#""C:\never closed"#,
+        r#""C:\Program"" Files\Apocra\apocra.exe" --tray"#,
+        r#""C:\Program Files"\Apocra\apocra.exe --tray"#,
     ] {
         assert_eq!(
             repair(Some(unreadable), None, new, missing),

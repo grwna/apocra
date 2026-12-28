@@ -62,6 +62,8 @@ pub(super) struct EditSession {
     generated: bool,
     replace_confirmed: bool,
     discard_confirmed: bool,
+    replace_earlier_confirmed: bool,
+    leave_confirmed: bool,
     /// The pending password is this page's, so resolving the page resolves it.
     owns_pending: bool,
     /// Opened from Unsaved password: an empty field means the pending one.
@@ -77,6 +79,8 @@ impl EditSession {
             generated: false,
             replace_confirmed: false,
             discard_confirmed: false,
+            replace_earlier_confirmed: false,
+            leave_confirmed: false,
             owns_pending: false,
             restored: false,
             from_earlier: false,
@@ -150,6 +154,16 @@ impl Controller {
             }
     }
 
+    /// Records that the user confirmed replacing an earlier session's pending
+    /// password during `asked`.
+    pub fn confirm_replace_earlier(&mut self, asked: Generation) {
+        if self.still_unlocked_since(asked)
+            && let Some(edit) = self.edit.as_mut()
+        {
+            edit.replace_earlier_confirmed = true;
+        }
+    }
+
     /// Seals the value as pending and only then writes the clipboard. If either
     /// fails, what was pending before is pending afterwards.
     pub fn copy_new(
@@ -168,6 +182,7 @@ impl Controller {
             let outcome = self.copy_pending(platform);
             if matches!(outcome, CopyOutcome::Copied { .. }) {
                 edit.discard_confirmed = false;
+                edit.leave_confirmed = false;
                 self.edit = Some(edit);
             }
             return outcome;
@@ -178,6 +193,9 @@ impl Controller {
                 Ok(Some(_)) => return failed(ERR_EARLIER_UNSAVED),
                 Err(e) => return failed(failure("reading the unsaved password", &e)),
             }
+        }
+        if self.copy_new_asks(value) && !edit.replace_earlier_confirmed {
+            return failed(ERR_CONFIRM_FIRST);
         }
         let Some(vault) = self.vault.as_mut() else {
             return CopyOutcome::NoVault;
@@ -204,13 +222,21 @@ impl Controller {
                 report_failure("undoing the unsaved password", &e);
                 // What stays sealed is this page's to resolve.
                 edit.owns_pending = true;
+                edit.from_earlier = false;
+                edit.restored = false;
+                edit.discard_confirmed = false;
+                edit.replace_earlier_confirmed = false;
+                edit.leave_confirmed = false;
                 self.edit = Some(edit);
             }
             return failed(message);
         }
         edit.owns_pending = true;
         edit.from_earlier = false;
+        edit.restored = false;
         edit.discard_confirmed = false;
+        edit.replace_earlier_confirmed = false;
+        edit.leave_confirmed = false;
         self.edit = Some(edit);
         self.after_unsealed_copy(platform, COPIED_NEW)
     }
@@ -306,7 +332,10 @@ impl Controller {
         draft: AccountDraft<'_>,
         rename: Rename,
     ) -> CoreResult<()> {
-        let edit = self.edit.filter(|edit| edit.account == account);
+        if self.edit.is_some_and(|edit| edit.account != account) {
+            return Err(Error::Invalid(ERR_NOT_EDITING));
+        }
+        let edit = self.edit;
         let field = draft.password.unwrap_or_default();
         let mut copied = None;
         if let Some(edit) = edit {
@@ -352,10 +381,26 @@ impl Controller {
         self.edit.is_some_and(|edit| edit.owns_pending)
     }
 
-    /// Closes the Edit page, discarding what it copied. Call it only after
-    /// [`Self::leave_asks`] was answered.
-    pub fn leave_edit(&mut self) -> Result<(), String> {
+    /// Records that the user confirmed discarding the copied password when
+    /// leaving the Edit page during `asked`.
+    pub fn confirm_leave_edit(&mut self, asked: Generation) {
+        if self.still_unlocked_since(asked)
+            && let Some(edit) = self.edit.as_mut()
+        {
+            edit.leave_confirmed = true;
+        }
+    }
+
+    /// Closes the Edit page, discarding what it copied. When [`Self::leave_asks`]
+    /// is true, [`Self::confirm_leave_edit`] must have been called during `asked`.
+    pub fn leave_edit(&mut self, asked: Generation) -> Result<(), String> {
+        if !self.still_unlocked_since(asked) {
+            return Err(ERR_OUT_OF_DATE.to_owned());
+        }
         if self.leave_asks() {
+            if !self.edit.is_some_and(|edit| edit.leave_confirmed) {
+                return Err(ERR_CONFIRM_FIRST.to_owned());
+            }
             self.vault
                 .as_mut()
                 .ok_or(ERR_NOT_EDITING)?
@@ -390,6 +435,7 @@ impl Controller {
         let mut existing = None;
         if let PendingTarget::Existing(id) = pending.target
             && let Some(account) = self.account(&id)
+            && !account.damaged
         {
             existing = Some(id);
             pending.platform = account.platform.clone();
@@ -421,9 +467,20 @@ impl Controller {
     }
 
     /// Save on Unsaved password for an existing account. `asked` is the
-    /// generation in which the confirmation was asked.
-    pub fn save_pending(&mut self, asked: Generation) -> Result<(), String> {
+    /// generation in which the confirmation was asked, and `expected` is the
+    /// account shown by the offer.
+    pub fn save_pending(&mut self, asked: Generation, expected: AccountId) -> Result<(), String> {
         if !self.still_unlocked_since(asked) {
+            return Err(ERR_OUT_OF_DATE.to_owned());
+        }
+        if self.edit.is_some() {
+            return Err(ERR_NOT_EDITING.to_owned());
+        }
+        let pending = self
+            .read_pending()
+            .map_err(|e| failure("reading the unsaved password", &e))?
+            .ok_or(ERR_NOTHING_PENDING)?;
+        if pending.target != PendingTarget::Existing(expected) {
             return Err(ERR_OUT_OF_DATE.to_owned());
         }
         self.vault
@@ -437,6 +494,9 @@ impl Controller {
     pub fn discard_pending(&mut self, asked: Generation) -> Result<(), String> {
         if !self.still_unlocked_since(asked) {
             return Err(ERR_OUT_OF_DATE.to_owned());
+        }
+        if self.edit.is_some() {
+            return Err(ERR_NOT_EDITING.to_owned());
         }
         self.vault
             .as_mut()
