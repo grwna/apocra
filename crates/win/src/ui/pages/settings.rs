@@ -155,13 +155,17 @@ impl Surface {
                 self.combo(ID_CACHE, CACHE_PRESETS, settings.plaintext_cache_secs);
 
                 self.label(ID_LABEL_BASE + 4, "Clipboard clear", Style::PanelLabel);
-                self.label(ID_LABEL_BASE + 5, "Clear after copy.", Style::PanelMuted);
+                self.label(
+                    ID_LABEL_BASE + 5,
+                    "Clear clipboard after copy.",
+                    Style::PanelMuted,
+                );
                 self.combo(ID_CLIPCLEAR, CLIP_PRESETS, settings.clipboard_clear_secs);
 
                 self.label(ID_LABEL_BASE + 6, "Master password", Style::PanelLabel);
                 self.label(
                     ID_LABEL_BASE + 7,
-                    "Change vault password.",
+                    "Change master password.",
                     Style::PanelMuted,
                 );
                 self.button(ID_CHANGE_MASTER, "Change master password", Style::Tonal);
