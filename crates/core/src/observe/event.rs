@@ -6,7 +6,7 @@
 //! * a number, duration or enum;
 //! * a `&'static str`, which is a label fixed at compile time, so it cannot hold
 //!   a password typed or decrypted at runtime;
-//! * an [`AccountRef`], derived from an account's random id and not its name;
+//! * an [`AccountRef`] or [`ProfileRef`], derived from a random id and not a name;
 //! * a [`Blob`], a summary of bytes as stored in the database, which only this
 //!   crate can create and only from data already on disk in the clear.
 //!
@@ -62,6 +62,28 @@ impl fmt::Display for AccountRef {
 }
 
 impl fmt::Debug for AccountRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// The first bytes of a profile's random folder id. Never its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProfileRef([u8; 4]);
+
+impl ProfileRef {
+    pub(crate) fn new(id: &[u8; 8]) -> Self {
+        Self([id[0], id[1], id[2], id[3]])
+    }
+}
+
+impl fmt::Display for ProfileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for ProfileRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
@@ -200,6 +222,26 @@ pub enum Event {
         problems: usize,
     },
 
+    // Profiles.
+    ProfileSelected {
+        profile: ProfileRef,
+    },
+    ProfileCreated {
+        profile: ProfileRef,
+    },
+    ProfileRenamed {
+        profile: ProfileRef,
+    },
+    ProfileDeleted {
+        profile: ProfileRef,
+    },
+    ProfileRemoved {
+        profile: ProfileRef,
+    },
+    ProfileAdopted {
+        profile: ProfileRef,
+    },
+
     // Cryptography.
     KeyDerivationStarted {
         kdf: KdfParams,
@@ -289,6 +331,12 @@ impl Event {
             | Event::ImportFinished { .. }
             | Event::ImportRejected { .. } => (Vault, App),
             Event::SettingsChanged { .. } | Event::PrefsChanged { .. } => (App, Vault),
+            Event::ProfileSelected { .. } => (User, App),
+            Event::ProfileCreated { .. }
+            | Event::ProfileRenamed { .. }
+            | Event::ProfileDeleted { .. }
+            | Event::ProfileRemoved { .. }
+            | Event::ProfileAdopted { .. } => (App, Vault),
             Event::KeyDerivationStarted { .. } => (Vault, Crypto),
             Event::KeyDerived { .. }
             | Event::Encrypted { .. }

@@ -891,6 +891,14 @@ fn paint_rows(s: &Surface, hwnd: HWND) {
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let surface = surface_of(top_level);
+    // These rebind rows, which reads the controller. See `App::must_defer`.
+    if matches!(msg, WM_SIZE | WM_VSCROLL | WM_MOUSEWHEEL)
+        && surface.is_some()
+        && app().must_defer()
+    {
+        unsafe { PostMessageW(hwnd, msg, w, l) };
+        return 0;
+    }
     match (msg, surface) {
         (WM_CTLCOLORSTATIC, Some(s)) => {
             let control = l as HWND;

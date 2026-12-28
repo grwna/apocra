@@ -7,6 +7,7 @@ use super::app::{
 use super::filter_popup::{self, FilterKind};
 use super::kit::*;
 use super::list;
+use super::profiles;
 use super::suggest;
 use apocra::observe::{self, AccountRef, Event};
 use apocra::query::normalise;
@@ -23,9 +24,14 @@ use apocra_app::filter::{
     BTN_TAB_ACCOUNTS, BTN_TAB_SECRETS, BTN_TAGS, BTN_UNKNOWN, COPY_EMAIL_LABEL,
     COPY_USERNAME_LABEL, RowButton,
 };
+use apocra_app::filter::{
+    BTN_ADD_PROFILE, BTN_DELETE_PROFILE, BTN_PROFILE, BTN_REMOVE_PROFILE, BTN_RENAME_PROFILE,
+};
 use apocra_app::presets::{CACHE_PRESETS, CLIP_PRESETS, LOCK_PRESETS, custom_seconds_label};
-use apocra_app::text::{MSG_MASTER_CHANGED, delete_confirm_message, delete_secret_confirm_message};
-use apocra_app::{BackAction, SettingChange, UiPrefChange};
+use apocra_app::text::{
+    MSG_MASTER_CHANGED, break_long_words, delete_confirm_message, delete_secret_confirm_message,
+};
+use apocra_app::{BackAction, ProfileStatus, SettingChange, UiPrefChange};
 use std::io::Read;
 use std::path::PathBuf;
 use std::ptr::null_mut;
@@ -85,6 +91,15 @@ pub const ID_TAG_NAME: i32 = 101;
 pub const ID_TAG_SAVE: i32 = 102;
 pub const ID_TAG_DELETE: i32 = 103;
 
+// Profiles plan owns control IDs 120-126.
+pub const ID_PROFILE_PICKER: i32 = 120;
+pub const ID_PROFILE_ADD: i32 = 121;
+pub const ID_PROFILE_REMOVE: i32 = 122;
+pub const ID_PROFILE_NAME: i32 = 123;
+pub const ID_NAV_PROFILE: i32 = 124;
+pub const ID_PROFILE_RENAME: i32 = 125;
+pub const ID_PROFILE_DELETE: i32 = 126;
+
 // Restyle plan owns control IDs 160-175.
 pub const ID_NAV_GENERAL: i32 = 160;
 pub const ID_NAV_SECURITY: i32 = 161;
@@ -130,6 +145,13 @@ const BUTTON_HEIGHT: i32 = 34;
 const NAV_WIDTH: i32 = 176;
 const NAV_ITEM_HEIGHT: i32 = 48;
 const FILTER_PANEL_H: i32 = 52;
+/// A little more than the core's limit, which then explains itself.
+const PROFILE_NAME_LIMIT: usize = 64;
+/// Monospace characters that fit across an auth panel.
+const PATH_LINE_CHARS: usize = 44;
+
+const HINT_SETUP: &str = "Choose a master password. It encrypts everything you store here. \
+     If you forget it, your passwords cannot be recovered.";
 
 impl Surface {
     fn font(&self, style: Style) -> HFONT {
@@ -362,17 +384,218 @@ impl Surface {
         }
     }
 
+    fn profile_name_field(&self, cue: &str) -> HWND {
+        let field = self.field(ID_PROFILE_NAME, cue, false);
+        unsafe { SendMessageW(field, EM_LIMITTEXT, PROFILE_NAME_LIMIT, 0) };
+        field
+    }
+
+    /// Setup in profiles mode, Add profile and Start fresh share these controls.
+    fn build_profile_form(&self, page: Page) {
+        let replacing = page == Page::AddProfile { replacing: true };
+        let first_run = page == Page::Setup;
+        let (title, hint) = if first_run {
+            ("Welcome to Apocra", HINT_SETUP)
+        } else if replacing {
+            (
+                "Start fresh",
+                "Nothing moves until you press Create profile. The invalid file is then set \
+                 aside, not deleted.",
+            )
+        } else {
+            (
+                "Add profile",
+                "Each profile has its own vault and master password. A forgotten master \
+                 password cannot be recovered.",
+            )
+        };
+        self.label(ID_TITLE, title, Style::Title);
+        self.label(ID_HINT, hint, Style::PanelMuted);
+        self.label(ID_LABEL_BASE + 2, "Profile name", Style::PanelLabel);
+        let name = self.profile_name_field("Visible before unlocking");
+        if replacing {
+            let old = app()
+                .ctrl
+                .borrow()
+                .selected_profile()
+                .map(|p| (p.id, p.name.clone()));
+            if let Some((id, old_name)) = old {
+                self.acting_on.set(Some(id));
+                set_text(name, &old_name);
+            }
+        }
+        self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
+        self.field(ID_MASTER, "At least 8 characters", true);
+        self.label(
+            ID_LABEL_BASE + 1,
+            "Confirm master password",
+            Style::PanelLabel,
+        );
+        self.field(ID_CONFIRM, "", true);
+        self.label(ID_ERROR, "", Style::Error);
+        self.button(ID_OK, "Create profile", Style::Primary);
+        if !first_run {
+            self.button(ID_BACK, "Cancel", Style::Outline);
+        }
+    }
+
+    fn build_profile_lock_screen(&self, status: ProfileStatus) {
+        self.label(ID_TITLE, "Apocra is locked", Style::Title);
+        self.label(ID_LABEL_BASE + 1, "Profile", Style::PanelLabel);
+        let picker = self.dropdown_combo(ID_PROFILE_PICKER);
+        profiles::fill_picker(self, picker);
+        // Only the popup gets here with these: main shows their own pages.
+        let cannot_unlock = match &status {
+            ProfileStatus::Invalid { newer: true } => {
+                Some("Made by a newer version. Update Apocra.")
+            }
+            ProfileStatus::Invalid { newer: false } => Some("This profile's vault is invalid."),
+            ProfileStatus::NoProfiles => Some("Open the window to create a profile."),
+            ProfileStatus::Ready | ProfileStatus::Failed(_) => None,
+        };
+        if let Some(message) = cannot_unlock {
+            self.label(ID_ERROR, message, Style::Error);
+        } else {
+            self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
+            self.field(ID_MASTER, "Master password", true);
+            let message = match &status {
+                ProfileStatus::Failed(message) => message.as_str(),
+                _ => "",
+            };
+            self.label(ID_ERROR, message, Style::Error);
+            self.button(ID_OK, "Unlock", Style::Primary);
+        }
+        if self.is_popup() {
+            self.button(ID_OPEN, BTN_OPEN, Style::Outline);
+        } else {
+            self.button(ID_PROFILE_ADD, BTN_ADD_PROFILE, Style::Outline);
+            self.button(ID_PROFILE_REMOVE, BTN_REMOVE_PROFILE, Style::Danger);
+        }
+        if app().is_unlocking() {
+            for id in [ID_OK, ID_PROFILE_PICKER, ID_PROFILE_ADD, ID_PROFILE_REMOVE] {
+                let control = self.child(id);
+                if !control.is_null() {
+                    unsafe { EnableWindow(control, 0) };
+                }
+            }
+        }
+    }
+
+    fn layout_profile_lock_screen(&self, w: i32, top: i32, body_h: i32) {
+        let slots: &[Slot] = if self.child(ID_MASTER).is_null() {
+            &[
+                Slot::Text(ID_LABEL_BASE + 1),
+                Slot::Gap(6),
+                Slot::Combo(ID_PROFILE_PICKER),
+                Slot::Error(ID_ERROR),
+                Slot::Buttons(&[ID_OPEN]),
+            ]
+        } else if self.is_popup() {
+            &[
+                Slot::Text(ID_LABEL_BASE + 1),
+                Slot::Gap(6),
+                Slot::Combo(ID_PROFILE_PICKER),
+                Slot::Gap(12),
+                Slot::Text(ID_LABEL_BASE),
+                Slot::Gap(6),
+                Slot::Field(ID_MASTER),
+                Slot::Error(ID_ERROR),
+                Slot::Buttons(&[ID_OK, ID_OPEN]),
+            ]
+        } else {
+            &[
+                Slot::Text(ID_LABEL_BASE + 1),
+                Slot::Gap(6),
+                Slot::Combo(ID_PROFILE_PICKER),
+                Slot::Gap(12),
+                Slot::Text(ID_LABEL_BASE),
+                Slot::Gap(6),
+                Slot::Field(ID_MASTER),
+                Slot::Error(ID_ERROR),
+                Slot::Buttons(&[ID_OK]),
+                Slot::Gap(12),
+                Slot::Buttons(&[ID_PROFILE_ADD, ID_PROFILE_REMOVE]),
+            ]
+        };
+        self.layout_auth(w, top, body_h, slots);
+    }
+
+    /// Places a closed combo. A native COMBOBOX's height includes its list.
+    fn place_combo(&self, combo: HWND, x: i32, y: i32, width: i32) {
+        let dpi = self.dpi.get();
+        place(combo, x, y, width, scale(240, dpi));
+        unsafe {
+            SendMessageW(
+                combo,
+                CB_SETITEMHEIGHT,
+                usize::MAX,
+                scale(FIELD_HEIGHT - 2, dpi) as isize,
+            );
+        }
+    }
+
     /// Creates the controls for `page`. The old controls are already gone.
     pub fn build(&self, page: Page) {
+        let profile_status = app().ctrl.borrow().profile_status().cloned();
         match page {
-            Page::Setup => {
-                self.label(ID_TITLE, "Welcome to Apocra", Style::Title);
+            Page::Setup | Page::AddProfile { .. } if profile_status.is_some() => {
+                self.build_profile_form(page);
+            }
+            // Only profiles mode opens Add profile.
+            Page::AddProfile { .. } => {}
+            Page::RemoveProfile => {
+                let target = app()
+                    .ctrl
+                    .borrow()
+                    .selected_profile()
+                    .map(|p| (p.id, p.name.clone()));
+                let (id, name) = target.map_or((None, String::new()), |(id, n)| (Some(id), n));
+                self.acting_on.set(id);
+                let name = break_long_words(&name);
+                self.label(ID_TITLE, BTN_REMOVE_PROFILE, Style::Title);
                 self.label(
                     ID_HINT,
-                    "Choose a master password. It encrypts everything you store here. \
-                     If you forget it, your passwords cannot be recovered.",
+                    &format!(
+                        "This does not recover a forgotten password. \"{name}\" is moved to \
+                         the removed folder in the data directory, not erased."
+                    ),
                     Style::PanelMuted,
                 );
+                self.label(
+                    ID_LABEL_BASE,
+                    "Type the profile's name to remove it",
+                    Style::PanelLabel,
+                );
+                self.profile_name_field("");
+                self.label(ID_ERROR, "", Style::Error);
+                self.button(ID_OK, BTN_REMOVE_PROFILE, Style::Danger);
+                self.button(ID_BACK, "Cancel", Style::Outline);
+            }
+            Page::DeleteProfile => {
+                let name = app()
+                    .ctrl
+                    .borrow()
+                    .selected_profile()
+                    .map(|p| break_long_words(&p.name))
+                    .unwrap_or_default();
+                self.label(ID_TITLE, BTN_DELETE_PROFILE, Style::Title);
+                self.label(
+                    ID_HINT,
+                    &format!(
+                        "\"{name}\" and everything in it will be erased permanently. \
+                         This can't be undone."
+                    ),
+                    Style::PanelMuted,
+                );
+                self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
+                self.field(ID_CURRENT, "", true);
+                self.label(ID_ERROR, "", Style::Error);
+                self.button(ID_OK, BTN_DELETE_PROFILE, Style::Danger);
+                self.button(ID_BACK, "Cancel", Style::Outline);
+            }
+            Page::Setup => {
+                self.label(ID_TITLE, "Welcome to Apocra", Style::Title);
+                self.label(ID_HINT, HINT_SETUP, Style::PanelMuted);
                 self.label(ID_LABEL_BASE, "Master password", Style::PanelLabel);
                 self.field(ID_MASTER, "At least 8 characters", true);
                 self.label(
@@ -383,6 +606,11 @@ impl Surface {
                 self.field(ID_CONFIRM, "", true);
                 self.label(ID_ERROR, "", Style::Error);
                 self.button(ID_OK, "Create vault", Style::Primary);
+            }
+            Page::Unlock if profile_status.is_some() => {
+                if let Some(status) = profile_status {
+                    self.build_profile_lock_screen(status);
+                }
             }
             Page::Unlock => {
                 self.label(ID_TITLE, "Apocra is locked", Style::Title);
@@ -687,8 +915,39 @@ impl Surface {
                         Style::NavItem
                     },
                 );
+                if profile_status.is_some() {
+                    self.button(
+                        ID_NAV_PROFILE,
+                        SettingsSection::Profile.label(),
+                        if section == SettingsSection::Profile {
+                            Style::NavActive
+                        } else {
+                            Style::NavItem
+                        },
+                    );
+                }
                 self.label(ID_TITLE, section.label(), Style::Section);
                 match section {
+                    SettingsSection::Profile => {
+                        let name = app()
+                            .ctrl
+                            .borrow()
+                            .selected_profile()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default();
+                        self.label(ID_LABEL_BASE, "Profile name", Style::PanelLabel);
+                        self.label(
+                            ID_LABEL_BASE + 1,
+                            "Anyone can see it on the lock screen.",
+                            Style::PanelMuted,
+                        );
+                        let field = self.profile_name_field("");
+                        set_text(field, &name);
+                        self.button(ID_PROFILE_RENAME, BTN_RENAME_PROFILE, Style::Tonal);
+                        self.label(ID_LABEL_BASE + 2, BTN_DELETE_PROFILE, Style::PanelLabel);
+                        self.label(ID_LABEL_BASE + 3, "Erased for good.", Style::PanelMuted);
+                        self.button(ID_PROFILE_DELETE, BTN_DELETE_PROFILE, Style::Danger);
+                    }
                     SettingsSection::General => {
                         let prefs = app().ctrl.borrow().ui_prefs();
                         self.label(
@@ -859,7 +1118,17 @@ impl Surface {
                 self.button(ID_BACK, "Cancel", Style::Outline);
             }
             Page::Invalid { newer } => {
-                let path = app().path.display().to_string();
+                let path = app().vault_path().display().to_string();
+                let profile = app()
+                    .ctrl
+                    .borrow()
+                    .selected_profile()
+                    .map(|p| p.name.clone());
+                // A profile's path is long and has nowhere to break.
+                let path = match &profile {
+                    Some(_) => wrap_path(&path, PATH_LINE_CHARS),
+                    None => path,
+                };
                 self.label(
                     ID_TITLE,
                     if newer {
@@ -869,6 +1138,13 @@ impl Surface {
                     },
                     Style::Title,
                 );
+                if let Some(name) = &profile {
+                    self.label(
+                        ID_LABEL_BASE,
+                        &format!("Profile: {}", break_long_words(name)),
+                        Style::PanelLabel,
+                    );
+                }
                 self.label(ID_HINT, &path, Style::PanelMono);
                 self.label(ID_ERROR, "", Style::Error);
                 if !newer {
@@ -891,7 +1167,12 @@ impl Surface {
     /// Where the keyboard should land when a page opens.
     pub fn default_focus(&self) -> HWND {
         let candidates: &[i32] = match self.page.get() {
-            Page::Setup | Page::Unlock => &[ID_MASTER],
+            Page::Setup => &[ID_PROFILE_NAME, ID_MASTER],
+            Page::Unlock => &[ID_MASTER, ID_PROFILE_PICKER],
+            Page::AddProfile { replacing: false } | Page::RemoveProfile => &[ID_PROFILE_NAME],
+            // The name is already filled in.
+            Page::AddProfile { replacing: true } => &[ID_MASTER],
+            Page::DeleteProfile => &[ID_CURRENT],
             Page::List => &[ID_SEARCH],
             Page::Edit(_) => &[ID_PLATFORM],
             Page::EditSecret(_) => &[ID_SECRET_NAME],
@@ -908,7 +1189,7 @@ impl Surface {
             Page::Invalid { newer: true } => &[ID_LEAVE],
             Page::Settings(SettingsSection::General) => &[ID_BACK, ID_QUIT],
             Page::Settings(SettingsSection::Security) => &[ID_AUTOLOCK],
-            Page::Settings(SettingsSection::Appearance) => &[ID_BACK],
+            Page::Settings(SettingsSection::Appearance | SettingsSection::Profile) => &[ID_BACK],
             Page::ChangeMaster => &[ID_CURRENT],
         };
         candidates
@@ -930,8 +1211,83 @@ impl Surface {
         self.chrome().borrow_mut().clear();
 
         let top = 0;
+        // Asked of the page's controls, not the controller, which may be
+        // borrowed when a resize asks for a layout.
+        let has_picker = !self.child(ID_PROFILE_PICKER).is_null();
+        let has_name = !self.child(ID_PROFILE_NAME).is_null();
         match self.page.get() {
             Page::List => self.layout_list(w, top, body_h),
+            page @ (Page::Setup | Page::AddProfile { .. }) if has_name => {
+                let first_run = page == Page::Setup;
+                let slots: &[Slot] = if first_run {
+                    &[
+                        Slot::Text(ID_HINT),
+                        Slot::Gap(16),
+                        Slot::Text(ID_LABEL_BASE + 2),
+                        Slot::Gap(6),
+                        Slot::Field(ID_PROFILE_NAME),
+                        Slot::Gap(12),
+                        Slot::Text(ID_LABEL_BASE),
+                        Slot::Gap(6),
+                        Slot::Field(ID_MASTER),
+                        Slot::Gap(12),
+                        Slot::Text(ID_LABEL_BASE + 1),
+                        Slot::Gap(6),
+                        Slot::Field(ID_CONFIRM),
+                        Slot::Error(ID_ERROR),
+                        Slot::Buttons(&[ID_OK]),
+                    ]
+                } else {
+                    &[
+                        Slot::Text(ID_HINT),
+                        Slot::Gap(16),
+                        Slot::Text(ID_LABEL_BASE + 2),
+                        Slot::Gap(6),
+                        Slot::Field(ID_PROFILE_NAME),
+                        Slot::Gap(12),
+                        Slot::Text(ID_LABEL_BASE),
+                        Slot::Gap(6),
+                        Slot::Field(ID_MASTER),
+                        Slot::Gap(12),
+                        Slot::Text(ID_LABEL_BASE + 1),
+                        Slot::Gap(6),
+                        Slot::Field(ID_CONFIRM),
+                        Slot::Error(ID_ERROR),
+                        Slot::Buttons(&[ID_OK, ID_BACK]),
+                    ]
+                };
+                self.layout_auth(w, top, body_h, slots);
+            }
+            Page::AddProfile { .. } => {}
+            Page::Unlock if has_picker => self.layout_profile_lock_screen(w, top, body_h),
+            Page::RemoveProfile => self.layout_panel_form(
+                w,
+                top,
+                body_h,
+                &[
+                    Slot::Text(ID_HINT),
+                    Slot::Gap(12),
+                    Slot::Text(ID_LABEL_BASE),
+                    Slot::Gap(6),
+                    Slot::Field(ID_PROFILE_NAME),
+                    Slot::Error(ID_ERROR),
+                    Slot::Buttons(&[ID_OK, ID_BACK]),
+                ],
+            ),
+            Page::DeleteProfile => self.layout_panel_form(
+                w,
+                top,
+                body_h,
+                &[
+                    Slot::Text(ID_HINT),
+                    Slot::Gap(12),
+                    Slot::Text(ID_LABEL_BASE),
+                    Slot::Gap(6),
+                    Slot::Field(ID_CURRENT),
+                    Slot::Error(ID_ERROR),
+                    Slot::Buttons(&[ID_OK, ID_BACK]),
+                ],
+            ),
             Page::Setup => self.layout_auth(
                 w,
                 top,
@@ -1059,6 +1415,32 @@ impl Surface {
             Page::Settings(section) => self.layout_settings(w, top, body_h, section),
             Page::Tags => self.layout_tags(w, top, body_h),
             Page::Import => self.layout_import(w, top, body_h),
+            Page::Invalid { newer } if !self.child(ID_LABEL_BASE).is_null() => self.layout_auth(
+                w,
+                top,
+                body_h,
+                if newer {
+                    &[
+                        Slot::Text(ID_LABEL_BASE),
+                        Slot::Gap(8),
+                        Slot::Text(ID_HINT),
+                        Slot::Gap(12),
+                        Slot::Text(ID_ERROR),
+                        Slot::Gap(12),
+                        Slot::Buttons(&[ID_LEAVE]),
+                    ]
+                } else {
+                    &[
+                        Slot::Text(ID_LABEL_BASE),
+                        Slot::Gap(8),
+                        Slot::Text(ID_HINT),
+                        Slot::Gap(12),
+                        Slot::Text(ID_ERROR),
+                        Slot::Gap(12),
+                        Slot::Buttons(&[ID_START_FRESH, ID_LEAVE]),
+                    ]
+                },
+            ),
             Page::Invalid { newer } => self.layout_auth(
                 w,
                 top,
@@ -1139,9 +1521,11 @@ impl Surface {
                     );
                     if h > 0 { d(10) + h + d(12) } else { d(12) }
                 }
-                Slot::Field(_) | Slot::FieldWith(..) | Slot::TagRow | Slot::LevelRow => {
-                    d(FIELD_HEIGHT)
-                }
+                Slot::Field(_)
+                | Slot::FieldWith(..)
+                | Slot::Combo(_)
+                | Slot::TagRow
+                | Slot::LevelRow => d(FIELD_HEIGHT),
                 Slot::Buttons(_) => d(BUTTON_HEIGHT),
             }
         };
@@ -1202,6 +1586,7 @@ impl Surface {
                     }
                 }
                 Slot::Field(id) => self.place_field(self.child(*id), inner_x, y, inner_w),
+                Slot::Combo(id) => self.place_combo(self.child(*id), inner_x, y, inner_w),
                 Slot::FieldWith(id, side) => {
                     let side_w = d(72);
                     self.place_field(self.child(*id), inner_x, y, inner_w - side_w - d(8));
@@ -1284,9 +1669,11 @@ impl Surface {
                     );
                     if h > 0 { d(10) + h + d(12) } else { d(12) }
                 }
-                Slot::Field(_) | Slot::FieldWith(..) | Slot::TagRow | Slot::LevelRow => {
-                    d(FIELD_HEIGHT)
-                }
+                Slot::Field(_)
+                | Slot::FieldWith(..)
+                | Slot::Combo(_)
+                | Slot::TagRow
+                | Slot::LevelRow => d(FIELD_HEIGHT),
                 Slot::Buttons(_) => d(BUTTON_HEIGHT),
             }
         };
@@ -1359,6 +1746,7 @@ impl Surface {
                     }
                 }
                 Slot::Field(id) => self.place_field(self.child(*id), inner_x, y, inner_w),
+                Slot::Combo(id) => self.place_combo(self.child(*id), inner_x, y, inner_w),
                 Slot::FieldWith(id, side) => {
                     let side_w = d(72);
                     self.place_field(self.child(*id), inner_x, y, inner_w - side_w - d(8));
@@ -1578,8 +1966,17 @@ impl Surface {
         place(back, d(16), top + d(16), nav_w - d(32), d(BUTTON_HEIGHT));
 
         let mut nav_y = top + d(16) + d(BUTTON_HEIGHT) + d(16);
-        for id in [ID_NAV_GENERAL, ID_NAV_SECURITY, ID_NAV_APPEARANCE] {
-            place(self.child(id), 0, nav_y, nav_w - 1, d(NAV_ITEM_HEIGHT));
+        for id in [
+            ID_NAV_GENERAL,
+            ID_NAV_SECURITY,
+            ID_NAV_APPEARANCE,
+            ID_NAV_PROFILE,
+        ] {
+            let item = self.child(id);
+            if item.is_null() {
+                continue;
+            }
+            place(item, 0, nav_y, nav_w - 1, d(NAV_ITEM_HEIGHT));
             nav_y += d(NAV_ITEM_HEIGHT);
         }
 
@@ -1597,6 +1994,7 @@ impl Surface {
             SettingsSection::General => 3,
             SettingsSection::Security => 4,
             SettingsSection::Appearance => 1,
+            SettingsSection::Profile => 3,
         };
         let panel_h = row_h * rows as i32;
         self.chrome().borrow_mut().panels.push(RECT {
@@ -1607,6 +2005,10 @@ impl Surface {
         });
 
         for i in 1..rows {
+            // The name's field belongs to the row of its label.
+            if section == SettingsSection::Profile && i == 1 {
+                continue;
+            }
             let dy = panel_y + i as i32 * row_h;
             self.chrome().borrow_mut().dividers.push(RECT {
                 left: content_x + panel_pad,
@@ -1637,6 +2039,27 @@ impl Surface {
         };
 
         match section {
+            SettingsSection::Profile => {
+                place_row_text(0, ID_LABEL_BASE, ID_LABEL_BASE + 1, 0);
+                // Too narrow beside its label at the minimum window width.
+                let rename = self.child(ID_PROFILE_RENAME);
+                let rename_w = self.button_width(rename);
+                let inner = content_w - panel_pad * 2;
+                let (x, y) = (content_x + panel_pad, panel_y + row_h + d(6));
+                self.place_field(self.child(ID_PROFILE_NAME), x, y, inner - rename_w - d(8));
+                place(rename, x + inner - rename_w, y, rename_w, d(FIELD_HEIGHT));
+
+                let delete = self.child(ID_PROFILE_DELETE);
+                let bw = self.button_width(delete);
+                let (ry, rx) = place_row_text(2, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, bw);
+                place(
+                    delete,
+                    rx,
+                    ry + (row_h - d(BUTTON_HEIGHT)) / 2,
+                    bw,
+                    d(BUTTON_HEIGHT),
+                );
+            }
             SettingsSection::General => {
                 let seg_w = d(216);
                 let (ry, rx) = place_row_text(0, ID_LABEL_BASE, ID_LABEL_BASE + 1, seg_w);
@@ -1944,6 +2367,7 @@ enum Slot {
     Error(i32),
     Field(i32),
     FieldWith(i32, i32),
+    Combo(i32),
     TagRow,
     LevelRow,
     Buttons(&'static [i32]),
@@ -1965,21 +2389,36 @@ pub fn on_click(s: &'static Surface, id: i32) {
     }
     match id {
         ID_OK => match s.page.get() {
+            Page::Setup if !s.child(ID_PROFILE_NAME).is_null() => profiles::create(s, false),
             Page::Setup => create_vault(s),
+            Page::AddProfile { replacing } => profiles::create(s, replacing),
+            Page::RemoveProfile => profiles::remove(s),
+            Page::DeleteProfile => profiles::delete(s),
+            Page::Settings(SettingsSection::Profile) => profiles::rename(s),
             Page::Unlock => app().begin_unlock(s),
             Page::Edit(account) => save_account(s, account),
             Page::EditSecret(secret) => save_secret(s, secret),
             Page::ChangeMaster => change_master(s),
             Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => {}
-            Page::Import => match &*s.import_state.borrow() {
-                ImportPhase::Idle | ImportPhase::Problems { .. } => choose_import_file(s),
-                ImportPhase::Preview { .. } => confirm_import(s),
-                ImportPhase::Done { .. } => s.goto(Page::Settings(SettingsSection::General)),
-            },
+            Page::Import => {
+                // The borrow must end first: each action borrows it mutably.
+                let action = match &*s.import_state.borrow() {
+                    ImportPhase::Idle | ImportPhase::Problems { .. } => ID_IMPORT_CHOOSE,
+                    ImportPhase::Preview { .. } => ID_IMPORT_CONFIRM,
+                    ImportPhase::Done { .. } => ID_IMPORT_KEEP,
+                };
+                match action {
+                    ID_IMPORT_CHOOSE => choose_import_file(s),
+                    ID_IMPORT_CONFIRM => confirm_import(s),
+                    _ => s.goto(Page::Settings(SettingsSection::General)),
+                }
+            }
         },
         ID_BACK => {
             let has_search = s.page.get() == Page::List && !get_text(s.child(ID_SEARCH)).is_empty();
             match s.page.get().back(s.is_popup(), has_search) {
+                // Where "locked" is depends on the selected profile.
+                BackAction::Goto(Page::Unlock) => app().go_home(),
                 BackAction::Goto(page) => s.goto(page),
                 BackAction::HidePopup => app().hide_popup(),
                 BackAction::ClearSearch => set_text(s.child(ID_SEARCH), ""),
@@ -2027,7 +2466,10 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_TAG_PICK => {
             let tags = app().ctrl.borrow().tags().to_vec();
             let selected = s.edit_tags.borrow().selected.clone();
-            if let Some(toggled) = show_tag_menu(s.hwnd(), s.child(ID_TAG_PICK), &tags, &selected) {
+            let opened = app().ctrl.borrow().generation();
+            if let Some(toggled) = show_tag_menu(s.hwnd(), s.child(ID_TAG_PICK), &tags, &selected)
+                && app().ctrl.borrow().still_unlocked_since(opened)
+            {
                 let mut state = s.edit_tags.borrow_mut();
                 if let Some(pos) = state.selected.iter().position(|id| *id == toggled) {
                     state.selected.remove(pos);
@@ -2044,8 +2486,28 @@ pub fn on_click(s: &'static Surface, id: i32) {
                 s.goto(Page::Edit(Some(existing)));
             }
         }
-        ID_START_FRESH => start_fresh(s),
-        ID_LEAVE => app().quit(),
+        ID_START_FRESH => {
+            if app().ctrl.borrow().uses_profiles() {
+                s.goto(Page::AddProfile { replacing: true });
+            } else {
+                start_fresh(s);
+            }
+        }
+        ID_LEAVE => {
+            let with_profiles = app().ctrl.borrow().uses_profiles();
+            if with_profiles {
+                profiles::leave();
+            } else {
+                app().quit();
+            }
+        }
+        ID_PROFILE_ADD if !app().is_unlocking() => {
+            s.goto(Page::AddProfile { replacing: false });
+        }
+        ID_PROFILE_REMOVE if !app().is_unlocking() => s.goto(Page::RemoveProfile),
+        ID_NAV_PROFILE => s.goto(Page::Settings(SettingsSection::Profile)),
+        ID_PROFILE_RENAME => profiles::rename(s),
+        ID_PROFILE_DELETE => s.goto(Page::DeleteProfile),
         ID_TAG_SAVE => save_tag(s),
         ID_TAG_DELETE => delete_tag(s),
         ID_SETTINGS => s.goto(Page::Settings(SettingsSection::General)),
@@ -2124,6 +2586,11 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_NAV_GENERAL => "General",
         ID_NAV_SECURITY => "Security",
         ID_NAV_APPEARANCE => "Appearance",
+        ID_NAV_PROFILE => BTN_PROFILE,
+        ID_PROFILE_ADD => BTN_ADD_PROFILE,
+        ID_PROFILE_REMOVE => BTN_REMOVE_PROFILE,
+        ID_PROFILE_RENAME => BTN_RENAME_PROFILE,
+        ID_PROFILE_DELETE => BTN_DELETE_PROFILE,
         ID_CLOSE_TRAY => "Minimize to tray",
         ID_CLOSE_QUIT => "Quit",
         ID_THEME_SYSTEM => "Theme: System",
@@ -2323,12 +2790,14 @@ fn delete_secret(s: &Surface, secret: SecretId) {
         ctrl.secret(&secret).map(|e| e.name.clone())
     };
     let Some(name) = name else { return };
+    let opened = app().ctrl.borrow().generation();
     if !confirm_modal(
         s.hwnd(),
         "Delete secret",
         &delete_secret_confirm_message(name.as_str()),
         "Delete",
-    ) {
+    ) || !app().ctrl.borrow().still_unlocked_since(opened)
+    {
         return;
     }
     let result = app().ctrl.borrow_mut().delete_secret(&secret);
@@ -2348,15 +2817,17 @@ fn delete_account(s: &Surface, account: AccountId) {
         ctrl.account(&account).map(|a| a.platform.clone())
     };
     let Some(name) = name else { return };
+    let opened = app().ctrl.borrow().generation();
     if !confirm_modal(
         s.hwnd(),
         "Delete account",
         &delete_confirm_message(name.as_str()),
         "Delete",
-    ) {
+    ) || !app().ctrl.borrow().still_unlocked_since(opened)
+    {
+        // The vault may have locked, or even another profile been unlocked.
         return;
     }
-    // The vault may have auto-locked while the modal was open.
     let result = app().ctrl.borrow_mut().delete_account(&account);
     match result {
         Ok(true) => app().refresh_lists(),
@@ -2365,7 +2836,7 @@ fn delete_account(s: &Surface, account: AccountId) {
     }
 }
 
-fn local_stamp() -> String {
+pub(super) fn local_stamp() -> String {
     let mut st = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
     unsafe { GetLocalTime(&mut st) };
     format!(
@@ -2376,7 +2847,7 @@ fn local_stamp() -> String {
 
 fn start_fresh(s: &Surface) {
     let stamp = local_stamp();
-    match apocra::vault::set_aside(&app().path, &stamp) {
+    match apocra::vault::set_aside(&app().vault_path(), &stamp) {
         Ok(_) => s.goto(Page::Setup),
         Err(e) => s.set_message(&e.to_string(), true),
     }
@@ -2410,7 +2881,7 @@ fn add_edit_tag(s: &Surface) {
     set_text(s.child(ID_TAG_PICK), &s.edit_tag_button_text());
 }
 
-fn with_wait_cursor<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn with_wait_cursor<R>(f: impl FnOnce() -> R) -> R {
     unsafe {
         let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
         let result = f();
@@ -2422,7 +2893,7 @@ fn with_wait_cursor<R>(f: impl FnOnce() -> R) -> R {
 fn create_vault(s: &'static Surface) {
     let master = get_secret(s.child(ID_MASTER));
     let confirm = get_secret(s.child(ID_CONFIRM));
-    let path = app().path.clone();
+    let path = app().vault_path();
     let result = with_wait_cursor(|| {
         app()
             .ctrl
@@ -2531,12 +3002,16 @@ fn save_account(s: &'static Surface, account: Option<AccountId>) {
         (0, 0)
     };
 
+    let opened = app().ctrl.borrow().generation();
     let mut rename = Rename::default();
     if prompts.0 > 0 {
         let Some(scope) = ask_rename_scope(s.hwnd(), "platform", prompts.0) else {
             return;
         };
         rename.platform = scope;
+        if !app().ctrl.borrow().still_unlocked_since(opened) {
+            return;
+        }
     }
     if prompts.1 > 0 {
         let Some(scope) = ask_rename_scope(s.hwnd(), "email", prompts.1) else {
@@ -2547,7 +3022,7 @@ fn save_account(s: &'static Surface, account: Option<AccountId>) {
 
     // Re-check that the app is still unlocked and on the same edit page
     // (auto-lock can fire while a modal message box is open).
-    if app().ctrl.borrow().is_locked() || s.page.get() != Page::Edit(account) {
+    if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != Page::Edit(account) {
         return;
     }
 
@@ -2787,6 +3262,7 @@ fn delete_tag(s: &Surface) {
         .find(|t| t.id == id)
         .map(|t| t.name.to_string());
     let Some(name) = name else { return };
+    let opened = app().ctrl.borrow().generation();
     if !confirm_modal(
         s.hwnd(),
         "Delete tag",
@@ -2795,7 +3271,8 @@ fn delete_tag(s: &Surface) {
              No entry is deleted."
         ),
         "Delete",
-    ) {
+    ) || !app().ctrl.borrow().still_unlocked_since(opened)
+    {
         return;
     }
     let result = app().ctrl.borrow_mut().delete_tag(&id);
@@ -3109,11 +3586,12 @@ fn read_file_bounded(path: &std::path::Path) -> std::io::Result<SecretBuf> {
 }
 
 fn choose_import_file(s: &Surface) {
+    let opened = app().ctrl.borrow().generation();
     let Some(path) = pick_csv_file(s.hwnd()) else {
         return;
     };
     // Auto-lock can fire while GetOpenFileNameW is open.
-    if app().ctrl.borrow().is_locked() || s.page.get() != Page::Import {
+    if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != Page::Import {
         return;
     }
 
@@ -3198,6 +3676,31 @@ fn delete_import_file(s: &Surface) {
     }
     sync_import_ui(s);
     focus(s.child(ID_BACK));
+}
+
+/// Breaks a path into lines, as a static control only wraps at spaces.
+fn wrap_path(path: &str, width: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    chars
+        .chunks(width.max(1))
+        .map(|line| line.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod wrap_path_tests {
+    use super::wrap_path;
+
+    #[test]
+    fn long_paths_break_into_lines_without_losing_anything() {
+        assert_eq!(wrap_path("C:\\short", 44), "C:\\short");
+        assert_eq!(wrap_path("abcdefg", 3), "abc\ndef\ng");
+        let long = format!("C:\\{}\\vault.db", "\u{65E5}".repeat(70));
+        let wrapped = wrap_path(&long, 44);
+        assert!(wrapped.lines().all(|line| line.chars().count() <= 44));
+        assert_eq!(wrapped.replace('\n', ""), long);
+    }
 }
 
 fn auth_title_x(window_width: i32, title_width: i32, dpi: i32, page: Page) -> i32 {

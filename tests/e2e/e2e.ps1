@@ -107,6 +107,8 @@ $ID_CACHE = 50; $ID_AUTOLOCK = 51; $ID_CLIPCLEAR = 52; $ID_LIST = 60; $ID_SUGGES
 $ID_FILTER_PLATFORM = 80; $ID_FILTER_EMAIL = 81; $ID_FILTER_TAGS = 82; $ID_FILTER_CLEAR = 83
 $ID_START_FRESH = 90; $ID_LEAVE = 91
 $ID_TAGS_LIST = 100; $ID_TAG_NAME = 101; $ID_TAG_SAVE = 102; $ID_TAG_DELETE = 103
+$ID_PROFILE_PICKER = 120; $ID_PROFILE_ADD = 121; $ID_PROFILE_REMOVE = 122; $ID_PROFILE_NAME = 123
+$ID_NAV_PROFILE = 124; $ID_PROFILE_RENAME = 125; $ID_PROFILE_DELETE = 126
 $ID_NAV_GENERAL = 160; $ID_NAV_SECURITY = 161; $ID_NAV_APPEARANCE = 162
 $ID_THEME_SYSTEM = 163; $ID_THEME_LIGHT = 164; $ID_THEME_DARK = 165
 $ID_CLOSE_TRAY = 166; $ID_CLOSE_QUIT = 167
@@ -961,7 +963,7 @@ if ($CloseWindow) {
 
     function LaunchUnlockedWithCopy([string[]]$extra) {
         Launch $extra
-        [void](WaitFor { Has $main $ID_MASTER } 5000)
+        [void](WaitFor { (Has $main $ID_MASTER) -and (CanClick (Ctl $main $ID_OK)) } 5000)
         Type-Into $main $ID_MASTER $NEW_MASTER
         Click $main $ID_OK
         if (-not (WaitFor { Has $main $ID_SEARCH } 8000)) { throw 'unlock failed' }
@@ -991,7 +993,7 @@ if ($CloseWindow) {
 
     Write-Output 'Connected accounts: suggestions, duplicates, tags, filters, copy icons'
     Launch @()
-    [void](WaitFor { Has $main $ID_MASTER } 5000)
+    [void](WaitFor { (Has $main $ID_MASTER) -and (CanClick (Ctl $main $ID_OK)) } 5000)
     Type-Into $main $ID_MASTER $NEW_MASTER
     Click $main $ID_OK
     if (-not (WaitFor { Has $main $ID_SEARCH } 8000)) { throw 'unlock failed' }
@@ -1084,6 +1086,662 @@ if ($CloseWindow) {
     Check 'Start fresh sets aside invalid file' ($moved.Count -eq 1)
     [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
     [void]$proc.WaitForExit(6000)
+
+    Write-Output 'Import by keyboard'
+    $VAULT = Join-Path $WORK 'import.db'
+    Launch @()
+    [void](WaitFor { CanClick (Ctl $main $ID_OK) })
+    Type-Into $main $ID_MASTER $MASTER_PW; Type-Into $main $ID_CONFIRM $MASTER_PW; Click $main $ID_OK
+    [void](WaitFor { Has $main $ID_SEARCH } 10000)
+    AddAccount 'Existing' 'same' 'pw-existing'
+    $csv = Join-Path $WORK 'import.csv'
+    [IO.File]::WriteAllText($csv, "platform,email,username,password`nExisting,,same,x`nImported,,new,y`n")
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main 206 })
+    Click $main 206
+    [void](WaitFor { Has $main 207 })
+    PostClick $main (Ctl $main 207)
+    $fileDialog = $null
+    [void](WaitFor { $script:fileDialog = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32770' -and [W]::IsWindowVisible($_) } | Select-Object -First 1; $null -ne $script:fileDialog } 8000)
+    Start-Sleep -Milliseconds 700
+    $nameBox = [W]::GetDlgItem($script:fileDialog, 0x480)
+    if ($nameBox -eq [IntPtr]::Zero) { $nameBox = [W]::GetDlgItem($script:fileDialog, 0x47C) }
+    [W]::SetText($nameBox, $csv)
+    [void][W]::PostMessage($script:fileDialog, 0x111, [IntPtr]1, [IntPtr]::Zero)
+    Check 'import preview shows' (WaitFor { CanClick (Ctl $main 209) } 8000)
+    [void][W]::PostMessage((Ctl $main 208), 0x201 <#WM_LBUTTONDOWN#>, [IntPtr]1, [IntPtr]0x00050005)
+    [void][W]::PostMessage((Ctl $main 208), 0x202, [IntPtr]::Zero, [IntPtr]0x00050005)
+    Start-Sleep -Milliseconds 300
+    [void][W]::PostMessage($main, 0x111, [IntPtr]1, [IntPtr]::Zero)  # Enter, as IsDialogMessage sends it
+    Check 'Enter imports without crashing' (WaitFor { (-not $proc.HasExited) -and (CanClick (Ctl $main 211)) } 6000)
+    [void][W]::PostMessage($main, 0x8004, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$proc.WaitForExit(6000)
+
+    Write-Output 'Profiles'
+    # Uses --data-dir inside the temporary folder, never the real profiles.
+    $DATA = Join-Path $WORK 'data dir'
+    $PLOG = Join-Path $WORK 'profiles.log'
+    $ALICE_PW = 'alice master password'
+    $BOB_PW = 'bob master password'
+    $PALICE = 'pw-only-alice-has'
+    function LaunchData([string[]]$extra = @()) {
+        $script:proc = Start-Process -FilePath $Exe -ArgumentList (@('--data-dir', "`"$DATA`"") + $extra) -PassThru
+        if (-not (WaitFor { (Windows).Count -ge 2 } 10000)) { throw 'profile windows did not appear' }
+        $tops = Windows
+        $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
+        $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
+        if ($extra -notcontains '--tray') { [void](WaitFor { [W]::IsWindowVisible($main) }) }
+        Sync $main
+    }
+    function QuitApp {
+        [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+        if (-not $proc.WaitForExit(6000)) { throw 'the app did not quit' }
+    }
+    function DarkApplied { ([regex]::Matches((ReadShared $PLOG), 'theme applied: dark')).Count }
+    function PickerItems([IntPtr]$surface) {
+        Sync $surface
+        $combo = Ctl $surface $ID_PROFILE_PICKER
+        $count = [int][W]::SendMessage($combo, 0x146, [IntPtr]::Zero, [IntPtr]::Zero)
+        $out = @()
+        for ($i = 0; $i -lt $count; $i++) {
+            $b = New-Object Text.StringBuilder 256
+            [void][W]::SendMessage($combo, 0x148 <#CB_GETLBTEXT#>, [IntPtr]$i, $b)
+            $out += $b.ToString()
+        }
+        ,$out
+    }
+    function Pick([IntPtr]$surface, [string]$name) {
+        $at = [array]::IndexOf((PickerItems $surface), $name)
+        if ($at -lt 0) { throw "no profile $name in the picker" }
+        $combo = Ctl $surface $ID_PROFILE_PICKER
+        # As choosing by keyboard does: open it, move, Enter. Merely closing it would be a cancel.
+        [void][W]::SendMessage($combo, 0x14F <#CB_SHOWDROPDOWN#>, [IntPtr]1, [IntPtr]::Zero)
+        [void][W]::SendMessage($combo, 0x14E, [IntPtr]$at, [IntPtr]::Zero)
+        PressKey $combo 0x0D <#VK_RETURN#>
+        Start-Sleep -Milliseconds 400; Sync $surface
+    }
+    function Picked([IntPtr]$surface) { Sync $surface; Txt $surface $ID_PROFILE_PICKER }
+    function NewProfile([string]$name, [string]$pw) {
+        Type-Into $main $ID_PROFILE_NAME $name
+        Type-Into $main $ID_MASTER $pw; Type-Into $main $ID_CONFIRM $pw
+        Click $main $ID_OK
+        if (-not (WaitFor { Has $main $ID_SEARCH } 10000)) { throw "creating $name failed: $(Txt $main $ID_ERR)" }
+    }
+    function Unlock([IntPtr]$surface, [string]$pw) {
+        Type-Into $surface $ID_MASTER $pw
+        Click $surface $ID_OK
+        WaitFor { Has $surface $ID_SEARCH } 10000
+    }
+    function LockApp { Click $main $ID_LOCK; if (-not (WaitFor { Has $main $ID_PROFILE_PICKER })) { throw 'did not lock' } }
+    function FolderOf([string]$name) {
+        Get-ChildItem (Join-Path $DATA 'profiles') -Directory | Where-Object {
+            (Test-Path (Join-Path $_.FullName 'vault.db')) -and (Get-Content -Raw -Encoding UTF8 (Join-Path $_.FullName 'name')).Trim() -eq $name
+        } | Select-Object -First 1
+    }
+    function FindModal {
+        [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+    }
+    function FindBox([int]$processId) {
+        [W]::TopLevel([uint32]$processId) | Where-Object { [W]::Cls($_) -eq '#32770' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+    }
+    function OpenPopup {
+        Start-Sleep -Milliseconds 300
+        [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
+        if (-not (WaitFor { [W]::IsWindowVisible($popup) })) { throw 'the popup did not open' }
+        Sync $popup
+    }
+    function OpenProfileSettings {
+        Click $main $ID_SETTINGS
+        [void](WaitFor { Has $main $ID_NAV_PROFILE })
+        Click $main $ID_NAV_PROFILE
+        if (-not (WaitFor { Has $main $ID_PROFILE_DELETE })) { throw 'Profile settings did not open' }
+    }
+    # The settings fit test: the control's whole box is inside the window.
+    function Inside([IntPtr]$window, [int]$id) {
+        $outer = New-Object W+RECT; $inner = New-Object W+RECT
+        [void][W]::GetWindowRect($window, [ref]$outer)
+        [void][W]::GetWindowRect((Ctl $window $id), [ref]$inner)
+        ($inner.R -gt $inner.L) -and ($inner.L -ge $outer.L) -and ($inner.R -le $outer.R) -and ($inner.T -ge $outer.T) -and ($inner.B -le $outer.B)
+    }
+
+    LaunchData @('--log-file', "`"$PLOG`"", '--tray')
+    Check 'profiles: first run shows the window even with --tray' (WaitFor { [W]::IsWindowVisible($main) })
+    Check 'profiles: first run asks for a name' (Has $main $ID_PROFILE_NAME)
+    Check 'profiles: first run has no Cancel' (-not (Has $main $ID_BACK))
+    Check 'profiles: nothing written before Create' (-not (Test-Path (Join-Path $DATA 'profiles')))
+    Shot $main 'p01-first-run'
+    Type-Into $main $ID_MASTER $ALICE_PW; Type-Into $main $ID_CONFIRM $ALICE_PW; Click $main $ID_OK
+    Check 'profiles: a name is required' (WaitFor { (Txt $main $ID_ERR) -match 'Enter a profile name' })
+    NewProfile 'Alice CANARYNAME' $ALICE_PW
+    $ALICE = 'Alice CANARYNAME'
+    Check 'profiles: Create unlocks' (Has $main $ID_LOCK)
+    Check 'profiles: vault is under an id folder' ($null -ne (FolderOf $ALICE) -and (FolderOf $ALICE).Name -match '^[0-9a-f]{16}$')
+    AddAccount 'AliceOnlySite' 'alice' $PALICE
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_APPEARANCE })
+    Check 'profiles: Settings has a Profile section' (Has $main $ID_NAV_PROFILE)
+    Click $main $ID_NAV_APPEARANCE
+    [void](WaitFor { Has $main $ID_THEME_DARK })
+    Click $main $ID_THEME_DARK
+    Click $main $ID_NAV_SECURITY
+    [void](WaitFor { Has $main $ID_AUTOLOCK })
+    Select-Combo $main $ID_AUTOLOCK 900
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    LockApp
+    Check 'profiles: picker shows with one profile' (((PickerItems $main) -join '|') -eq $ALICE)
+    Check 'profiles: picker is in the popup too' (Has $popup $ID_PROFILE_PICKER)
+    Check 'profiles: popup has no Add or Remove' (-not (Has $popup $ID_PROFILE_ADD) -and -not (Has $popup $ID_PROFILE_REMOVE))
+    Shot $main 'p02-lock-one'
+
+    Click $main $ID_PROFILE_ADD
+    Check 'profiles: Add profile opens' (WaitFor { (Has $main $ID_PROFILE_NAME) -and (Has $main $ID_BACK) })
+    Shot $main 'p03-add'
+    Click $main $ID_BACK
+    Check 'profiles: Cancel returns to the lock screen' (WaitFor { Has $main $ID_PROFILE_PICKER })
+    Click $main $ID_PROFILE_ADD
+    [void](WaitFor { Has $main $ID_PROFILE_NAME })
+    Type-Into $main $ID_PROFILE_NAME 'ALICE canaryname'
+    Type-Into $main $ID_MASTER $BOB_PW; Type-Into $main $ID_CONFIRM $BOB_PW; Click $main $ID_OK
+    Check 'profiles: a name used in other case is refused' (WaitFor { (Txt $main $ID_ERR) -match 'already exists' })
+    NewProfile 'Bob' $BOB_PW
+    Check 'profiles: new profile has no accounts of the other' ((VisibleRows $main).Count -eq 0)
+    Check 'profiles: no other profile data in any window' (-not (AllWindowText).Contains('AliceOnlySite'))
+    Start-Sleep -Milliseconds 150
+    Check 'profiles: new profile has its own theme' ((Brightness $main) -eq 'light')
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_SECURITY })
+    Click $main $ID_NAV_SECURITY
+    [void](WaitFor { Has $main $ID_AUTOLOCK })
+    Check 'profiles: new profile has its own settings' ((ComboValue $main $ID_AUTOLOCK) -eq 300)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    LockApp
+    Check 'profiles: both listed, by name' (((PickerItems $main) -join '|') -eq "$ALICE|Bob")
+    Check 'profiles: the one just used stays selected' ((Picked $main) -eq 'Bob')
+
+    Type-Into $main $ID_MASTER 'half typed'
+    $darkBefore = DarkApplied
+    Pick $main $ALICE
+    Check 'profiles: switching clears the field' (([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero)) -eq 0)
+    Check 'profiles: both windows agree' ((Picked $popup) -eq $ALICE)
+    Start-Sleep -Milliseconds 500
+    Check 'profiles: picking does not change the theme' ((Brightness $main) -eq 'light')
+    Check 'profiles: choosing from the list moves focus to the password' ([W]::FocusInfo($main) -match "control=$ID_MASTER/")
+    Shot $main 'p04-picked-dark-profile'
+    Type-Into $main $ID_MASTER 'wrong password'; Click $main $ID_OK
+    Check 'profiles: wrong password refused' (WaitFor { (Txt $main $ID_ERR) -match 'Wrong' } 10000)
+    Check 'profiles: controls return after a failure' ([W]::IsWindowEnabled((Ctl $main $ID_PROFILE_PICKER)) -and [W]::IsWindowEnabled((Ctl $main $ID_OK)) -and [W]::IsWindowEnabled((Ctl $popup $ID_OK)))
+    Check 'profiles: a wrong password does not change the theme' ((Brightness $main) -eq 'light')
+    [void][W]::SendMessage($main, 0x001A <#WM_SETTINGCHANGE#>, [IntPtr]::Zero, 'ImmersiveColorSet')
+    Start-Sleep -Milliseconds 500
+    Check 'profiles: nor does a Windows theme change while picking' ((Brightness $main) -eq 'light')
+    Pick $main 'Bob'
+    Check 'profiles: switching clears the error' ((Txt $main $ID_ERR) -eq '')
+
+    # Keys act on the focused control, so get there as a user would: Tab from
+    # the password through Unlock, Add and Remove round to the picker.
+    for ($i = 0; $i -lt 8; $i++) {
+        if ([W]::FocusInfo($main) -match "control=$ID_PROFILE_PICKER/") { break }
+        $gui = New-Object W+GuiInfo; $gui.Size = [Runtime.InteropServices.Marshal]::SizeOf($gui); [uint32]$owner = 0
+        [void][W]::GetGUIThreadInfo([W]::GetWindowThreadProcessId($main, [ref]$owner), [ref]$gui)
+        PressKey $gui.Focus 0x09 <#VK_TAB#>
+        Start-Sleep -Milliseconds 120
+    }
+    Check 'profiles: Tab reaches the picker' ([W]::FocusInfo($main) -match "control=$ID_PROFILE_PICKER/")
+    $combo = Ctl $main $ID_PROFILE_PICKER
+    PressKey $combo 0x26 <#VK_UP#>
+    Check 'profiles: arrow key switches' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Picked $main) -eq $ALICE -and (Picked $popup) -eq $ALICE })
+    Check 'profiles: arrow key keeps focus on the picker' (WaitFor { [W]::FocusInfo($main) -match "control=$ID_PROFILE_PICKER/" })
+    PressKey (Ctl $main $ID_PROFILE_PICKER) 0x28 <#VK_DOWN#>
+    Check 'profiles: dark never flashed while picking' ((DarkApplied) -eq $darkBefore)
+    Check 'profiles: and again, the other way' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Picked $main) -eq 'Bob' -and (Picked $popup) -eq 'Bob' })
+
+    Type-Into $main $ID_MASTER $BOB_PW
+    Click $main $ID_OK
+    # Argon2 takes long enough to look, but not much longer.
+    Check 'profiles: pickers disabled while unlocking' (WaitFor { -not [W]::IsWindowEnabled((Ctl $main $ID_PROFILE_PICKER)) -and -not [W]::IsWindowEnabled((Ctl $popup $ID_PROFILE_PICKER)) } 1000)
+    # A change already on its way when they were disabled.
+    $combo = Ctl $popup $ID_PROFILE_PICKER
+    [void][W]::SendMessage($combo, 0x14E, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void][W]::SendMessage($popup, 0x111, [IntPtr]($ID_PROFILE_PICKER -bor (1 -shl 16)), $combo)
+    Check 'profiles: unlock lands on the profile it was for' ((WaitFor { Has $main $ID_SEARCH } 10000) -and (VisibleRows $main).Count -eq 0)
+    LockApp
+    Check 'profiles: still on that profile' ((Picked $main) -eq 'Bob')
+
+    Pick $main $ALICE
+    Check 'profiles: same window unlocks the other profile' (Unlock $main $ALICE_PW)
+    Check 'profiles: with its own accounts' (((VisibleRows $main) -join '|') -eq 'AliceOnlySite')
+    Check 'profiles: unlocking applies its theme' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+    ClickRow $main 0 $S_COPY
+    Check 'profiles: copy works' (WaitFor { (Clip) -ceq $PALICE })
+    LockApp
+    Check 'profiles: lock clears the clipboard' (WaitFor { (Clip) -eq '' } 2000)
+    Check 'profiles: locking keeps that theme' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+
+    OpenPopup
+    Shot $popup 'p05-popup-lock'
+    Check 'profiles: popup picker fits' ((Inside $popup $ID_PROFILE_PICKER) -and (Inside $popup $ID_OPEN))
+    Pick $popup 'Bob'
+    Check 'profiles: popup switches both windows' ((Picked $popup) -eq 'Bob' -and (Picked $main) -eq 'Bob')
+    Check 'profiles: popup stays open while switching' ([W]::IsWindowVisible($popup))
+    Start-Sleep -Milliseconds 500
+    Check 'profiles: picking in the popup does not change the theme' ((Brightness $popup) -eq 'dark')
+    Check 'profiles: unlock from the popup' (Unlock $popup $BOB_PW)
+    Check 'profiles: unlocking there applies its theme' (WaitFor { (Brightness $popup) -eq 'light' } 2000)
+    Click $popup $ID_OPEN
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+    AddAccount 'BobOnlySite' 'bob' 'pw-only-bob-has'
+
+    # A question about one profile must not be answered in another.
+    PostClick $main (RowCtl $main 0 $S_DELETE)
+    Check 'profiles: delete asks' (WaitFor { $null -ne (FindModal) })
+    OpenPopup
+    Click $popup $ID_LOCK
+    Check 'profiles: locking closes the open question' (WaitFor { $null -eq (FindModal) })
+    [void](WaitFor { Has $popup $ID_PROFILE_PICKER })
+    Check 'profiles: and main can be used again' ([W]::IsWindowEnabled($main))
+    Check 'profiles: nothing was deleted' ((Unlock $popup $BOB_PW) -and (((VisibleRows $popup) -join '|') -eq 'BobOnlySite'))
+    Click $popup $ID_OPEN
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+
+    OpenProfileSettings
+    Check 'profiles: settings show the name' ((Txt $main $ID_PROFILE_NAME) -eq 'Bob')
+    Shot $main 'p06-settings'
+    Type-Into $main $ID_PROFILE_NAME $ALICE.ToLower(); Click $main $ID_PROFILE_RENAME
+    Check 'profiles: rename to a used name refused' (WaitFor { (Txt $main $ID_ERR) -match 'already exists' })
+    Type-Into $main $ID_PROFILE_NAME '  Robert CANARYRENAME '; Click $main $ID_PROFILE_RENAME
+    Check 'profiles: renamed' (WaitFor { (Txt $main $ID_ERR) -match 'renamed' })
+    $ROBERT = 'Robert CANARYRENAME'
+    Check 'profiles: renamed on disk, same folder rules' ($null -ne (FolderOf $ROBERT))
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 1, 1, 0x16)
+    Sync $main
+    Check 'profiles: settings fit the smallest window' ((Inside $main $ID_PROFILE_DELETE) -and (Inside $main $ID_PROFILE_RENAME) -and (Inside $main $ID_NAV_PROFILE))
+    Shot $main 'p07-settings-min'
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 760, 640, 0x16)
+    Click $main $ID_PROFILE_DELETE
+    Check 'profiles: delete asks for the password' (WaitFor { Has $main $ID_CURRENT })
+    Shot $main 'p08-delete'
+    Type-Into $main $ID_CURRENT 'wrong password'; Click $main $ID_OK
+    Check 'profiles: wrong password deletes nothing' ((WaitFor { (Txt $main $ID_ERR) -match 'Nothing was deleted' } 10000) -and $null -ne (FolderOf $ROBERT))
+    Type-Into $main $ID_CURRENT $BOB_PW; PostClick $main (Ctl $main $ID_OK)
+    Check 'profiles: right password still confirms' (WaitFor { $null -ne (FindModal) } 10000)
+    Start-Sleep -Milliseconds 150
+    Shot (FindModal) 'p09-delete-confirm'
+    OpenPopup
+    Click $popup $ID_LOCK
+    Check 'profiles: lock during confirmation deletes nothing' ((WaitFor { $null -eq (FindModal) }) -and $null -ne (FolderOf $ROBERT))
+    [void](WaitFor { Has $popup $ID_PROFILE_PICKER })
+    Check 'profiles: renamed in the picker' ((Picked $popup) -eq $ROBERT)
+    Check 'profiles: still unlocks after that' (Unlock $popup $BOB_PW)
+    Click $popup $ID_OPEN
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+
+    OpenProfileSettings
+    Click $main $ID_PROFILE_DELETE
+    [void](WaitFor { Has $main $ID_CURRENT })
+    Type-Into $main $ID_CURRENT $BOB_PW; PostClick $main (Ctl $main $ID_OK)
+    [void](WaitFor { $null -ne (FindModal) } 10000)
+    $modal = FindModal
+    PostClick $modal (Ctl $modal 2)
+    Check 'profiles: Cancel keeps the profile' ((WaitFor { $null -eq (FindModal) }) -and $null -ne (FolderOf $ROBERT))
+    # A file another program holds: the profile goes, and says files remain.
+    $robertDir = (FolderOf $ROBERT).FullName
+    $held = [IO.File]::Open((Join-Path $robertDir 'held.txt'), 'Create', 'Write', 'None')
+    Type-Into $main $ID_CURRENT $BOB_PW; PostClick $main (Ctl $main $ID_OK)
+    [void](WaitFor { $null -ne (FindModal) } 10000)
+    $modal = FindModal
+    PostClick $modal (Ctl $modal 6)
+    Check 'profiles: after delete, the lock screen' (WaitFor { Has $main $ID_PROFILE_PICKER } 10000)
+    $said = Txt $main $ID_ERR
+    if (Test-Path $robertDir) {
+        # Windows refuses to move the folder, so it must still be listed.
+        Check 'profiles: failed delete stays listed' ($said -match 'Could not delete' -and ((PickerItems $main) -contains $ROBERT))
+        $held.Dispose()
+        [void](Unlock $main $BOB_PW)
+        OpenProfileSettings
+        Click $main $ID_PROFILE_DELETE
+        [void](WaitFor { Has $main $ID_CURRENT })
+        Type-Into $main $ID_CURRENT $BOB_PW; PostClick $main (Ctl $main $ID_OK)
+        [void](WaitFor { $null -ne (FindModal) } 10000)
+        $modal = FindModal
+        PostClick $modal (Ctl $modal 6)
+        [void](WaitFor { Has $main $ID_PROFILE_PICKER } 10000)
+    } else {
+        Check 'profiles: says files remain' ($said -match 'some files remain')
+        Shot $main 'p10-files-remain'
+        $held.Dispose()
+    }
+    Check 'profiles: only that profile is gone' (((PickerItems $main) -join '|') -eq $ALICE)
+    QuitApp
+    $plog = ReadShared $PLOG
+    Check 'profiles: log has the lifecycle' (($plog -match 'profile [0-9a-f]{8} created') -and ($plog -match 'profile [0-9a-f]{8} selected') -and ($plog -match 'profile [0-9a-f]{8} renamed') -and ($plog -match 'profile [0-9a-f]{8} deleted'))
+    Check 'profiles: log has no names or secrets' (-not ($plog -match 'CANARY|AliceOnly|BobOnly|Robert|master password\b.*alice|pw-only'))
+
+    LaunchData
+    Check 'profiles: leftovers erased at the next start' (@(Get-ChildItem (Join-Path $DATA 'deleting') -ErrorAction SilentlyContinue).Count -eq 0)
+    $second = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA\.`"") -PassThru
+    Check 'profiles: one process per data directory' ($second.WaitForExit(6000))
+    $singlePath = Join-Path $WORK 'single.db'
+    $single = Start-Process -FilePath $Exe -ArgumentList @('--vault', "`"$singlePath`"") -PassThru
+    [void](WaitFor { @([W]::TopLevel([uint32]$single.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraWindow' }).Count -ge 2 })
+    $singleMain = [W]::TopLevel([uint32]$single.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraWindow' -and ([W]::GetWindowLong($_, -20) -band 0x80) -eq 0 } | Select-Object -First 1
+    Check 'profiles: --vault still runs beside it' (WaitFor { Has $singleMain $ID_CONFIRM })
+    Check 'profiles: --vault has no profile controls' (-not (Has $singleMain $ID_PROFILE_NAME) -and -not (Has $singleMain $ID_PROFILE_PICKER))
+    [void](WaitFor { [W]::IsWindowVisible($singleMain) })
+    Type-Into $singleMain $ID_MASTER $BOB_PW; Type-Into $singleMain $ID_CONFIRM $BOB_PW; Click $singleMain $ID_OK
+    [void](WaitFor { Has $singleMain $ID_SETTINGS } 10000)
+    Click $singleMain $ID_SETTINGS
+    [void](WaitFor { Has $singleMain $ID_NAV_GENERAL })
+    Check 'profiles: --vault has no Profile section' (-not (Has $singleMain $ID_NAV_PROFILE))
+    $single.Kill(); [void]$single.WaitForExit(3000)
+
+    Click $main $ID_PROFILE_ADD
+    [void](WaitFor { Has $main $ID_PROFILE_NAME })
+    # The same password on two profiles is allowed.
+    NewProfile 'Carol' $ALICE_PW
+    Check 'profiles: same password on two profiles' ((VisibleRows $main).Count -eq 0)
+    LockApp
+    Click $main $ID_PROFILE_REMOVE
+    Check 'profiles: Remove asks for the name' (WaitFor { (Has $main $ID_PROFILE_NAME) -and (Has $main $ID_BACK) })
+    Shot $main 'p11-remove'
+    Type-Into $main $ID_PROFILE_NAME 'Caro'; Click $main $ID_OK
+    Check 'profiles: wrong name removes nothing' ((WaitFor { (Txt $main $ID_ERR) -match 'Nothing was removed' }) -and $null -ne (FolderOf 'Carol'))
+    $carolId = (FolderOf 'Carol').Name
+    Type-Into $main $ID_PROFILE_NAME 'carol'; Click $main $ID_OK
+    Check 'profiles: right name removes' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and ((PickerItems $main) -join '|') -eq $ALICE })
+    Check 'profiles: and says it was not erased' ((Txt $main $ID_ERR) -match 'not erased')
+    $aside = @(Get-ChildItem (Join-Path $DATA 'removed') -Directory | Where-Object { $_.Name -like "$carolId-*" })
+    Check 'profiles: whole folder moved aside' ($aside.Count -eq 1 -and (Test-Path (Join-Path $aside[0].FullName 'vault.db')))
+    QuitApp
+    Move-Item $aside[0].FullName (Join-Path (Join-Path $DATA 'profiles') $carolId)
+    LaunchData
+    Pick $main 'Carol'
+    Check 'profiles: restoring by hand works' (Unlock $main $ALICE_PW)
+    QuitApp
+
+    $carolVault = Join-Path (Join-Path (Join-Path $DATA 'profiles') $carolId) 'vault.db'
+    [IO.File]::WriteAllText($carolVault, ('not a database ' * 300))
+    LaunchData @('--tray')
+    Check 'profiles: invalid profile shows even with --tray' (WaitFor { (Has $main $ID_START_FRESH) -and [W]::IsWindowVisible($main) })
+    Shot $main 'p12-invalid'
+    OpenPopup
+    Check 'profiles: popup keeps the picker when invalid' ((Has $popup $ID_PROFILE_PICKER) -and -not (Has $popup $ID_MASTER) -and (Has $popup $ID_OPEN))
+    Shot $popup 'p13-popup-invalid'
+    Click $popup $ID_OPEN
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+    Click $main $ID_START_FRESH
+    Check 'profiles: Start fresh fills in the old name' (WaitFor { (Has $main $ID_PROFILE_NAME) -and (Txt $main $ID_PROFILE_NAME) -eq 'Carol' })
+    Check 'profiles: nothing moved yet' ((Test-Path $carolVault))
+    Shot $main 'p14-start-fresh'
+    Click $main $ID_BACK
+    Check 'profiles: Cancel returns to the invalid screen' ((WaitFor { Has $main $ID_START_FRESH }) -and (Test-Path $carolVault))
+    Click $main $ID_LEAVE
+    Check 'profiles: Leave selects another profile' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Picked $main) -eq $ALICE })
+    Pick $main 'Carol'
+    Check 'profiles: picking an invalid profile shows its screen' (WaitFor { Has $main $ID_START_FRESH })
+    Click $main $ID_START_FRESH
+    [void](WaitFor { Has $main $ID_CONFIRM })
+    NewProfile 'Carol' $BOB_PW
+    Check 'profiles: Start fresh sets the old file aside' (-not (Test-Path $carolVault) -and @(Get-ChildItem (Split-Path $carolVault) -Filter 'vault.db.invalid-*').Count -eq 1)
+    LockApp
+    Check 'profiles: and lists the name once' (((PickerItems $main) -join '|') -eq "$ALICE|Carol")
+    QuitApp
+
+    $carolVault = Join-Path (FolderOf 'Carol').FullName 'vault.db'
+    $bytes = [IO.File]::ReadAllBytes($carolVault)
+    $bytes[63] = 9  # schema version
+    [IO.File]::WriteAllBytes($carolVault, $bytes)
+    LaunchData
+    Check 'profiles: newer profile offers only Leave' ((WaitFor { Has $main $ID_LEAVE }) -and -not (Has $main $ID_START_FRESH))
+    [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Check 'profiles: X on that screen quits' ($proc.WaitForExit(6000))
+    $bytes[63] = 2
+    [IO.File]::WriteAllBytes($carolVault, $bytes)
+
+    $held = [IO.File]::Open($carolVault, 'Open', 'ReadWrite', 'None')
+    LaunchData
+    Check 'profiles: a profile that cannot open is not fatal' ((Has $main $ID_PROFILE_PICKER) -and (Txt $main $ID_ERR) -match 'Could not open this profile')
+    Shot $main 'p15-cannot-open'
+    Pick $main $ALICE
+    Check 'profiles: the others still work' (Unlock $main $ALICE_PW)
+    LockApp
+    Pick $main 'Carol'
+    # SQLite retries the held file for over a second before giving up.
+    Check 'profiles: switching to it shows the error' (WaitFor { (Picked $popup) -eq 'Carol' -and (Txt $main $ID_ERR) -match 'Could not open this profile' } 8000)
+    $held.Dispose()
+    Check 'profiles: Unlock retries once it is free' (Unlock $main $BOB_PW)
+    QuitApp
+
+    # A vault left by, or later created by, a version without profiles.
+    $stray = Join-Path $DATA 'vault.db'
+    Copy-Item $carolVault $stray
+    $older = Start-Process -FilePath $Exe -ArgumentList @('--vault', "`"$stray`"") -PassThru
+    [void](WaitFor { @([W]::TopLevel([uint32]$older.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraWindow' }).Count -ge 2 })
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA`"") -PassThru
+    Check 'profiles: adoption refuses while the old one runs' (WaitFor { $null -ne (FindBox $proc.Id) } 6000)
+    $box = FindBox $proc.Id
+    Check 'profiles: and moves nothing' (Test-Path $stray)
+    if ($box) { [void][W]::PostMessage($box, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    Check 'profiles: other profiles still open then' (WaitFor { (Windows).Count -ge 2 } 6000)
+    $proc.Kill(); [void]$proc.WaitForExit(3000)
+    $older.Kill(); [void]$older.WaitForExit(3000)
+    LaunchData
+    Check 'profiles: stray vault becomes Default' (-not (Test-Path $stray) -and (PickerItems $main) -contains 'Default')
+    QuitApp
+    Copy-Item $carolVault $stray
+    LaunchData
+    Check 'profiles: the next becomes Default 2' ((PickerItems $main) -contains 'Default 2')
+    Pick $main 'Default 2'
+    Check 'profiles: adopted vault unlocks' (Unlock $main $BOB_PW)
+    QuitApp
+
+    $DATA = Join-Path $WORK 'upgrade'
+    [void](New-Item -ItemType Directory -Force $DATA)
+    $stray = Join-Path $DATA 'vault.db'
+    Copy-Item $carolVault $stray
+    $older = Start-Process -FilePath $Exe -ArgumentList @('--vault', "`"$stray`"") -PassThru
+    [void](WaitFor { @([W]::TopLevel([uint32]$older.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraWindow' }).Count -ge 2 })
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA`"") -PassThru
+    Check 'profiles: upgrade never shows setup over a vault' ((WaitFor { $null -ne (FindBox $proc.Id) } 6000) -and (Windows).Count -eq 0)
+    $box = FindBox $proc.Id
+    if ($box) { [void][W]::PostMessage($box, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    Check 'profiles: and exits, having moved nothing' ($proc.WaitForExit(6000) -and (Test-Path $stray))
+    $older.Kill(); [void]$older.WaitForExit(3000)
+    LaunchData
+    Check 'profiles: upgrade gives one Default profile' (((PickerItems $main) -join '|') -eq 'Default')
+    Shot $main 'p16-upgraded'
+    Click $main $ID_PROFILE_REMOVE
+    [void](WaitFor { Has $main $ID_PROFILE_NAME })
+    Type-Into $main $ID_PROFILE_NAME 'Default'; Click $main $ID_OK
+    Check 'profiles: first run when none remain' (WaitFor { (Has $main $ID_CONFIRM) -and (Has $main $ID_PROFILE_NAME) -and -not (Has $main $ID_BACK) })
+    QuitApp
+
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList @('--data-dir') -PassThru
+    Check 'profiles: --data-dir without a value is an error' (WaitFor { $null -ne (FindBox $proc.Id) } 6000)
+    Check 'profiles: and opens nothing' ((Windows).Count -eq 0)
+    $box = FindBox $proc.Id
+    if ($box) { [void][W]::PostMessage($box, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    [void]$proc.WaitForExit(6000)
+
+    Write-Output 'Profiles: edge cases'
+    $DATA = Join-Path $WORK 'edge'
+    LaunchData
+    NewProfile 'Ann' $ALICE_PW
+    AddAccount 'Shared Site' 'one' 'pw-ann-1' 'ann-private@example.test'
+    AddAccount 'Other Site' 'two' 'pw-ann-2' 'ann-private@example.test'
+
+    Click $main $ID_FILTER
+    [void](WaitFor { CanClick (Ctl $main $ID_FILTER_EMAIL) })
+    Click $main $ID_FILTER_EMAIL
+    $script:fp = $null
+    [void](WaitFor { $script:fp = [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraFilterPopup' -and [W]::IsWindowVisible($_) } | Select-Object -First 1; $null -ne $script:fp })
+    $fpList = [W]::GetDlgItem($script:fp, $ID_FILTER_POPUP_LIST)
+    Check 'edge: filter popup holds values while open' ([int][W]::SendMessage($fpList, 0x18B, [IntPtr]::Zero, [IntPtr]::Zero) -gt 1)
+    Type-Into $script:fp $ID_FILTER_POPUP_SEARCH 'ann-private'
+    LockApp
+    Check 'edge: lock empties the filter popup' (([int][W]::SendMessage($fpList, 0x18B, [IntPtr]::Zero, [IntPtr]::Zero) -eq 0) -and (Txt $script:fp $ID_FILTER_POPUP_SEARCH) -eq '')
+
+    [void](Unlock $main $ALICE_PW)
+    $row = [array]::IndexOf((VisibleRows $main), 'Shared Site')
+    ClickRow $main $row $S_EDIT
+    [void](WaitFor { Has $main $ID_EMAIL })
+    Type-Into $main $ID_EMAIL 'changed@example.test'
+    PostClick $main (Ctl $main $ID_OK)
+    Check 'edge: shared-email question opens' (WaitFor { $null -ne (FindBox $proc.Id) })
+    OpenPopup
+    Click $popup $ID_LOCK
+    Check 'edge: lock closes that question' (WaitFor { $null -eq (FindBox $proc.Id) })
+    Check 'edge: main is usable again' (WaitFor { [W]::IsWindowEnabled($main) -and (Has $main $ID_PROFILE_PICKER) })
+    [void][W]::PostMessage($popup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+
+    OpenPopup
+    Type-Into $popup $ID_MASTER $ALICE_PW
+    [void][W]::PostMessage($popup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+    Check 'edge: hiding the popup wipes a typed master password' ([int][W]::SendMessage((Ctl $popup $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero) -eq 0)
+    Type-Into $main $ID_MASTER $ALICE_PW
+    [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void](WaitFor { -not [W]::IsWindowVisible($main) })
+    Check 'edge: so does hiding the window' ([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero) -eq 0)
+    $again = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA`"") -PassThru
+    [void]$again.WaitForExit(6000)
+    [void](WaitFor { [W]::IsWindowVisible($main) })
+
+    Click $main $ID_PROFILE_ADD
+    [void](WaitFor { Has $main $ID_BACK })
+    NewProfile 'Ben' $BOB_PW
+    LockApp
+    Type-Into $main $ID_MASTER 'typed before the list'
+    $combo = Ctl $main $ID_PROFILE_PICKER
+    [void][W]::SendMessage($combo, 0x14F <#CB_SHOWDROPDOWN#>, [IntPtr]1, [IntPtr]::Zero)
+    PressKey $combo 0x26 <#VK_UP#>
+    Start-Sleep -Milliseconds 250
+    PressKey $combo 0x1B <#VK_ESCAPE#>
+    Start-Sleep -Milliseconds 500
+    Check 'edge: Esc in the open list keeps the profile' ((Picked $main) -eq 'Ben' -and (Picked $popup) -eq 'Ben')
+    Check 'edge: and what was typed' ([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero) -gt 0)
+    $good = Join-Path (FolderOf 'Ben').FullName 'vault.db'
+    QuitApp
+
+    # X on the main window: does it quit, or hide to the tray? A hidden one is brought back.
+    function XQuits {
+        [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        [void](WaitFor { $proc.HasExited -or -not [W]::IsWindowVisible($main) } 5000)
+        if ($proc.WaitForExit(1500)) { return $true }
+        $again = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA`"") -PassThru
+        [void]$again.WaitForExit(6000)
+        [void](WaitFor { [W]::IsWindowVisible($main) })
+        Start-Sleep -Milliseconds 300
+        return $false
+    }
+    $DATA = Join-Path $WORK 'theme'
+    LaunchData
+    NewProfile 'Dora' $ALICE_PW
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_APPEARANCE })
+    Click $main $ID_NAV_APPEARANCE
+    [void](WaitFor { Has $main $ID_THEME_DARK })
+    Click $main $ID_THEME_DARK
+    Click $main $ID_NAV_GENERAL
+    [void](WaitFor { Has $main $ID_CLOSE_QUIT })
+    Click $main $ID_CLOSE_QUIT
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    LockApp
+    Click $main $ID_PROFILE_ADD
+    [void](WaitFor { Has $main $ID_BACK })
+    Check 'edge: Add profile keeps the current theme' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+    NewProfile 'Evan' $BOB_PW
+    Check 'edge: creating applies the new profile theme' (WaitFor { (Brightness $main) -eq 'light' } 2000)
+    LockApp
+    # Evan (light, tray) unlocked last. Dora is dark and quits on X.
+    Pick $main 'Dora'
+    $quit = XQuits
+    Check 'edge: picking a Quit profile does not make X quit' (-not $quit)
+    if ($quit) { LaunchData; Pick $main 'Dora' }
+    Type-Into $main $ID_MASTER 'wrong password'; Click $main $ID_OK
+    [void](WaitFor { (Txt $main $ID_ERR) -match 'Wrong' } 9000)
+    $quit = XQuits
+    Check 'edge: nor does a wrong password for it' (-not $quit)
+    if ($quit) { LaunchData }
+    OpenPopup
+    Pick $popup 'Dora'
+    Click $popup $ID_OPEN
+    [void](WaitFor { -not [W]::IsWindowVisible($popup) })
+    $quit = XQuits
+    Check 'edge: nor picking it in the popup' (-not $quit)
+    if ($quit) { LaunchData; Pick $main 'Dora' }
+    QuitApp
+
+    LaunchData
+    Start-Sleep -Milliseconds 500
+    Check 'edge: restart keeps the last unlocked theme, not the last picked' ((Picked $main) -eq 'Evan' -and (Brightness $main) -eq 'light')
+    $quit = XQuits
+    Check 'edge: restart keeps the last unlocked X choice' (-not $quit)
+    if ($quit) { LaunchData }
+    Pick $main 'Dora'
+    [void](Unlock $main $ALICE_PW)
+    LockApp
+    Pick $main 'Evan'
+    $quit = XQuits
+    Check 'edge: X still quits after picking a Tray profile' $quit
+    if (-not $quit) { QuitApp }
+    LaunchData
+    Check 'edge: and the other way round' ((Picked $main) -eq 'Dora' -and (WaitFor { (Brightness $main) -eq 'dark' } 2000))
+    Pick $main 'Evan'
+    Click $main $ID_PROFILE_ADD
+    [void](WaitFor { Has $main $ID_BACK })
+    $quit = XQuits
+    Check 'edge: and X on Add profile follows it too' $quit
+    if (-not $quit) { QuitApp }
+
+    # The last unlocked profile, unreadable at start.
+    $doraVault = Join-Path (FolderOf 'Dora').FullName 'vault.db'
+    $held = [IO.File]::Open($doraVault, 'Open', 'ReadWrite', 'None')
+    LaunchData
+    # Brightness reads the screen, and the window fades in.
+    Check 'edge: unreadable last unlocked profile gives defaults' ((WaitFor { (Txt $main $ID_ERR) -match 'Could not open' }) -and (WaitFor { (Brightness $main) -eq 'light' } 4000))
+    Shot $main 'p18-unreadable'
+
+    $held.Dispose()
+    Click $main $ID_OK
+    Check 'edge: readable again gives its theme before unlocking' (WaitFor { (Brightness $main) -eq 'dark' } 4000)
+    Shot $main 'p19-readable'
+
+    Click $main $ID_PROFILE_REMOVE
+    [void](WaitFor { Has $main $ID_BACK })
+    Type-Into $main $ID_PROFILE_NAME 'Dora'; Click $main $ID_OK
+    Check 'edge: removing the last unlocked profile drops its theme' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Brightness $main) -eq 'light' } 3000)
+    $quit = XQuits
+    Check 'edge: and its X choice' (-not $quit)
+    if (-not $quit) { QuitApp }
+
+    $DATA = Join-Path $WORK 'empty-wal'
+    [void](New-Item -ItemType Directory -Force $DATA)
+    Copy-Item $good (Join-Path $DATA 'vault.db')
+    [IO.File]::WriteAllBytes((Join-Path $DATA 'vault.db-wal'), (New-Object byte[] 0))
+    LaunchData
+    Check 'edge: an empty WAL does not block the upgrade' ((PickerItems $main) -contains 'Default')
+    QuitApp
+
+    $DATA = Join-Path $WORK 'unmovable'
+    [void](New-Item -ItemType Directory -Force (Join-Path $DATA 'vault.db-wal'))
+    [IO.File]::WriteAllText((Join-Path $DATA 'vault.db'), ('not a database ' * 300))
+    LaunchData
+    Check 'edge: an invalid vault that cannot move gets the invalid screen' (WaitFor { Has $main $ID_START_FRESH })
+    QuitApp
+
+    foreach ($bad in @(@('--log-file', '--data-dir', 'x'), @('--data-dir=x'), @('--vault=x.db'), @('--data-dri', 'x'), @('--data-dir', 'x', 'stray'), @('--tray', '--Debug'))) {
+        $script:proc = Start-Process -FilePath $Exe -ArgumentList $bad -PassThru
+        Check "edge: refused: $($bad -join ' ')" ((WaitFor { $null -ne (FindBox $proc.Id) } 6000) -and (Windows).Count -eq 0)
+        if (($bad -contains '--data-dri') -and ($null -ne (FindBox $proc.Id))) {
+            Start-Sleep -Milliseconds 400
+            Shot (FindBox $proc.Id) 'p17-unknown-option'
+        }
+        $proc.Kill(); [void]$proc.WaitForExit(3000)
+    }
 }
 catch {
     $script:fail++

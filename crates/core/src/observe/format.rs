@@ -148,6 +148,15 @@ impl fmt::Display for Event {
                 write!(f, "import rejected: {problems} problems")
             }
 
+            Event::ProfileSelected { profile } => write!(f, "profile {profile} selected"),
+            Event::ProfileCreated { profile } => write!(f, "profile {profile} created"),
+            Event::ProfileRenamed { profile } => write!(f, "profile {profile} renamed"),
+            Event::ProfileDeleted { profile } => write!(f, "profile {profile} deleted"),
+            Event::ProfileRemoved { profile } => write!(f, "profile {profile} moved aside"),
+            Event::ProfileAdopted { profile } => {
+                write!(f, "single vault moved into profile {profile}")
+            }
+
             Event::KeyDerivationStarted { kdf } => write!(
                 f,
                 "Argon2id started ({} MiB, {} passes, {} lane)",

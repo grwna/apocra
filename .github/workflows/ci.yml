@@ -63,5 +63,7 @@ jobs:
           rustup toolchain install "$env:RUST_VERSION" --profile minimal --target "$env:TARGET"
           rustup default "$env:RUST_VERSION"
 
+      # The target is explicit because the runner's default is MSVC, and the
+      # released exe is built for GNU.
       - name: Run the Windows tests
-        run: cargo test --locked --workspace 
+        run: cargo test --locked --workspace --target "$env:TARGET" 

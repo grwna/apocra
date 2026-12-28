@@ -16,6 +16,11 @@ use apocra::{
 use std::path::Path;
 use std::time::Duration;
 
+mod profiles;
+
+use profiles::ProfileState;
+pub use profiles::{DeleteApproval, ProfileStatus, Replacing};
+
 /// Which account value is copied to the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyKind {
@@ -57,6 +62,21 @@ pub enum UiPrefChange {
     CloseAction(CloseAction),
 }
 
+/// A point in the controller's history. Locking, switching profile and shutting
+/// down end it, so anything begun before (a key derivation, a dialog) can tell
+/// that its answer is out of date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Generation(u64);
+
+/// What became of a key derived off the UI thread.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    Unlocked,
+    /// Locked, switched or quit since it was requested. The key was dropped.
+    Stale,
+    Failed(String),
+}
+
 /// UI follow-up required after [`Controller::on_timer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerEffect {
@@ -86,15 +106,38 @@ pub struct Controller {
     last_activity: u64,
     /// A copied password may still be on the clipboard.
     clip_pending: bool,
+    generation: Generation,
+    /// `None` under `--vault`.
+    profiles: Option<ProfileState>,
+    /// See [`Controller::ui_prefs`].
+    prefs: UiPrefs,
 }
 
 impl Controller {
     pub fn new(vault: Option<Vault>, now_ms: u64) -> Self {
+        let prefs = vault.as_ref().map(Vault::ui_prefs).unwrap_or_default();
         Self {
             vault,
+            prefs,
             last_activity: now_ms,
             clip_pending: false,
+            generation: Generation(0),
+            profiles: None,
         }
+    }
+
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Whether nothing has locked, switched or quit since `then` and the vault
+    /// is unlocked. Check it after every dialog.
+    pub fn still_unlocked_since(&self, then: Generation) -> bool {
+        self.generation == then && !self.is_locked()
+    }
+
+    fn end_generation(&mut self) {
+        self.generation = Generation(self.generation.0.wrapping_add(1));
     }
 
     pub fn has_vault(&self) -> bool {
@@ -122,8 +165,17 @@ impl Controller {
         self.vault.as_ref().and_then(|v| v.settings().ok())
     }
 
+    /// The preferences in effect, for everything that acts on them: the last
+    /// unlocked profile's, which while unlocked is the open one's. Selecting a
+    /// profile on the lock screen doesn't change them. Deliberately the only way
+    /// to read preferences here, so that none can follow the picker by accident.
     pub fn ui_prefs(&self) -> UiPrefs {
-        self.vault.as_ref().map(Vault::ui_prefs).unwrap_or_default()
+        self.prefs
+    }
+
+    /// Puts the open vault's preferences into effect.
+    fn adopt_prefs(&mut self) {
+        self.prefs = self.vault.as_ref().map(Vault::ui_prefs).unwrap_or_default();
     }
 
     pub fn account(&self, id: &AccountId) -> Option<&Account> {
@@ -219,10 +271,25 @@ impl Controller {
         self.vault.as_ref().map(Vault::unlock_request)
     }
 
-    /// Completes an asynchronous unlock started from [`Self::unlock_request`].
-    pub fn finish_unlock(&mut self, key: CoreResult<VaultKey>) -> Result<(), String> {
-        key.and_then(|k| self.vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(k))
-            .map_err(|e| e.to_string())
+    /// Completes an unlock started from [`Self::unlock_request`] during
+    /// `requested`. A key that arrives after a lock, switch or shutdown is
+    /// dropped: it must not undo them.
+    pub fn finish_unlock(
+        &mut self,
+        requested: Generation,
+        key: CoreResult<VaultKey>,
+    ) -> UnlockOutcome {
+        if requested != self.generation {
+            return UnlockOutcome::Stale;
+        }
+        match key.and_then(|k| self.vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(k)) {
+            Ok(()) => {
+                self.remember_profile();
+                self.adopt_prefs();
+                UnlockOutcome::Unlocked
+            }
+            Err(e) => UnlockOutcome::Failed(e.to_string()),
+        }
     }
 
     /// Records activity and arms auto-lock after unlocking or creating a vault.
@@ -293,6 +360,8 @@ impl Controller {
     /// Locks immediately: keys and plaintext are wiped, clipboard is cleared if
     /// ours, and active timers are cancelled. Returns `true` if a lock occurred.
     pub fn lock(&mut self, platform: &dyn Platform) -> bool {
+        // Even when already locked: this must cancel a key still being derived.
+        self.end_generation();
         if self.is_locked() {
             return false;
         }
@@ -439,6 +508,7 @@ impl Controller {
 
     /// Best-effort clipboard clear and vault lock during quit or session end.
     pub fn shutdown(&mut self, platform: &dyn Platform) {
+        self.end_generation();
         // The retry timer won't outlive the app, so this is the last chance to
         // take a password off the clipboard.
         for _ in 0..SHUTDOWN_CLIPBOARD_ATTEMPTS {
@@ -462,6 +532,7 @@ impl Controller {
         match Vault::create(path, master) {
             Ok(vault) => {
                 self.vault = Some(vault);
+                self.adopt_prefs();
                 Ok(())
             }
             Err(e) => {
@@ -673,7 +744,10 @@ impl Controller {
             return Ok(false);
         };
         match vault.set_ui_prefs(prefs) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.prefs = prefs;
+                Ok(true)
+            }
             Err(e) => Err(e.to_string()),
         }
     }

@@ -8,29 +8,34 @@ use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
 use super::pages::{
-    self, ID_EMAIL, ID_MASTER, ID_OK, ID_PLATFORM, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
+    self, ID_CONFIRM, ID_CURRENT, ID_EMAIL, ID_LOCK, ID_MASTER, ID_OK, ID_PLATFORM, ID_PROFILE_ADD,
+    ID_PROFILE_PICKER, ID_PROFILE_REMOVE, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
     ID_TAGS_SEARCH,
 };
+use super::profiles;
 use super::suggest::{self, SuggestState};
 use super::tray;
 use apocra::observe::{self, Event, Window};
 use apocra::vault::VaultKey;
 use apocra::{
-    AccountId, CloseAction, Error, ImportPlan, ImportRow, Result, SecretBuf, SecretId, SecretLevel,
-    TagId, UiPrefs, Vault,
+    AccountId, CloseAction, Error, ImportPlan, ImportRow, ProfileId, Profiles, Result, SecretBuf,
+    SecretId, SecretLevel, TagId, ThemeChoice, UiPrefs, Vault,
 };
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
-use apocra_app::{Cleared, Controller, CopyKind, CopyOutcome, Platform, Timer, TimerEffect};
+use apocra_app::{
+    Cleared, Controller, CopyKind, CopyOutcome, Generation, Location, Platform, ProfileStatus,
+    Timer, TimerEffect, UnlockOutcome,
+};
 pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -42,6 +47,11 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_UNLOCKED: u32 = WM_APP + 2;
 const WM_APP_CLICK: u32 = WM_APP + 3;
 const WM_APP_QUIT: u32 = WM_APP + 4;
+const WM_APP_PROFILE: u32 = WM_APP + 5;
+// Work put off by `defer_reentered`.
+const WM_APP_THEME: u32 = WM_APP + 6;
+const WM_APP_DPI: u32 = WM_APP + 7;
+const WM_APP_ACTIVATION: u32 = WM_APP + 8;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -227,6 +237,10 @@ pub struct Surface {
     pub tag_ids: RefCell<Vec<TagId>>,
     /// Currently selected tag ID on `Page::Tags`.
     pub selected_tag: Cell<Option<TagId>>,
+    /// The profile in each row of the picker.
+    pub profile_ids: RefCell<Vec<ProfileId>>,
+    /// The profile a page was opened for (Remove profile, Start fresh).
+    pub acting_on: Cell<Option<ProfileId>>,
     /// Parsed CSV rows and preview state while on `Page::Import`.
     pub import_state: RefCell<ImportPhase>,
     list_chrome: RefCell<PageChrome>,
@@ -238,6 +252,8 @@ pub struct Surface {
     pub edit_max_scroll: Cell<i32>,
     pub edit_page_h: Cell<i32>,
     saved_focus: Cell<HWND>,
+    /// The suggested bounds of a DPI change put off by `defer_reentered`.
+    deferred_dpi: Cell<Option<(i32, RECT)>>,
 }
 
 impl Surface {
@@ -259,6 +275,8 @@ impl Surface {
             revealed: RefCell::new(None),
             tag_ids: RefCell::default(),
             selected_tag: Cell::new(None),
+            profile_ids: RefCell::default(),
+            acting_on: Cell::new(None),
             import_state: RefCell::new(ImportPhase::Idle),
             list_chrome: RefCell::default(),
             page_chrome: RefCell::default(),
@@ -268,6 +286,7 @@ impl Surface {
             edit_max_scroll: Cell::new(0),
             edit_page_h: Cell::new(0),
             saved_focus: Cell::new(null_mut()),
+            deferred_dpi: Cell::new(None),
         }
     }
 
@@ -444,10 +463,19 @@ impl Surface {
         self.edit_page_h.set(0);
         self.tag_ids.borrow_mut().clear();
         self.selected_tag.set(None);
+        self.profile_ids.borrow_mut().clear();
+        self.acting_on.set(None);
         filter_popup::close();
 
         // Always tear down the cached list when locking or showing auth/invalid pages.
-        if matches!(page, Page::Unlock | Page::Setup | Page::Invalid { .. }) {
+        if matches!(
+            page,
+            Page::Unlock
+                | Page::Setup
+                | Page::AddProfile { .. }
+                | Page::RemoveProfile
+                | Page::Invalid { .. }
+        ) {
             self.destroy_list_container();
         }
 
@@ -853,9 +881,12 @@ impl Surface {
 }
 
 pub struct App {
-    pub path: PathBuf,
+    /// The vault under `--vault`; `None` in profiles mode.
+    single_vault: Option<PathBuf>,
     pub ctrl: RefCell<Controller>,
     pub theme: RefCell<Theme>,
+    /// What `theme` was built from.
+    shown_theme: Cell<ThemeChoice>,
     pub main: Surface,
     pub popup: Surface,
     pub filter_popup: FilterPopupState,
@@ -884,12 +915,130 @@ pub fn surface_of(hwnd: HWND) -> Option<&'static Surface> {
         .find(|s| s.hwnd() == hwnd)
 }
 
+/// Dismisses message boxes and file dialogs: the question was the last
+/// session's. Whoever opened one re-checks the generation when it returns.
+fn close_dialogs() {
+    unsafe extern "system" fn close(hwnd: HWND, _: LPARAM) -> BOOL {
+        if is_class(hwnd, "#32770") && visible(hwnd) {
+            unsafe {
+                // WM_CLOSE is Cancel for both kinds.
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        1
+    }
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(close), 0) };
+}
+
 struct UnlockDone {
     surface_is_popup: bool,
+    requested: Generation,
     result: Result<VaultKey>,
 }
 
 impl App {
+    /// The vault file in use: the selected profile's, or the `--vault` one.
+    pub fn vault_path(&self) -> PathBuf {
+        match &self.single_vault {
+            Some(path) => path.clone(),
+            None => self
+                .ctrl
+                .borrow()
+                .profile_vault_path()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// On hiding, with profiles: someone else on this login could otherwise
+    /// open the window and press Enter on a master password left in it.
+    fn wipe_typed_master(&self, s: &Surface) {
+        if self.single_vault.is_some() {
+            return;
+        }
+        for id in [ID_MASTER, ID_CONFIRM, ID_CURRENT] {
+            let field = s.child(id);
+            if !field.is_null() {
+                wipe_edit(field);
+            }
+        }
+    }
+
+    pub fn is_unlocking(&self) -> bool {
+        self.unlocking.get()
+    }
+
+    /// The main window's page while locked.
+    fn home_page(&self) -> Page {
+        let ctrl = self.ctrl.borrow();
+        ctrl.profile_home()
+            .unwrap_or_else(|| Page::initial(ctrl.has_vault()))
+    }
+
+    /// Shows where each window belongs while locked.
+    pub fn go_home(&self) {
+        self.main.goto(self.home_page());
+        self.popup.goto(Page::Unlock);
+    }
+
+    /// Forgets what belonged to the previous profile's session.
+    pub fn reset_profile_views(&self) {
+        for s in [&self.main, &self.popup] {
+            s.clear_revealed_state();
+            s.list.copied.set(None);
+            s.list.copied_secret.set(None);
+            s.list.ids.borrow_mut().clear();
+            s.list.secret_ids.borrow_mut().clear();
+            s.list.reset_filter();
+            s.list.top.set(0);
+            s.list.tab.set(ListTab::Accounts);
+            s.suggest.clear();
+        }
+    }
+
+    /// Another profile is selected, or none is left: make both windows agree.
+    /// The controller decides whether that changes the preferences in effect.
+    pub fn on_profile_changed(&self) {
+        self.reset_profile_views();
+        tray::set_locked(self.main.hwnd(), self.is_locked());
+        self.sync_theme();
+        self.go_home();
+    }
+
+    /// Enables or disables what mustn't be used while a key is being derived.
+    fn set_lock_controls(&self, enabled: bool) {
+        for s in [&self.main, &self.popup] {
+            if s.page.get() != Page::Unlock {
+                continue;
+            }
+            for id in [ID_OK, ID_PROFILE_PICKER, ID_PROFILE_ADD, ID_PROFILE_REMOVE] {
+                let control = s.child(id);
+                if !control.is_null() {
+                    unsafe { EnableWindow(control, i32::from(enabled)) };
+                }
+            }
+        }
+    }
+
+    /// After a lock: everything showing account data is torn down.
+    fn show_locked(&self) {
+        tray::set_locked(self.main.hwnd(), true);
+        // An open tag menu lists names.
+        unsafe { EndMenu() };
+        close_dialogs();
+        self.ctrl.borrow_mut().reload_profiles();
+        for s in [&self.main, &self.popup] {
+            s.clear_revealed_state();
+            s.list.copied.set(None);
+            s.list.copied_secret.set(None);
+            s.list.ids.borrow_mut().clear();
+            s.list.secret_ids.borrow_mut().clear();
+            s.list.reset_filter();
+            s.suggest.clear();
+            s.goto(Page::Unlock);
+        }
+    }
+
     pub(super) fn platform(&self) -> WinPlatform {
         WinPlatform {
             hwnd: self.main.hwnd(),
@@ -928,6 +1077,7 @@ impl App {
     pub fn hide_popup(&self) {
         if visible(self.popup.hwnd()) {
             self.popup.mask_revealed();
+            self.wipe_typed_master(&self.popup);
             show(self.popup.hwnd(), false);
             self.popup_hidden_at.set(tick());
             observe::emit(|| Event::WindowHidden {
@@ -1007,8 +1157,16 @@ impl App {
             input: "left click",
         });
         self.touch();
-        let has_vault = self.ctrl.borrow().has_vault();
-        if !has_vault {
+        let popup_has_a_use = {
+            let ctrl = self.ctrl.borrow();
+            // With profiles, the picker is of use whatever state the selected one is in.
+            if ctrl.uses_profiles() {
+                !ctrl.profiles().is_empty()
+            } else {
+                ctrl.has_vault()
+            }
+        };
+        if !popup_has_a_use {
             self.show_main();
         } else if visible(self.popup.hwnd()) {
             self.hide_popup();
@@ -1045,13 +1203,51 @@ impl App {
         }
     }
 
+    /// Unlock on a profile that failed to open tries again, as it may only have
+    /// been busy. Returns whether unlocking can go on.
+    fn reopen_failed_profile(&self, s: &Surface) -> bool {
+        let failed = matches!(
+            self.ctrl.borrow().profile_status(),
+            Some(ProfileStatus::Failed(_))
+        );
+        if !failed {
+            return true;
+        }
+        pages::with_wait_cursor(|| self.ctrl.borrow_mut().retry_profile());
+        let status = self.ctrl.borrow().profile_status().cloned();
+        match status {
+            Some(ProfileStatus::Ready) => {
+                // It may be the last one unlocked, readable again.
+                self.sync_theme();
+                for each in [&self.main, &self.popup] {
+                    if each.page.get() == Page::Unlock {
+                        each.set_message("", false);
+                    }
+                }
+                true
+            }
+            Some(ProfileStatus::Failed(message)) => {
+                s.set_message(&message, true);
+                false
+            }
+            _ => {
+                self.on_profile_changed();
+                false
+            }
+        }
+    }
+
     /// Starts key derivation on a worker thread, so the window stays responsive.
     pub fn begin_unlock(&self, s: &Surface) {
-        if self.unlocking.get() {
+        if self.unlocking.get() || !self.reopen_failed_profile(s) {
             return;
         }
-        let Some(request) = self.ctrl.borrow().unlock_request() else {
-            return;
+        let (request, requested) = {
+            let ctrl = self.ctrl.borrow();
+            let Some(request) = ctrl.unlock_request() else {
+                return;
+            };
+            (request, ctrl.generation())
         };
         let password: SecretBuf = get_secret(s.child(ID_MASTER));
         if password.is_empty() {
@@ -1060,7 +1256,7 @@ impl App {
         }
         wipe_edit(s.child(ID_MASTER));
         self.unlocking.set(true);
-        unsafe { EnableWindow(s.child(ID_OK), 0) };
+        self.set_lock_controls(false);
         s.set_message(MSG_UNLOCKING, false);
 
         let target = self.main.hwnd() as isize;
@@ -1070,6 +1266,7 @@ impl App {
             drop(password);
             let done = Box::into_raw(Box::new(UnlockDone {
                 surface_is_popup,
+                requested,
                 result,
             }));
             // SAFETY: ownership of `done` passes to the WM_APP_UNLOCKED handler.
@@ -1084,11 +1281,27 @@ impl App {
         } else {
             &self.main
         };
-        let result = self.ctrl.borrow_mut().finish_unlock(done.result);
-        match result {
-            Ok(()) => self.on_unlocked(),
-            Err(message) => {
-                unsafe { EnableWindow(s.child(ID_OK), 1) };
+        let outcome = self
+            .ctrl
+            .borrow_mut()
+            .finish_unlock(done.requested, done.result);
+        match outcome {
+            UnlockOutcome::Unlocked => self.on_unlocked(),
+            UnlockOutcome::Stale => {
+                // A lock while already locked rebuilds nothing, so undo what
+                // `begin_unlock` did to the page.
+                self.set_lock_controls(true);
+                // Not whatever a rebuilt page says, such as "Profile moved aside".
+                let message = s.child(pages::ID_ERROR);
+                if s.page.get() == Page::Unlock
+                    && !message.is_null()
+                    && get_text(message).as_str() == MSG_UNLOCKING
+                {
+                    s.set_message("", false);
+                }
+            }
+            UnlockOutcome::Failed(message) => {
+                self.set_lock_controls(true);
                 s.set_message(&message, true);
                 if s.is_active() {
                     pages::focus(s.child(ID_MASTER));
@@ -1098,6 +1311,8 @@ impl App {
     }
 
     pub fn on_unlocked(&self) {
+        // Before the list is built, so that it is never seen in the old theme.
+        self.sync_theme();
         let p = self.platform();
         self.ctrl.borrow_mut().on_unlocked(&p);
         tray::set_locked(self.main.hwnd(), false);
@@ -1112,17 +1327,7 @@ impl App {
         if !self.ctrl.borrow_mut().lock(&p) {
             return;
         }
-        tray::set_locked(self.main.hwnd(), true);
-        for s in [&self.main, &self.popup] {
-            s.clear_revealed_state();
-            s.list.copied.set(None);
-            s.list.copied_secret.set(None);
-            s.list.ids.borrow_mut().clear();
-            s.list.secret_ids.borrow_mut().clear();
-            s.list.reset_filter();
-            s.suggest.clear();
-            s.goto(Page::Unlock);
-        }
+        self.show_locked();
     }
 
     pub fn copy_field(&self, s: &Surface, account: AccountId, kind: CopyKind) {
@@ -1201,19 +1406,7 @@ impl App {
         let effect = self.ctrl.borrow_mut().on_timer(&p, timer);
         match effect {
             TimerEffect::None => {}
-            TimerEffect::Locked => {
-                tray::set_locked(self.main.hwnd(), true);
-                for s in [&self.main, &self.popup] {
-                    s.clear_revealed_state();
-                    s.list.copied.set(None);
-                    s.list.copied_secret.set(None);
-                    s.list.ids.borrow_mut().clear();
-                    s.list.secret_ids.borrow_mut().clear();
-                    s.list.reset_filter();
-                    s.suggest.clear();
-                    s.goto(Page::Unlock);
-                }
-            }
+            TimerEffect::Locked => self.show_locked(),
             TimerEffect::ClipboardCleared => {
                 for s in [&self.main, &self.popup] {
                     s.set_status("", false);
@@ -1273,9 +1466,19 @@ impl App {
         self.ctrl.borrow().ui_prefs()
     }
 
+    /// Applies the controller's theme if it isn't the one showing.
+    fn sync_theme(&self) {
+        let choice = self.ui_prefs().theme;
+        if choice != self.shown_theme.get() {
+            self.apply_theme();
+        }
+    }
+
     /// Re-applies the theme, after the setting or the system's own one changed.
     pub fn apply_theme(&self) {
-        let theme = Theme::new(self.ui_prefs().theme);
+        let choice = self.ui_prefs().theme;
+        self.shown_theme.set(choice);
+        let theme = Theme::new(choice);
         observe::emit(|| Event::ThemeApplied { dark: theme.dark });
         *self.theme.borrow_mut() = theme;
         for s in [&self.main, &self.popup] {
@@ -1360,6 +1563,7 @@ impl App {
 /// Returns `true` only if the user explicitly confirms.
 pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) -> bool {
     let app = app();
+    let opened = app.ctrl.borrow().generation();
     let dpi = dpi_of(owner);
     let d = |v| scale(v, dpi);
     let w = d(420);
@@ -1405,13 +1609,21 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
 
     let fonts = app.main.fonts.borrow();
     let pad = d(24);
-    let msg_h = d(56);
     let lbl = make(modal, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 10);
     Style::PanelLabel.apply(lbl);
     set_font(lbl, fonts.body);
+    let msg_h = text_height(lbl, w - pad * 2, fonts.body).max(d(56));
     place(lbl, pad, pad, w - pad * 2, msg_h);
 
     let btn_h = d(36);
+    // Grows for a long message, which would otherwise lose its last lines.
+    let needed = pad + msg_h + d(20) + btn_h + pad;
+    let h = if needed > h {
+        place(modal, x, y - (needed - h) / 2, w, needed);
+        needed
+    } else {
+        h
+    };
     let btn_y = h - pad - btn_h;
     let del_w = d(96);
     let cancel_w = d(96);
@@ -1457,7 +1669,14 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
 
     let mut msg = unsafe { std::mem::zeroed::<MSG>() };
     let mut quit_code: Option<WPARAM> = None;
+    let mut outdated = false;
     loop {
+        // A lock or switch: the text may name an account, and on a shared login
+        // the next person could be reading it, or answering for someone else.
+        if app.ctrl.borrow().generation() != opened {
+            outdated = true;
+            break;
+        }
         if unsafe { (*state_ptr).done } {
             break;
         }
@@ -1479,13 +1698,16 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         }
     }
 
-    let confirmed = unsafe { (*state_ptr).confirmed };
+    let confirmed = !outdated && unsafe { (*state_ptr).confirmed };
     unsafe {
         SetWindowLongPtrW(modal, GWLP_USERDATA, 0);
         drop(Box::from_raw(state_ptr));
         EnableWindow(owner, 1);
         DestroyWindow(modal);
-        SetForegroundWindow(owner);
+        // When outdated, the tray popup may be what is in use.
+        if !outdated {
+            SetForegroundWindow(owner);
+        }
         if let Some(code) = quit_code {
             PostQuitMessage(code as i32);
         }
@@ -1605,12 +1827,143 @@ unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     }
 }
 
+impl App {
+    /// Whether a handler that uses the controller would run in the middle of
+    /// code already using it, and so panic (which aborts) or act on state half
+    /// changed.
+    pub fn must_defer(&self) -> bool {
+        if clipboard::is_busy() {
+            return true;
+        }
+        if self.ctrl.try_borrow_mut().is_ok() {
+            return false;
+        }
+        // Mutably borrowed, any use would panic. Only read, a handler on this
+        // thread may read too, but one delivered from another thread may write.
+        self.ctrl.try_borrow().is_err() || unsafe { InSendMessage() } != 0
+    }
+}
+
+/// Puts off a message that arrived while the controller was in use. Returns
+/// `None` for messages whose handlers never use it (painting, colours, hit
+/// testing and anything left to `DefWindowProcW`), which run as usual.
+///
+/// Every new `window_proc` arm must be placed: here if it can reach the
+/// controller, otherwise it is safe as it is.
+unsafe fn defer_reentered(
+    app: &App,
+    s: &Surface,
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> Option<LRESULT> {
+    unsafe {
+        let cancels_copy = match msg {
+            WM_COMMAND => loword(w) as i32 == ID_LOCK,
+            WM_APP_QUIT => true,
+            _ => false,
+        };
+        if cancels_copy {
+            clipboard::cancel_write();
+        }
+        match msg {
+            // These carry only values, so the same message can simply be posted.
+            WM_COMMAND | WM_CLOSE | WM_TIMER | WM_SIZE | WM_SETFOCUS | WM_VSCROLL
+            | WM_MOUSEWHEEL | WM_APP_TRAY | WM_APP_UNLOCKED | WM_APP_CLICK | WM_APP_QUIT
+            | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION => {
+                PostMessageW(hwnd, msg, w, l);
+                Some(0)
+            }
+            _ if msg == app.msg_activate || msg == app.msg_taskbar_created => {
+                PostMessageW(hwnd, msg, w, l);
+                Some(0)
+            }
+            WM_SETTINGCHANGE => {
+                // The name is only valid during this message.
+                if s.is_main() && is_colour_change(l) {
+                    PostMessageW(hwnd, WM_APP_THEME, 0, 0);
+                }
+                Some(0)
+            }
+            WM_DPICHANGED => {
+                let bounds = *(l as *const RECT);
+                s.deferred_dpi.set(Some((hiword(w) as i32, bounds)));
+                PostMessageW(hwnd, WM_APP_DPI, 0, 0);
+                Some(0)
+            }
+            WM_ACTIVATE => {
+                if loword(w) == WA_INACTIVE {
+                    s.saved_focus.set(GetFocus());
+                }
+                PostMessageW(hwnd, WM_APP_ACTIVATION, w, 0);
+                Some(DefWindowProcW(hwnd, msg, w, l))
+            }
+            WM_ENDSESSION if w != 0 => {
+                // The process may end as soon as this returns, so this can't wait.
+                clipboard::stop_writing();
+                let main = app.main.hwnd();
+                let _ = clipboard::clear_if_ours(main);
+                tray::remove(main);
+                PostMessageW(main, WM_APP_QUIT, 0, 0);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// SAFETY: `l` is the `lParam` of a `WM_SETTINGCHANGE` being handled.
+unsafe fn is_colour_change(l: LPARAM) -> bool {
+    if l == 0 {
+        return false;
+    }
+    unsafe {
+        let name = l as *const u16;
+        let len = (0..64).take_while(|&i| *name.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(name, len)) == "ImmersiveColorSet"
+    }
+}
+
+fn on_activation(app: &App, s: &Surface, w: WPARAM) {
+    if loword(w) == WA_INACTIVE {
+        if s.is_popup() {
+            app.hide_popup();
+        }
+    } else if s.is_main() {
+        filter_popup::on_main_activated();
+    }
+}
+
+fn on_dpi_changed(s: &Surface, dpi: i32, suggested: RECT) {
+    s.set_dpi(dpi);
+    if s.is_main() {
+        unsafe {
+            SetWindowPos(
+                s.hwnd(),
+                null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let Some(s) = surface_of(hwnd) else {
             return DefWindowProcW(hwnd, msg, w, l);
         };
         let app = app();
+
+        if app.must_defer()
+            && let Some(result) = defer_reentered(app, s, hwnd, msg, w, l)
+        {
+            return result;
+        }
 
         if msg == app.msg_taskbar_created && s.is_main() {
             tray::add(hwnd, WM_APP_TRAY, app.is_locked());
@@ -1795,6 +2148,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         suggest::on_kill_focus(s, id);
                     }
                     EN_SETFOCUS | EN_KILLFOCUS => invalidate(s.page_hwnd()),
+                    CBN_SELENDCANCEL if id == ID_PROFILE_PICKER => {
+                        // Esc or a click away: close-up must not commit the highlight.
+                        profiles::restore_picked(s);
+                    }
+                    CBN_SELCHANGE | CBN_CLOSEUP if id == ID_PROFILE_PICKER => {
+                        app.touch();
+                        // While the list is open this is only a highlight moving.
+                        let closed = code == CBN_SELCHANGE
+                            && SendMessageW(l as HWND, CB_GETDROPPEDSTATE, 0, 0) == 0;
+                        if code == CBN_CLOSEUP || closed {
+                            PostMessageW(hwnd, WM_APP_PROFILE, usize::from(closed), 0);
+                        }
+                    }
                     CBN_SELCHANGE if id == ID_SUGGEST || id == ID_TAGS_LIST => {
                         app.touch();
                         pages::on_listbox_selchange(s, id);
@@ -1809,6 +2175,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_APP_QUIT => {
                 app.quit();
+                0
+            }
+            WM_APP_PROFILE => {
+                profiles::on_picked(s, w != 0);
                 0
             }
             WM_APP_CLICK => {
@@ -1998,45 +2368,38 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_DPICHANGED => {
-                let dpi = hiword(w) as i32;
-                let suggested = &*(l as *const RECT);
-                s.set_dpi(dpi);
-                if s.is_main() {
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                on_dpi_changed(s, hiword(w) as i32, *(l as *const RECT));
+                0
+            }
+            WM_APP_DPI => {
+                if let Some((dpi, bounds)) = s.deferred_dpi.take() {
+                    on_dpi_changed(s, dpi, bounds);
                 }
                 0
             }
             WM_SETTINGCHANGE => {
-                if l != 0 {
-                    let name = l as *const u16;
-                    let len = (0..64).take_while(|&i| *name.add(i) != 0).count();
-                    if String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
-                        == "ImmersiveColorSet"
-                        && s.is_main()
-                    {
-                        app.apply_theme();
-                    }
+                if s.is_main() && is_colour_change(l) {
+                    app.apply_theme();
                 }
+                0
+            }
+            WM_APP_THEME => {
+                app.apply_theme();
                 0
             }
             WM_ACTIVATE => {
                 if loword(w) == WA_INACTIVE {
                     s.saved_focus.set(GetFocus());
-                    if s.is_popup() {
-                        app.hide_popup();
-                    }
-                } else if s.is_main() {
-                    filter_popup::on_main_activated();
                 }
+                on_activation(app, s, w);
                 DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_APP_ACTIVATION => {
+                // Skip a deactivation that has been undone since it was put off.
+                if loword(w) != WA_INACTIVE || GetForegroundWindow() != hwnd {
+                    on_activation(app, s, w);
+                }
+                0
             }
             WM_SETFOCUS => {
                 let saved = s.saved_focus.get();
@@ -2064,11 +2427,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     filter_popup::close();
                     s.mask_revealed();
                     s.wipe_import_state();
+                    app.wipe_typed_master(s);
                     show(hwnd, false);
                 }
                 0
             }
             WM_ENDSESSION if w != 0 => {
+                clipboard::stop_writing();
                 app.shutdown();
                 0
             }
@@ -2187,28 +2552,103 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Names the instance after the vault, so one vault has at most one process.
-fn instance_tag(path: &std::path::Path) -> String {
-    let lowered = path.to_string_lossy().to_lowercase();
-    let hash = lowered.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("Apocra-{hash:016x}")
+/// Names an instance after a path: a vault under `--vault`, the data directory
+/// in profiles mode. Must stay as v0.1.0 computed it, so adoption can tell
+/// whether that version has the single vault open.
+fn instance_tag(path: &Path) -> String {
+    format!("Apocra-{:016x}", hash_lowered(&path.to_string_lossy()))
+}
+
+fn profiles_tag(root: &Path) -> String {
+    format!(
+        "Apocra-profiles-{:016x}",
+        hash_lowered(&root.to_string_lossy())
+    )
+}
+
+fn hash_lowered(text: &str) -> u64 {
+    text.to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Moves a vault left by a version without profiles into a profile. Returns that
+/// vault's path when it is invalid, can't be moved and is all there is: it then
+/// gets the invalid-vault screen where it lies, as in single-vault mode.
+fn adopt_single_vault(store: &Profiles) -> Option<(PathBuf, bool)> {
+    let old = store.root().join("vault.db");
+    if std::fs::symlink_metadata(&old).is_err() {
+        return None;
+    }
+    // Held while moving, so an older Apocra can't open the file meanwhile.
+    let name = wide(&instance_tag(&old));
+    let (held, in_use) = unsafe {
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        // A null handle is someone else's mutex that we may not open: also in use.
+        (
+            handle,
+            handle.is_null() || GetLastError() == ERROR_ALREADY_EXISTS,
+        )
+    };
+    let problem = if in_use {
+        Some("Another Apocra is using it. Quit that one from its tray icon, then start Apocra again.".to_owned())
+    } else {
+        store.adopt_single_vault().err().map(|e| {
+            observe::emit(|| Event::Failed {
+                during: "moving the single vault into a profile",
+                error: e.kind(),
+            });
+            e.to_string()
+        })
+    };
+    if !held.is_null() {
+        unsafe { CloseHandle(held) };
+    }
+    let problem = problem?;
+    let message = format!(
+        "Apocra found a vault at {} but could not move it into a profile. Nothing was moved.\n\n{problem}",
+        old.display()
+    );
+    // Setup would look as if every password had been lost.
+    if store.list().map_or(true, |list| list.is_empty()) {
+        if !in_use {
+            match Vault::open(&old) {
+                Err(Error::UnsupportedFormat) => return Some((old, false)),
+                Err(Error::NewerVersion) => return Some((old, true)),
+                _ => {}
+            }
+        }
+        fatal(&message);
+    }
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(&message).as_ptr(),
+            wide("Apocra").as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+    None
 }
 
 pub fn run() {
     // Before any window or `Fonts::new`; on failure the fonts fall back to Segoe UI.
     super::kit::load_embedded_fonts();
-    let options = options::from_args();
-    let path = options.vault;
+    let options = options::from_args().unwrap_or_else(|message| fatal(&message));
     let start_in_tray = options.start_in_tray;
-    let tag = instance_tag(&path);
+    let tag = match &options.location {
+        Location::Vault(path) => instance_tag(path),
+        Location::DataDir(root) => profiles_tag(root),
+    };
     let msg_activate = unsafe { RegisterWindowMessageW(wide(&format!("{tag}-activate")).as_ptr()) };
 
     // The handle stays open for the life of the process, holding the name.
     unsafe {
         CreateMutexW(null(), 0, wide(&tag).as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // Access denied is an instance we may not open, such as an elevated one.
+        if matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED) {
             AllowSetForegroundWindow(ASFW_ANY);
             PostMessageW(HWND_BROADCAST, msg_activate, 0, 0);
             return;
@@ -2232,39 +2672,63 @@ pub fn run() {
             );
         }
     }
-    observe::emit(|| Event::AppStarted {
-        vault: path.clone(),
-        vault_exists: Vault::exists(&path),
-    });
-
-    let (vault, invalid_newer) = if Vault::exists(&path) {
-        match Vault::open(&path) {
-            Ok(vault) => (Some(vault), None),
-            Err(Error::UnsupportedFormat) => (None, Some(false)),
-            Err(Error::NewerVersion) => (None, Some(true)),
-            Err(e) => fatal(&format!(
-                "Could not open the vault at {}.\n\n{e}",
-                path.display()
-            )),
+    let (ctrl, single_vault, initial_page) = match options.location {
+        Location::Vault(path) => {
+            observe::emit(|| Event::AppStarted {
+                vault: path.clone(),
+                vault_exists: Vault::exists(&path),
+            });
+            let (vault, invalid_newer) = if Vault::exists(&path) {
+                match Vault::open(&path) {
+                    Ok(vault) => (Some(vault), None),
+                    Err(Error::UnsupportedFormat) => (None, Some(false)),
+                    Err(Error::NewerVersion) => (None, Some(true)),
+                    Err(e) => fatal(&format!(
+                        "Could not open the vault at {}.\n\n{e}",
+                        path.display()
+                    )),
+                }
+            } else {
+                (None, None)
+            };
+            let page = match invalid_newer {
+                Some(newer) => Page::Invalid { newer },
+                None => Page::initial(vault.is_some()),
+            };
+            (Controller::new(vault, tick()), Some(path), page)
         }
-    } else {
-        (None, None)
+        Location::DataDir(root) => {
+            // The data directory is logged, and profiles only by their random ids.
+            observe::emit(|| Event::AppStarted {
+                vault: root.clone(),
+                vault_exists: root.join("profiles").is_dir() || root.join("vault.db").is_file(),
+            });
+            let store = Profiles::new(root.clone());
+            store.finish_deletes();
+            if let Some((path, newer)) = adopt_single_vault(&store) {
+                let page = Page::Invalid { newer };
+                (Controller::new(None, tick()), Some(path), page)
+            } else {
+                let ctrl = Controller::with_profiles(store, tick()).unwrap_or_else(|e| {
+                    fatal(&format!(
+                        "Could not read the profiles in {}.\n\n{e}",
+                        root.display()
+                    ))
+                });
+                let page = ctrl.profile_home().unwrap_or(Page::Setup);
+                (ctrl, None, page)
+            }
+        }
     };
-    let has_vault = vault.is_some();
-    let initial_page = match invalid_newer {
-        Some(newer) => Page::Invalid { newer },
-        None => Page::initial(has_vault),
-    };
-    let theme_choice = vault
-        .as_ref()
-        .map(Vault::ui_prefs)
-        .unwrap_or_default()
-        .theme;
+    // Setup, invalid and failed screens need the window, so --tray waits.
+    let ready_for_tray = initial_page == Page::Unlock && ctrl.has_vault();
+    let theme_choice = ctrl.ui_prefs().theme;
 
     let state: &'static App = Box::leak(Box::new(App {
-        path,
-        ctrl: RefCell::new(Controller::new(vault, tick())),
+        single_vault,
+        ctrl: RefCell::new(ctrl),
         theme: RefCell::new(Theme::new(theme_choice)),
+        shown_theme: Cell::new(theme_choice),
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
         filter_popup: FilterPopupState::new(),
@@ -2312,8 +2776,7 @@ pub fn run() {
     tray::add(state.main.hwnd(), WM_APP_TRAY, true);
     MAIN_WINDOW.store(state.main.hwnd() as isize, Ordering::Release);
 
-    // Setup and invalid-vault screens can't happen in the tray, so always show the window.
-    if !start_in_tray || !has_vault || invalid_newer.is_some() {
+    if !start_in_tray || !ready_for_tray {
         state.show_main();
     }
 

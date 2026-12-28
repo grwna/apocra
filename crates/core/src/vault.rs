@@ -22,6 +22,54 @@ use zeroize::Zeroizing;
 
 const APPLICATION_ID: i32 = 0x4C4B_4559; // "LKEY"
 const SCHEMA_VERSION: i32 = 2;
+
+/// The whole schema. [`Vault::open`] accepts exactly these definitions (ignoring
+/// whitespace) and nothing else: a trigger, or a clause such as a cascading
+/// foreign key, in a file someone else edited could silently change what our
+/// statements do. So any edit here, even of one word, needs a schema migration.
+const SCHEMA: [(&str, &str); 5] = [
+    (
+        "meta",
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
+    ),
+    (
+        "accounts",
+        "CREATE TABLE accounts (
+             id       BLOB PRIMARY KEY,
+             platform BLOB NOT NULL,
+             email    BLOB NOT NULL,
+             username BLOB NOT NULL,
+             password BLOB NOT NULL,
+             tags     BLOB NOT NULL,
+             history  BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+    (
+        "deleted",
+        "CREATE TABLE deleted (
+             id      BLOB PRIMARY KEY,
+             history BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+    (
+        "secrets",
+        "CREATE TABLE secrets (
+             id      BLOB PRIMARY KEY,
+             name    BLOB NOT NULL,
+             key     BLOB NOT NULL,
+             value   BLOB NOT NULL,
+             tags    BLOB NOT NULL,
+             history BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+    (
+        "deleted_secrets",
+        "CREATE TABLE deleted_secrets (
+             id      BLOB PRIMARY KEY,
+             history BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+];
 const MIN_MASTER_CHARS: usize = 8;
 
 const MAX_TAGS_PER_ACCOUNT: usize = 10;
@@ -204,7 +252,11 @@ impl UnlockRequest {
         let wrapping = derive_key(master, &self.salt, self.kdf)?;
         let aad = wrap_aad(&self.vault_id, &self.salt, self.kdf);
         match open(&wrapping, &aad, "vault key", None, &self.wrapped_key) {
-            Ok(key) if key.len() == crypto::KEY_LEN => Ok(VaultKey(key)),
+            Ok(key) if key.len() == crypto::KEY_LEN => Ok(VaultKey {
+                key,
+                vault_id: self.vault_id,
+                wrapped_key: self.wrapped_key.clone(),
+            }),
             _ => {
                 observe::emit(|| Event::UnlockRejected);
                 Err(Error::WrongPassword)
@@ -214,8 +266,13 @@ impl UnlockRequest {
 }
 
 /// An unwrapped vault key, passed from [`UnlockRequest::derive`] to
-/// [`Vault::finish_unlock`].
-pub struct VaultKey(SecretBuf);
+/// [`Vault::finish_unlock`]. It remembers where it came from, so it cannot be
+/// applied to another vault, or to a copy with another master password.
+pub struct VaultKey {
+    key: SecretBuf,
+    vault_id: [u8; 16],
+    wrapped_key: Vec<u8>,
+}
 
 /// Random revision history for a single value: current revision plus up to 15
 /// earlier revisions, newest first.
@@ -818,7 +875,7 @@ fn wipe_cache(state: &mut Unlocked, reason: &'static str) {
     }
 }
 
-fn check_master(master: &[u8]) -> Result<()> {
+pub(crate) fn check_master(master: &[u8]) -> Result<()> {
     let chars = std::str::from_utf8(master)
         .map(|s| s.chars().count())
         .unwrap_or(master.len());
@@ -830,11 +887,13 @@ fn check_master(master: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn open_connection(path: &Path) -> Result<Connection> {
+pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // secure_delete zeroes freed pages, so removed ciphertext does not linger.
+    // trusted_schema keeps a tampered schema from running functions.
     conn.execute_batch(
-        "PRAGMA secure_delete = ON;
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA secure_delete = ON;
          PRAGMA synchronous = FULL;
          PRAGMA temp_store = MEMORY;",
     )?;
@@ -848,7 +907,7 @@ fn reject_vault(reason: &'static str, err: Error) -> Error {
 
 /// Maps corruption and unreadable-database errors to `UnsupportedFormat`.
 /// Other errors (such as busy or I/O failures) keep their real cause.
-fn classify_db_error(e: Error) -> Error {
+pub(crate) fn classify_db_error(e: Error) -> Error {
     match e {
         Error::Db(rusqlite::Error::SqliteFailure(f, _))
             if matches!(f.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) =>
@@ -859,35 +918,40 @@ fn classify_db_error(e: Error) -> Error {
     }
 }
 
-fn is_missing_schema_error(e: &rusqlite::Error) -> bool {
-    match e {
-        rusqlite::Error::SqliteFailure(_, Some(msg)) => {
-            let lower = msg.to_lowercase();
-            lower.contains("no such table") || lower.contains("no such column")
-        }
-        _ => false,
-    }
+/// Collapses runs of ASCII whitespace. None of [`SCHEMA`] has string literals,
+/// so text that matches it afterwards means the same thing.
+fn squash(sql: &str) -> String {
+    sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Requires exactly [`SCHEMA`]. Runs before anything reads a table.
 fn verify_schema(conn: &Connection) -> Result<()> {
-    let queries = [
-        "SELECT id, platform, email, username, password, tags, history FROM accounts LIMIT 0",
-        "SELECT id, history FROM deleted LIMIT 0",
-        "SELECT id, name, key, value, tags, history FROM secrets LIMIT 0",
-        "SELECT id, history FROM deleted_secrets LIMIT 0",
-    ];
-    for sql in queries {
-        if let Err(e) = conn.prepare(sql) {
-            if is_missing_schema_error(&e) {
-                return Err(reject_vault(
-                    "missing table or column",
-                    Error::UnsupportedFormat,
-                ));
-            }
-            return Err(classify_db_error(e.into()));
-        }
-    }
-    Ok(())
+    let read = || -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
+        let mut stmt = conn.prepare("SELECT type, name, sql FROM sqlite_master")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        // One more than expected is enough to refuse, however many there are.
+        rows.take(SCHEMA.len() + 1).collect()
+    };
+    let unexpected = || reject_vault("unexpected schema", Error::UnsupportedFormat);
+    let found = match read() {
+        Ok(found) => found,
+        // Text that isn't UTF-8, or a value of the wrong type.
+        Err(
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..),
+        ) => return Err(unexpected()),
+        Err(e) => return Err(classify_db_error(e.into())),
+    };
+    let matches = found.len() == SCHEMA.len()
+        && SCHEMA.iter().all(|(table, sql)| {
+            found.iter().any(|(kind, name, stored)| {
+                kind == "table"
+                    && name == table
+                    && stored.as_deref().is_some_and(|s| squash(s) == squash(sql))
+            })
+        });
+    if matches { Ok(()) } else { Err(unexpected()) }
 }
 
 /// Renames an invalid vault file (and its rollback journal if present) aside
@@ -1154,34 +1218,11 @@ impl Vault {
         let tx = conn.transaction()?;
         tx.execute_batch(&format!(
             "PRAGMA application_id = {APPLICATION_ID};
-             PRAGMA user_version = {SCHEMA_VERSION};
-             CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
-             CREATE TABLE accounts (
-                 id       BLOB PRIMARY KEY,
-                 platform BLOB NOT NULL,
-                 email    BLOB NOT NULL,
-                 username BLOB NOT NULL,
-                 password BLOB NOT NULL,
-                 tags     BLOB NOT NULL,
-                 history  BLOB NOT NULL
-             ) WITHOUT ROWID;
-             CREATE TABLE deleted (
-                 id      BLOB PRIMARY KEY,
-                 history BLOB NOT NULL
-             ) WITHOUT ROWID;
-             CREATE TABLE secrets (
-                 id      BLOB PRIMARY KEY,
-                 name    BLOB NOT NULL,
-                 key     BLOB NOT NULL,
-                 value   BLOB NOT NULL,
-                 tags    BLOB NOT NULL,
-                 history BLOB NOT NULL
-             ) WITHOUT ROWID;
-             CREATE TABLE deleted_secrets (
-                 id      BLOB PRIMARY KEY,
-                 history BLOB NOT NULL
-             ) WITHOUT ROWID;"
+             PRAGMA user_version = {SCHEMA_VERSION};"
         ))?;
+        for (_, sql) in SCHEMA {
+            tx.execute_batch(sql)?;
+        }
         put_meta(&tx, "vault_id", &vault_id)?;
         put_meta(&tx, "salt", &salt)?;
         put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
@@ -1192,6 +1233,11 @@ impl Vault {
         std::fs::rename(&tmp, path)?;
 
         let conn = open_connection(path)?;
+        let key = VaultKey {
+            key,
+            vault_id,
+            wrapped_key: wrapped_key.clone(),
+        };
         let header = UnlockRequest {
             vault_id,
             salt,
@@ -1205,7 +1251,7 @@ impl Vault {
             unlocked: None,
         };
         observe::emit(|| Event::VaultCreated);
-        vault.finish_unlock(VaultKey(key))?;
+        vault.finish_unlock(key)?;
         Ok(vault)
     }
 
@@ -1236,6 +1282,7 @@ impl Vault {
                 Error::UnsupportedFormat,
             ));
         }
+        verify_schema(&conn)?;
         let header = UnlockRequest {
             vault_id: require_meta(&conn, "vault_id")?,
             salt: require_meta(&conn, "salt")?,
@@ -1245,7 +1292,6 @@ impl Vault {
             wrapped_key: get_meta(&conn, "wrapped_key")?
                 .ok_or_else(|| reject_vault("missing wrapped key", Error::UnsupportedFormat))?,
         };
-        verify_schema(&conn)?;
         // Vaults made before these preferences existed have no row: defaults apply.
         let ui_prefs = get_meta(&conn, "ui_prefs")?
             .and_then(|bytes| UiPrefs::decode(&bytes))
@@ -1275,7 +1321,10 @@ impl Vault {
     }
 
     pub fn finish_unlock(&mut self, key: VaultKey) -> Result<()> {
-        let key = key.0;
+        if key.vault_id != self.header.vault_id || key.wrapped_key != self.header.wrapped_key {
+            return Err(Error::KeyMismatch);
+        }
+        let key = key.key;
         let registry = self.load_tag_registry(&key)?;
         let known_ids: HashSet<TagId> = registry.entries.iter().map(|e| e.id).collect();
         let accounts = self.load_accounts(&key, &known_ids)?;
@@ -3683,6 +3732,117 @@ mod tests {
             Err(Error::UnsupportedFormat) | Err(Error::NewerVersion)
         ));
         locker.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn every_kind_of_schema_tampering_is_refused() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "trigger",
+                "CREATE TRIGGER t AFTER INSERT ON accounts BEGIN SELECT 1; END",
+            ),
+            ("view", "CREATE VIEW v AS SELECT 1"),
+            ("index", "CREATE INDEX i ON accounts(platform)"),
+            ("extra table", "CREATE TABLE stash(k)"),
+            ("statistics", "ANALYZE"),
+            ("missing table", "DROP TABLE deleted_secrets"),
+            ("renamed table", "ALTER TABLE deleted RENAME TO gone"),
+            (
+                "foreign key",
+                "ALTER TABLE secrets ADD COLUMN x BLOB REFERENCES accounts(id) ON DELETE CASCADE",
+            ),
+            (
+                "generated column",
+                "ALTER TABLE accounts ADD COLUMN g AS (length(password))",
+            ),
+            ("default", "ALTER TABLE accounts ADD COLUMN d DEFAULT 1"),
+            (
+                "check",
+                "ALTER TABLE accounts ADD COLUMN c CHECK(c IS NULL)",
+            ),
+            (
+                "conflict clause",
+                "DROP TABLE deleted; CREATE TABLE deleted (id BLOB PRIMARY KEY, history BLOB NOT NULL ON CONFLICT IGNORE) WITHOUT ROWID",
+            ),
+            (
+                "comment",
+                "DROP TABLE deleted; CREATE TABLE deleted (id BLOB PRIMARY KEY, history BLOB NOT NULL /**/) WITHOUT ROWID",
+            ),
+            (
+                "view in place of a table",
+                "DROP TABLE deleted; CREATE VIEW deleted AS SELECT key AS id, value AS history FROM meta",
+            ),
+            (
+                "virtual table",
+                "DROP TABLE deleted; CREATE VIRTUAL TABLE deleted USING fts5(id, history)",
+            ),
+            (
+                "meta replaced by a view",
+                "ALTER TABLE meta RENAME TO real_meta; CREATE VIEW meta AS SELECT * FROM real_meta",
+            ),
+            (
+                "name that is not UTF-8",
+                "PRAGMA writable_schema = ON; UPDATE sqlite_master SET sql = CAST(x'FFFE' AS TEXT) WHERE name = 'deleted'",
+            ),
+        ];
+        for (what, sql) in cases {
+            let t = TempVault::new();
+            drop(t.create());
+            t.raw().execute_batch(sql).unwrap();
+            assert!(
+                matches!(Vault::open(&t.path), Err(Error::UnsupportedFormat)),
+                "{what} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_version_is_reported_before_its_schema_is_judged() {
+        let t = TempVault::new();
+        drop(t.create());
+        t.raw()
+            .execute_batch("CREATE TABLE future(k); PRAGMA user_version = 3;")
+            .unwrap();
+        assert!(matches!(Vault::open(&t.path), Err(Error::NewerVersion)));
+    }
+
+    #[test]
+    fn a_key_is_accepted_only_by_the_vault_it_came_from() {
+        let (a, b) = (TempVault::new(), TempVault::new());
+        drop(a.create());
+        drop(b.create());
+        let key = Vault::open(&a.path)
+            .unwrap()
+            .unlock_request()
+            .derive(MASTER)
+            .unwrap();
+        let mut other = Vault::open(&b.path).unwrap();
+        assert!(matches!(other.finish_unlock(key), Err(Error::KeyMismatch)));
+        assert!(other.is_locked());
+    }
+
+    #[test]
+    fn a_key_is_refused_by_a_copy_with_another_master_password() {
+        let (original, copy) = (TempVault::new(), TempVault::new());
+        drop(original.create());
+        std::fs::copy(&original.path, &copy.path).unwrap();
+        let mut changed = Vault::open(&copy.path).unwrap();
+        changed.unlock(MASTER).unwrap();
+        changed
+            .change_master(MASTER, b"another master password")
+            .unwrap();
+        changed.lock();
+        // Same vault id and vault key, but the old password must not open it.
+        let key = Vault::open(&original.path)
+            .unwrap()
+            .unlock_request()
+            .derive(MASTER)
+            .unwrap();
+        assert!(matches!(
+            changed.finish_unlock(key),
+            Err(Error::KeyMismatch)
+        ));
+        assert!(changed.is_locked());
     }
 
     #[test]

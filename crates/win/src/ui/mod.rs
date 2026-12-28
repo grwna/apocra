@@ -10,6 +10,7 @@ mod kit;
 mod list;
 mod options;
 mod pages;
+mod profiles;
 mod suggest;
 mod tray;
 

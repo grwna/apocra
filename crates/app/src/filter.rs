@@ -32,6 +32,11 @@ pub const BTN_KEEP_FILE: &str = "Keep";
 pub const BTN_START_FRESH: &str = "Start fresh";
 pub const BTN_LEAVE: &str = "Leave";
 pub const BTN_OPEN_EXISTING: &str = "Open existing";
+pub const BTN_PROFILE: &str = "Profile";
+pub const BTN_ADD_PROFILE: &str = "Add profile";
+pub const BTN_REMOVE_PROFILE: &str = "Remove profile";
+pub const BTN_RENAME_PROFILE: &str = "Rename";
+pub const BTN_DELETE_PROFILE: &str = "Delete profile";
 pub const BTN_UNKNOWN: &str = "unknown button";
 pub const BTN_SHOW_HIDE: &str = "Show/Hide";
 

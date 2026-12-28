@@ -100,6 +100,23 @@ fn hide_only() {
         st.closing.set(true);
         show(hwnd, false);
         st.closing.set(false);
+        forget_contents(hwnd);
+    }
+}
+
+/// The window outlives a lock, so it mustn't keep the last profile's values.
+fn forget_contents(hwnd: HWND) {
+    let st = &app().filter_popup;
+    st.rows.borrow_mut().clear();
+    let list = dlg(hwnd, ID_FILTER_POPUP_LIST);
+    if !list.is_null() {
+        unsafe { SendMessageW(list, LB_RESETCONTENT, 0, 0) };
+    }
+    let search = dlg(hwnd, ID_FILTER_POPUP_SEARCH);
+    if !search.is_null() {
+        st.suppress_search.set(true);
+        set_text(search, "");
+        st.suppress_search.set(false);
     }
 }
 
@@ -609,6 +626,10 @@ unsafe extern "system" fn list_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     let st = &app().filter_popup;
+    if msg == WM_LBUTTONDOWN && app().must_defer() {
+        unsafe { PostMessageW(hwnd, msg, w, l) };
+        return 0;
+    }
     match msg {
         WM_ERASEBKGND => {
             let mut rc = RECT {
@@ -772,6 +793,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         let app = app();
         let s = &app.main;
         let st = &app.filter_popup;
+        // A text change rebuilds the rows from the controller.
+        if msg == WM_COMMAND && app.must_defer() {
+            PostMessageW(hwnd, msg, w, l);
+            return 0;
+        }
         match msg {
             WM_ACTIVATE => {
                 if loword(w) == WA_INACTIVE && !st.closing.get() {
