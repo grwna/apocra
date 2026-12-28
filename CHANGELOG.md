@@ -6,6 +6,8 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-28
+
 ### Fixed
 
 - The main window can now be resized from its left, right, and bottom edges on
