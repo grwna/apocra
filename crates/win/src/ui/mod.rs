@@ -13,6 +13,7 @@ mod list;
 mod options;
 mod os_events;
 mod pages;
+mod popup;
 mod profiles;
 mod startup;
 mod suggest;
