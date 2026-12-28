@@ -229,6 +229,29 @@ excluded too, since terminal scrollback is not encrypted.
 Selecting text in a Windows console pauses writers; that must not freeze the UI or
 delay auto-lock.
 
+## Password generator
+
+### Unsaved copied password is sealed before copying (D6, R5)
+Pasting a newly generated password into a website and then locking or crashing
+before Save would lose the only copy and lock the user out. **Copy new** seals
+the password together with its target account id, platform, email, and username
+in `meta` key `generator_pending` before writing to the clipboard. Only one
+pending slot exists, so the Edit page cannot be left without asking to discard
+it, and unlocking resolves the pending password before using the main window.
+The pending value is never placed in any control. **Cost:** whether a pending
+password exists and its approximate ciphertext size are visible in the vault
+file.
+
+### 23-symbol set (D7)
+The generator uses `!@#$%^&*()-_=+[]{};:,.?` rather than all ASCII punctuation
+because these 23 characters are accepted by more websites.
+
+### Rejection sampling without modulo bias
+Bytes at or above the largest multiple of the alphabet size below 256 are
+discarded rather than reduced modulo alphabet length. To guarantee at least one
+character from every selected set, a candidate missing a set is discarded whole
+and redrawn rather than patched in place (which would bias character positions).
+
 ## Testing
 
 ### The end-to-end test uses window messages, not synthetic input

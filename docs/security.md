@@ -94,6 +94,26 @@ entry whose exe is gone from a fixed drive (keeping its arguments). Windows' own
 `StartupApproved` record is read and never written. Anything running as that
 user can edit the entry: see the hostile-login limit above.
 
+## Password generator and unsaved copied password
+
+- Generator options are stored sealed under `meta` key `generator` (AAD field
+  `generator`). Missing or damaged records fall back to defaults.
+- **Copy new** seals the field value (along with target account id, platform,
+  email, and username) under `meta` key `generator_pending` (AAD field
+  `generator-pending`) **before** writing the clipboard. If sealing fails,
+  nothing is copied; if the clipboard write fails, the previous pending record
+  is restored.
+- Both **Copy new** and **Copy current password** apply the same clipboard
+  history, cloud sync and monitor exclusion formats and auto-clear timer as any
+  password copy. **Copy current password** uses `Vault::with_password` and never
+  places the password in a control.
+- On Windows, `set_secret` writes generated passwords into the edit control via
+  a `Zeroizing` UTF-16 buffer so no extra unwiped staging copy lingers.
+- Whether an unsaved copied password exists, and its approximate ciphertext
+  length, are visible in the vault file. Damaged or oversized pending records
+  are refused without allocation beyond field bounds and emit
+  `AuthenticationFailed`.
+
 ## Secret handling in code
 
 | Data | Held in | Wiped |
@@ -105,6 +125,7 @@ user can edit the entry: see the hostile-login limit above.
 | Revealed `Hidden` secret value | `SecretBuf` (main window only) | Hide, 30 s expiry, scroll out of view, leaving the list, lock, window hide, compact rows. The row's control text is replaced at the same moment |
 | Platforms, emails, usernames, tag names, secret names/keys/Visible values | `Zeroizing<String>` | on drop |
 | Clipboard copy (password, email, username, secret value) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+| Generated or unsaved copied password | `SecretBuf` in memory; native edit control when placed by `set_secret` | `set_secret` wipes its temporary UTF-16 buffer immediately; pending copy is sealed in `meta` key `generator_pending` until Save or confirmed Discard |
 | CSV import file bytes and parsed passwords | `SecretBuf` | raw bytes wiped immediately after parsing; parsed rows wiped on finish, cancel, leaving the page, lock, and window hide |
 
 Email and username copy actions use the same history/cloud exclusion markers and

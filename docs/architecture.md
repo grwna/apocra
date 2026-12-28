@@ -52,6 +52,8 @@ security-relevant code be tested on Linux.
 | `crypto` | Argon2id and XChaCha20-Poly1305, KDF parameter bounds, randomness. No knowledge of accounts or files. |
 | `secret` | `SecretBuf`: a page-locked (on Windows), wiped buffer that never prints its contents. |
 | `settings` | `Settings` (encrypted) and `UiPrefs` (plaintext) with their byte encodings. |
+| `generate` | Portable password generator (`GeneratorOptions`, rejection sampling with `getrandom`). |
+| `pending` | Encoding and decoding for an unsaved copied password (`Pending`, `PendingDraft`, `PendingTarget`). |
 | `error` | One `Error` enum for the crate. `Display` is for users, `kind()` for logs. |
 | `observe` | Event vocabulary and `Sink` trait for the debug log, built so secrets cannot be expressed in it. |
 
@@ -77,6 +79,7 @@ security-relevant code be tested on Linux.
 | `profiles` | What the profile picker and pages do, calling the controller. |
 | `suggest` | Overlay listbox for Platform and Email suggestions on the Edit page. |
 | `filter_popup` | Custom multi-select searchable filter dropdown (`ApocraFilterPopup`) for Platform, Email, and Tags. |
+| `generator_popup` | Password generator options overlay (`ApocraGeneratorPopup`) for the Edit page. |
 | `list` | The virtualised two-line account/secret list and facet filter state. |
 | `os_events` | Windows lock, sleep, and resume notifications. |
 | `startup` | HKCU `Run` and `StartupApproved` registry integration. |
