@@ -37,6 +37,7 @@ impl fmt::Display for Actor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(match self {
             Actor::User => "user",
+            Actor::System => "system",
             Actor::App => "app",
             Actor::Screen => "screen",
             Actor::Vault => "vault",
@@ -102,12 +103,19 @@ impl fmt::Display for Event {
                     CloseAction::Tray => "tray",
                     CloseAction::Quit => "quit",
                 };
-                write!(f, "vault opened, locked (theme {theme}, X button {close})")
+                let rows = if prefs.compact { "compact" } else { "normal" };
+                write!(
+                    f,
+                    "vault opened, locked (theme {theme}, X button {close}, rows {rows})"
+                )
             }
             Event::VaultRejected { reason } => write!(f, "vault rejected: {reason}"),
             Event::VaultSetAside => f.write_str("invalid vault moved aside"),
             Event::Unlocked { accounts, damaged } => {
                 write!(f, "unlocked: {accounts} accounts, {damaged} damaged")
+            }
+            Event::MalformedRows { count } => {
+                write!(f, "{count} rows skipped (malformed id)")
             }
             Event::UnlockRejected => f.write_str("unlock rejected: wrong master password"),
             Event::Locked {
@@ -134,10 +142,29 @@ impl fmt::Display for Event {
             Event::PrefsChanged { prefs } => {
                 write!(
                     f,
-                    "preferences saved: {:?}, X button {:?}",
-                    prefs.theme, prefs.close_action
+                    "preferences saved: {:?}, X button {:?}, rows {}",
+                    prefs.theme,
+                    prefs.close_action,
+                    if prefs.compact { "compact" } else { "normal" },
                 )
             }
+            Event::OsLockChanged { on } => write!(
+                f,
+                "setting saved: lock when the system locks or sleeps {}",
+                if *on { "on" } else { "off" }
+            ),
+            Event::GeneratorOptionsChanged { length } => {
+                write!(f, "generator options saved: length {length}")
+            }
+            Event::PasswordGenerated { length } => {
+                write!(f, "password generated: {length} characters")
+            }
+            Event::OsLock { cause, result } => write!(f, "{cause}: {result}"),
+            Event::OsNotifications { kind, state } => write!(f, "{kind} notifications: {state}"),
+            Event::StartupEntry { state } => write!(f, "start with Windows: {state}"),
+            Event::UpdateCheckStarted => f.write_str("update check started"),
+            Event::UpdateCheckResult { status } => write!(f, "update check: {status}"),
+            Event::UpdateApplyResult { status } => write!(f, "update apply: {status}"),
             Event::MasterPasswordChanged => {
                 f.write_str("master password changed: vault key re-wrapped")
             }
@@ -146,6 +173,15 @@ impl fmt::Display for Event {
             }
             Event::ImportRejected { problems } => {
                 write!(f, "import rejected: {problems} problems")
+            }
+
+            Event::ProfileSelected { profile } => write!(f, "profile {profile} selected"),
+            Event::ProfileCreated { profile } => write!(f, "profile {profile} created"),
+            Event::ProfileRenamed { profile } => write!(f, "profile {profile} renamed"),
+            Event::ProfileDeleted { profile } => write!(f, "profile {profile} deleted"),
+            Event::ProfileRemoved { profile } => write!(f, "profile {profile} moved aside"),
+            Event::ProfileAdopted { profile } => {
+                write!(f, "single vault moved into profile {profile}")
             }
 
             Event::KeyDerivationStarted { kdf } => write!(
@@ -236,6 +272,7 @@ impl fmt::Display for Event {
 fn color(actor: Actor) -> &'static str {
     match actor {
         Actor::User => "\x1b[97m",
+        Actor::System => "\x1b[97m",
         Actor::App | Actor::Screen => "\x1b[36m",
         Actor::Vault => "\x1b[35m",
         Actor::Crypto => "\x1b[32m",

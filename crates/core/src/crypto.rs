@@ -11,6 +11,7 @@
 
 use crate::{Error, Result, SecretBuf};
 use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroize;
@@ -83,14 +84,21 @@ fn cipher(key: &SecretBuf) -> Result<XChaCha20Poly1305> {
 /// Encrypts to `nonce || ciphertext || tag`. `aad` binds the blob to its
 /// context, so it cannot be moved to another row, field or vault.
 pub fn seal(key: &SecretBuf, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    let aead = cipher(key)?;
     let nonce: [u8; NONCE_LEN] = random_bytes()?;
-    let mut blob = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
-    blob.extend_from_slice(&nonce);
-    blob.extend_from_slice(plaintext);
-    let tag = cipher(key)?
-        .encrypt_inout_detached(&XNonce::from(nonce), aad, (&mut blob[NONCE_LEN..]).into())
+    let ct_end = NONCE_LEN + plaintext.len();
+    let mut blob = vec![0u8; ct_end + TAG_LEN];
+    blob[..NONCE_LEN].copy_from_slice(&nonce);
+    let buf = InOutBuf::new(plaintext, &mut blob[NONCE_LEN..ct_end])
         .map_err(|_| Error::Crypto("encryption failed"))?;
-    blob.extend_from_slice(&tag);
+    let tag = match aead.encrypt_inout_detached(&XNonce::from(nonce), aad, buf) {
+        Ok(tag) => tag,
+        Err(_) => {
+            blob.zeroize();
+            return Err(Error::Crypto("encryption failed"));
+        }
+    };
+    blob[ct_end..].copy_from_slice(&tag);
     Ok(blob)
 }
 

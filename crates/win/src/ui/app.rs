@@ -4,33 +4,45 @@
 use super::clipboard;
 use super::debug_console;
 use super::filter_popup::{self, FilterPopupState};
+use super::generator_popup::{self, GeneratorPopupState};
 use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
+use super::os_events::{self, Notifications};
 use super::pages::{
-    self, ID_EMAIL, ID_MASTER, ID_OK, ID_PLATFORM, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
-    ID_TAGS_SEARCH,
+    self, ID_CONFIRM, ID_CURRENT, ID_EMAIL, ID_LOCK, ID_MASTER, ID_OK, ID_PLATFORM, ID_PROFILE_ADD,
+    ID_PROFILE_PICKER, ID_PROFILE_REMOVE, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
+    ID_TAGS_SEARCH, ID_UPDATE_LATER, ID_UPDATE_NOW, ID_UPDATE_SKIP, ID_UPDATE_STATUS,
 };
+use super::profiles;
+use super::startup;
 use super::suggest::{self, SuggestState};
 use super::tray;
+use super::update;
 use apocra::observe::{self, Event, Window};
 use apocra::vault::VaultKey;
 use apocra::{
-    AccountId, CloseAction, Error, ImportPlan, ImportRow, Result, SecretBuf, SecretId, SecretLevel,
-    TagId, UiPrefs, Vault,
+    AccountId, CloseAction, Error, ImportPlan, ImportRow, ProfileId, Profiles, Result, SecretBuf,
+    SecretId, SecretLevel, TagId, ThemeChoice, UiPrefs, Vault,
 };
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
-use apocra_app::{Cleared, Controller, CopyKind, CopyOutcome, Platform, Timer, TimerEffect};
+use apocra_app::update::{ReleaseInfo, UpdateDecision};
+use apocra_app::{
+    Cleared, Controller, CopyKind, CopyOutcome, EditFields, Generation, Location, OsLockEvent,
+    OsLockOutcome, Platform, ProfileStatus, Timer, TimerEffect, UnlockOutcome,
+};
 pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -42,6 +54,15 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_UNLOCKED: u32 = WM_APP + 2;
 const WM_APP_CLICK: u32 = WM_APP + 3;
 const WM_APP_QUIT: u32 = WM_APP + 4;
+const WM_APP_PROFILE: u32 = WM_APP + 5;
+// Work put off by `defer_reentered`.
+const WM_APP_THEME: u32 = WM_APP + 6;
+const WM_APP_DPI: u32 = WM_APP + 7;
+const WM_APP_ACTIVATION: u32 = WM_APP + 8;
+const WM_APP_OS_LOCK: u32 = WM_APP + 9;
+const WM_APP_AFTER_LOCK: u32 = WM_APP + 10;
+const WM_APP_UPDATE_CHECK: u32 = WM_APP + 11;
+const WM_APP_UPDATE_DONE: u32 = WM_APP + 12;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -51,6 +72,8 @@ const TIMER_CACHE: usize = 2;
 const TIMER_CLIPBOARD: usize = 3;
 const TIMER_FEEDBACK: usize = 4;
 const TIMER_REVEAL: usize = 5;
+/// Not the controller's: retries registering for session changes.
+const TIMER_NOTIFICATIONS: usize = 6;
 
 const MENU_OPEN: u32 = 1;
 const MENU_LOCK: u32 = 2;
@@ -59,6 +82,8 @@ const MENU_QUIT: u32 = 3;
 const WINDOW_CLASS: &str = "ApocraWindow";
 const PAGE_CLASS: &str = "ApocraPage";
 const MODAL_CLASS: &str = "ApocraModal";
+const BANNER_CLASS: &str = "ApocraUpdateBanner";
+const BANNER_HEIGHT: i32 = 44;
 const POPUP_W: i32 = 340;
 const POPUP_H: i32 = 460;
 /// Title-bar height in logical pixels (96 DPI). Adjust alongside `TITLEBAR_ICON_PX`
@@ -227,6 +252,10 @@ pub struct Surface {
     pub tag_ids: RefCell<Vec<TagId>>,
     /// Currently selected tag ID on `Page::Tags`.
     pub selected_tag: Cell<Option<TagId>>,
+    /// The profile in each row of the picker.
+    pub profile_ids: RefCell<Vec<ProfileId>>,
+    /// The profile a page was opened for (Remove profile, Start fresh).
+    pub acting_on: Cell<Option<ProfileId>>,
     /// Parsed CSV rows and preview state while on `Page::Import`.
     pub import_state: RefCell<ImportPhase>,
     list_chrome: RefCell<PageChrome>,
@@ -238,6 +267,8 @@ pub struct Surface {
     pub edit_max_scroll: Cell<i32>,
     pub edit_page_h: Cell<i32>,
     saved_focus: Cell<HWND>,
+    /// The suggested bounds of a DPI change put off by `defer_reentered`.
+    deferred_dpi: Cell<Option<(i32, RECT)>>,
 }
 
 impl Surface {
@@ -259,6 +290,8 @@ impl Surface {
             revealed: RefCell::new(None),
             tag_ids: RefCell::default(),
             selected_tag: Cell::new(None),
+            profile_ids: RefCell::default(),
+            acting_on: Cell::new(None),
             import_state: RefCell::new(ImportPhase::Idle),
             list_chrome: RefCell::default(),
             page_chrome: RefCell::default(),
@@ -268,6 +301,7 @@ impl Surface {
             edit_max_scroll: Cell::new(0),
             edit_page_h: Cell::new(0),
             saved_focus: Cell::new(null_mut()),
+            deferred_dpi: Cell::new(None),
         }
     }
 
@@ -302,6 +336,18 @@ impl Surface {
     pub fn top_offset(&self) -> i32 {
         if self.is_main() {
             scale(TITLEBAR_HEIGHT, self.dpi.get())
+        } else {
+            0
+        }
+    }
+
+    pub fn content_top(&self) -> i32 {
+        self.top_offset() + self.banner_height()
+    }
+
+    fn banner_height(&self) -> i32 {
+        if self.is_main() && app().banner_visible() {
+            scale(BANNER_HEIGHT, self.dpi.get())
         } else {
             0
         }
@@ -381,7 +427,7 @@ impl Surface {
 
     fn page_bounds(&self) -> (i32, i32, i32, i32) {
         let (w, h) = client_size(self.hwnd());
-        let top = self.top_offset();
+        let top = self.content_top();
         (0, top, w, (h - top).max(0))
     }
 
@@ -421,7 +467,7 @@ impl Surface {
         if w == 0 || h == 0 {
             return;
         }
-        let top = self.top_offset();
+        let top = self.content_top();
         place_if_changed(active, 0, top, w, (h - top).max(0));
     }
 
@@ -433,6 +479,8 @@ impl Surface {
         if self.revealed.borrow_mut().take().is_some() {
             let p = app().platform();
             app().ctrl.borrow().cancel_reveal(&p);
+            // The cached list lives on, hidden: its control must not keep the value.
+            list::bind(self);
         }
         self.saved_focus.set(null_mut());
         self.suggest.clear();
@@ -444,10 +492,20 @@ impl Surface {
         self.edit_page_h.set(0);
         self.tag_ids.borrow_mut().clear();
         self.selected_tag.set(None);
+        self.profile_ids.borrow_mut().clear();
+        self.acting_on.set(None);
         filter_popup::close();
+        generator_popup::close();
 
         // Always tear down the cached list when locking or showing auth/invalid pages.
-        if matches!(page, Page::Unlock | Page::Setup | Page::Invalid { .. }) {
+        if matches!(
+            page,
+            Page::Unlock
+                | Page::Setup
+                | Page::AddProfile { .. }
+                | Page::RemoveProfile
+                | Page::Invalid { .. }
+        ) {
             self.destroy_list_container();
         }
 
@@ -533,6 +591,9 @@ impl Surface {
                 }
             }
         }
+        if self.is_main() {
+            app().sync_update_banner();
+        }
         if self.is_active() {
             pages::focus(self.default_focus());
         }
@@ -548,9 +609,11 @@ impl Surface {
         }
     }
 
-    fn set_edit_scroll(&self, next: i32) {
+    pub fn set_edit_scroll(&self, next: i32) {
         let clamped = next.clamp(0, self.edit_max_scroll.get());
         if clamped != self.edit_scroll.get() {
+            suggest::hide(self);
+            generator_popup::close();
             self.edit_scroll.set(clamped);
             self.layout();
             let active = self.page_hwnd.get();
@@ -567,9 +630,40 @@ impl Surface {
         }
     }
 
+    pub fn scroll_focus_into_view(&self) {
+        if !self.is_scrollable_form() || self.edit_max_scroll.get() == 0 {
+            return;
+        }
+        let active = self.page_hwnd();
+        let focus = unsafe { GetFocus() };
+        if active.is_null() || focus.is_null() || unsafe { IsChild(active, focus) } == 0 {
+            return;
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetWindowRect(focus, &mut rc);
+            MapWindowPoints(null_mut(), active, (&raw mut rc).cast(), 2);
+        }
+        let page_h = self.edit_page_h.get();
+        let margin = scale(20, self.dpi.get());
+        let cur = self.edit_scroll.get();
+        if rc.top < margin {
+            self.set_edit_scroll(cur + rc.top - margin);
+        } else if rc.bottom > page_h - margin {
+            self.set_edit_scroll(cur + rc.bottom - (page_h - margin));
+        }
+    }
+
     fn set_dpi(&self, dpi: i32) {
         self.dpi.set(dpi);
-        *self.fonts.borrow_mut() = Fonts::new(dpi);
+        // Keep the old HFONT handles alive until every control has been re-fonted
+        // or destroyed below.
+        let _old_fonts = std::mem::replace(&mut *self.fonts.borrow_mut(), Fonts::new(dpi));
         self.reload_icons(dpi);
         if self.page.get() != Page::List {
             self.destroy_list_container();
@@ -579,12 +673,18 @@ impl Surface {
         unsafe extern "system" fn refont(child: HWND, surface: LPARAM) -> BOOL {
             // SAFETY: surface is the &Surface passed just below, valid for the call.
             let s = unsafe { &*(surface as *const Surface) };
-            set_font(child, s.fonts.borrow().for_style(Style::of(child)));
+            let font = s.fonts.borrow().for_style(Style::of(child));
+            set_font(child, font);
             1
         }
         let active = self.page_hwnd.get();
         if !active.is_null() {
             unsafe { EnumChildWindows(active, Some(refont), self as *const Surface as isize) };
+        }
+        if self.is_main() {
+            filter_popup::refresh_fonts(self);
+            generator_popup::refresh_fonts(self);
+            app().layout_update_banner();
         }
         self.layout();
         if self.page.get() == Page::List && !self.list.hwnd.get().is_null() {
@@ -853,15 +953,35 @@ impl Surface {
 }
 
 pub struct App {
-    pub path: PathBuf,
+    /// The vault under `--vault`; `None` in profiles mode.
+    single_vault: Option<PathBuf>,
     pub ctrl: RefCell<Controller>,
     pub theme: RefCell<Theme>,
+    /// What `theme` was built from.
+    shown_theme: Cell<ThemeChoice>,
     pub main: Surface,
     pub popup: Surface,
     pub filter_popup: FilterPopupState,
+    pub generator_popup: GeneratorPopupState,
+    /// `None` under `--vault`, which has no "Start with Windows".
+    pub startup: Option<startup::Entry>,
+    notifications: Notifications,
+    /// The lock setting as read just before the copy in progress, for
+    /// `defer_reentered`, which can't read the controller.
+    os_lock_cancels_copy: Cell<bool>,
+    /// A system lock put off by `defer_reentered`.
+    pending_os_lock: Cell<Option<OsLockEvent>>,
     unlocking: Cell<bool>,
+    /// Handle to the single-instance mutex, released right before self-update
+    /// relaunches the new binary.
+    instance_mutex: Cell<HANDLE>,
+    /// Lazily created main-window banner shown only when an update is pending.
+    banner_hwnd: Cell<HWND>,
+    update_checking: Cell<bool>,
+    update_check_manual: Cell<bool>,
+    update_applying: Cell<bool>,
     popup_hidden_at: Cell<u64>,
-    hover: Cell<HWND>,
+    pub(super) hover: Cell<HWND>,
     title_hover: Cell<TitleBtn>,
     title_pressed: Cell<TitleBtn>,
     msg_taskbar_created: u32,
@@ -884,12 +1004,260 @@ pub fn surface_of(hwnd: HWND) -> Option<&'static Surface> {
         .find(|s| s.hwnd() == hwnd)
 }
 
+/// Dismisses message boxes and file dialogs: the question was the last
+/// session's. Whoever opened one re-checks the generation when it returns.
+fn close_dialogs() {
+    unsafe extern "system" fn close(hwnd: HWND, _: LPARAM) -> BOOL {
+        if is_class(hwnd, "#32770") && visible(hwnd) {
+            unsafe {
+                // WM_CLOSE is Cancel for both kinds.
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        1
+    }
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(close), 0) };
+}
+
 struct UnlockDone {
     surface_is_popup: bool,
+    requested: Generation,
     result: Result<VaultKey>,
 }
 
+static NEXT_UNLOCK_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UNLOCKS: Mutex<Option<HashMap<u64, UnlockDone>>> = Mutex::new(None);
+
+fn store_unlock_done(id: u64, done: UnlockDone) {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_unlock_done(id: u64) -> Option<UnlockDone> {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_unlocks() {
+    let mut guard = PENDING_UNLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
+struct UpdateCheckDone {
+    manual: bool,
+    result: std::result::Result<ReleaseInfo, &'static str>,
+}
+
+struct UpdateApplyDone {
+    generation: Generation,
+    new_exe: PathBuf,
+    result: std::result::Result<(), &'static str>,
+}
+
+static NEXT_UPDATE_CHECK_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UPDATE_CHECKS: Mutex<Option<HashMap<u64, UpdateCheckDone>>> = Mutex::new(None);
+static NEXT_UPDATE_APPLY_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_UPDATE_APPLIES: Mutex<Option<HashMap<u64, UpdateApplyDone>>> = Mutex::new(None);
+
+fn store_update_check(id: u64, done: UpdateCheckDone) {
+    let mut guard = PENDING_UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_update_check(id: u64) -> Option<UpdateCheckDone> {
+    let mut guard = PENDING_UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_update_checks() {
+    let mut guard = PENDING_UPDATE_CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
+fn store_update_apply(id: u64, done: UpdateApplyDone) {
+    let mut guard = PENDING_UPDATE_APPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(id, done);
+}
+
+fn take_update_apply(id: u64) -> Option<UpdateApplyDone> {
+    let mut guard = PENDING_UPDATE_APPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|map| map.remove(&id))
+}
+
+fn clear_pending_update_applies() {
+    let mut guard = PENDING_UPDATE_APPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        for (_, done) in map.drain() {
+            if done.result.is_ok() {
+                let _ = std::fs::remove_file(&done.new_exe);
+            }
+        }
+    }
+}
+
 impl App {
+    /// The vault file in use: the selected profile's, or the `--vault` one.
+    pub fn vault_path(&self) -> PathBuf {
+        match &self.single_vault {
+            Some(path) => path.clone(),
+            None => self
+                .ctrl
+                .borrow()
+                .profile_vault_path()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// On hiding: someone else on this login could otherwise open the window
+    /// and press Enter on a master password left in it.
+    fn wipe_typed_master(&self, s: &Surface) {
+        self.wipe_master_fields(s);
+    }
+
+    fn wipe_master_fields(&self, s: &Surface) {
+        for id in [ID_MASTER, ID_CONFIRM, ID_CURRENT] {
+            let field = s.child(id);
+            if !field.is_null() {
+                wipe_edit(field);
+            }
+        }
+    }
+
+    pub fn is_unlocking(&self) -> bool {
+        self.unlocking.get()
+    }
+
+    /// The main window's page while locked.
+    fn home_page(&self) -> Page {
+        let ctrl = self.ctrl.borrow();
+        ctrl.profile_home()
+            .unwrap_or_else(|| Page::initial(ctrl.has_vault()))
+    }
+
+    /// Shows where each window belongs while locked.
+    pub fn go_home(&self) {
+        self.main.goto(self.home_page());
+        self.popup.goto(Page::Unlock);
+    }
+
+    /// Forgets what belonged to the previous profile's session.
+    pub fn reset_profile_views(&self) {
+        for s in [&self.main, &self.popup] {
+            s.clear_revealed_state();
+            s.list.copied.set(None);
+            s.list.copied_secret.set(None);
+            s.list.ids.borrow_mut().clear();
+            s.list.secret_ids.borrow_mut().clear();
+            s.list.reset_filter();
+            s.list.top.set(0);
+            s.list.tab.set(ListTab::Accounts);
+            s.suggest.clear();
+        }
+    }
+
+    /// Another profile is selected, or none is left: make both windows agree.
+    /// The controller decides whether that changes the preferences in effect.
+    pub fn on_profile_changed(&self) {
+        self.reset_profile_views();
+        tray::set_locked(self.main.hwnd(), self.is_locked());
+        self.sync_theme();
+        self.go_home();
+    }
+
+    /// Enables or disables what mustn't be used while a key is being derived.
+    fn set_lock_controls(&self, enabled: bool) {
+        for s in [&self.main, &self.popup] {
+            if s.page.get() != Page::Unlock {
+                continue;
+            }
+            for id in [ID_OK, ID_PROFILE_PICKER, ID_PROFILE_ADD, ID_PROFILE_REMOVE] {
+                let control = s.child(id);
+                if !control.is_null() {
+                    unsafe { EnableWindow(control, i32::from(enabled)) };
+                }
+            }
+        }
+    }
+
+    /// After a lock: everything showing account data is torn down.
+    fn show_locked(&self) {
+        // An open tag menu lists names.
+        unsafe { EndMenu() };
+        close_dialogs();
+        self.ctrl.borrow_mut().reload_profiles();
+        for s in [&self.main, &self.popup] {
+            s.clear_revealed_state();
+            s.list.copied.set(None);
+            s.list.copied_secret.set(None);
+            s.list.ids.borrow_mut().clear();
+            s.list.secret_ids.borrow_mut().clear();
+            s.list.reset_filter();
+            s.suggest.clear();
+            s.goto(Page::Unlock);
+        }
+        // A dialog or menu still being opened was missed above: look again once
+        // its loop runs. This also wakes a modal loop, like `wake_modal`.
+        unsafe { PostMessageW(self.main.hwnd(), WM_APP_AFTER_LOCK, 0, 0) };
+        tray::set_locked(self.main.hwnd(), self.is_locked());
+    }
+
+    /// A lock can arrive as a sent message, which is handled inside
+    /// `GetMessageW` without it returning. `confirm_modal` then needs a posted
+    /// one to notice the new generation.
+    fn wake_modal(&self) {
+        unsafe { PostMessageW(self.main.hwnd(), WM_NULL, 0, 0) };
+    }
+
+    /// Windows locked, is going to sleep, or woke.
+    fn on_os_lock(&self, event: OsLockEvent) {
+        let p = self.platform();
+        let outcome = self.ctrl.borrow_mut().on_os_lock(&p, event);
+        match outcome {
+            OsLockOutcome::Locked => self.show_locked(),
+            OsLockOutcome::AlreadyLocked => {
+                for s in [&self.main, &self.popup] {
+                    self.wipe_master_fields(s);
+                }
+                self.wake_modal();
+            }
+            OsLockOutcome::Ignored => {}
+        }
+    }
+
+    fn handle_pending_os_lock(&self) {
+        if let Some(event) = self.pending_os_lock.take() {
+            self.on_os_lock(event);
+        }
+    }
+
+    /// Puts the compact preference into effect in both windows' lists.
+    pub fn sync_compact(&self) {
+        let compact = self.ui_prefs().compact;
+        for s in [&self.main, &self.popup] {
+            if compact {
+                s.mask_revealed();
+            }
+            list::set_compact(s, compact);
+        }
+    }
+
     pub(super) fn platform(&self) -> WinPlatform {
         WinPlatform {
             hwnd: self.main.hwnd(),
@@ -901,7 +1269,7 @@ impl App {
     }
 
     /// Counts as user activity for the auto-lock timer.
-    fn touch(&self) {
+    pub(super) fn touch(&self) {
         let p = self.platform();
         self.ctrl.borrow_mut().touch(&p);
     }
@@ -928,6 +1296,7 @@ impl App {
     pub fn hide_popup(&self) {
         if visible(self.popup.hwnd()) {
             self.popup.mask_revealed();
+            self.wipe_typed_master(&self.popup);
             show(self.popup.hwnd(), false);
             self.popup_hidden_at.set(tick());
             observe::emit(|| Event::WindowHidden {
@@ -1007,8 +1376,16 @@ impl App {
             input: "left click",
         });
         self.touch();
-        let has_vault = self.ctrl.borrow().has_vault();
-        if !has_vault {
+        let popup_has_a_use = {
+            let ctrl = self.ctrl.borrow();
+            // With profiles, the picker is of use whatever state the selected one is in.
+            if ctrl.uses_profiles() {
+                !ctrl.profiles().is_empty()
+            } else {
+                ctrl.has_vault()
+            }
+        };
+        if !popup_has_a_use {
             self.show_main();
         } else if visible(self.popup.hwnd()) {
             self.hide_popup();
@@ -1045,13 +1422,51 @@ impl App {
         }
     }
 
+    /// Unlock on a profile that failed to open tries again, as it may only have
+    /// been busy. Returns whether unlocking can go on.
+    fn reopen_failed_profile(&self, s: &Surface) -> bool {
+        let failed = matches!(
+            self.ctrl.borrow().profile_status(),
+            Some(ProfileStatus::Failed(_))
+        );
+        if !failed {
+            return true;
+        }
+        pages::with_wait_cursor(|| self.ctrl.borrow_mut().retry_profile());
+        let status = self.ctrl.borrow().profile_status().cloned();
+        match status {
+            Some(ProfileStatus::Ready) => {
+                // It may be the last one unlocked, readable again.
+                self.sync_theme();
+                for each in [&self.main, &self.popup] {
+                    if each.page.get() == Page::Unlock {
+                        each.set_message("", false);
+                    }
+                }
+                true
+            }
+            Some(ProfileStatus::Failed(message)) => {
+                s.set_message(&message, true);
+                false
+            }
+            _ => {
+                self.on_profile_changed();
+                false
+            }
+        }
+    }
+
     /// Starts key derivation on a worker thread, so the window stays responsive.
     pub fn begin_unlock(&self, s: &Surface) {
-        if self.unlocking.get() {
+        if self.unlocking.get() || !self.reopen_failed_profile(s) {
             return;
         }
-        let Some(request) = self.ctrl.borrow().unlock_request() else {
-            return;
+        let (request, requested) = {
+            let ctrl = self.ctrl.borrow();
+            let Some(request) = ctrl.unlock_request() else {
+                return;
+            };
+            (request, ctrl.generation())
         };
         let password: SecretBuf = get_secret(s.child(ID_MASTER));
         if password.is_empty() {
@@ -1060,35 +1475,60 @@ impl App {
         }
         wipe_edit(s.child(ID_MASTER));
         self.unlocking.set(true);
-        unsafe { EnableWindow(s.child(ID_OK), 0) };
+        self.set_lock_controls(false);
         s.set_message(MSG_UNLOCKING, false);
 
         let target = self.main.hwnd() as isize;
         let surface_is_popup = s.is_popup();
+        let unlock_id = NEXT_UNLOCK_ID.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let result = request.derive(password.as_slice());
             drop(password);
-            let done = Box::into_raw(Box::new(UnlockDone {
-                surface_is_popup,
-                result,
-            }));
-            // SAFETY: ownership of `done` passes to the WM_APP_UNLOCKED handler.
-            unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, done as isize) };
+            store_unlock_done(
+                unlock_id,
+                UnlockDone {
+                    surface_is_popup,
+                    requested,
+                    result,
+                },
+            );
+            if unsafe { PostMessageW(target as HWND, WM_APP_UNLOCKED, 0, unlock_id as isize) } == 0
+            {
+                let _ = take_unlock_done(unlock_id);
+            }
         });
     }
 
     fn on_unlock_done(&self, done: UnlockDone) {
         self.unlocking.set(false);
+        // One put off behind this in the queue must still cancel it (R3).
+        self.handle_pending_os_lock();
         let s = if done.surface_is_popup {
             &self.popup
         } else {
             &self.main
         };
-        let result = self.ctrl.borrow_mut().finish_unlock(done.result);
-        match result {
-            Ok(()) => self.on_unlocked(),
-            Err(message) => {
-                unsafe { EnableWindow(s.child(ID_OK), 1) };
+        let outcome = self
+            .ctrl
+            .borrow_mut()
+            .finish_unlock(done.requested, done.result);
+        match outcome {
+            UnlockOutcome::Unlocked => self.on_unlocked(),
+            UnlockOutcome::Stale => {
+                // A lock while already locked rebuilds nothing, so undo what
+                // `begin_unlock` did to the page.
+                self.set_lock_controls(true);
+                // Not whatever a rebuilt page says, such as "Profile moved aside".
+                let message = s.child(pages::ID_ERROR);
+                if s.page.get() == Page::Unlock
+                    && !message.is_null()
+                    && get_text(message).as_str() == MSG_UNLOCKING
+                {
+                    s.set_message("", false);
+                }
+            }
+            UnlockOutcome::Failed(message) => {
+                self.set_lock_controls(true);
                 s.set_message(&message, true);
                 if s.is_active() {
                     pages::focus(s.child(ID_MASTER));
@@ -1098,11 +1538,25 @@ impl App {
     }
 
     pub fn on_unlocked(&self) {
+        // Before the list is built, so that it is never seen in the old theme.
+        self.sync_theme();
         let p = self.platform();
         self.ctrl.borrow_mut().on_unlocked(&p);
+        let unlocked = self.ctrl.borrow().generation();
         tray::set_locked(self.main.hwnd(), false);
-        self.main.goto(Page::List);
+        // Updating the icon waits for Explorer, and Windows can lock meanwhile.
+        let still_unlocked = self.ctrl.borrow().still_unlocked_since(unlocked);
+        if !still_unlocked {
+            tray::set_locked(self.main.hwnd(), true);
+            return;
+        }
+        let next = self.ctrl.borrow().page_after_unlock();
+        self.main.goto(next);
         self.popup.goto(Page::List);
+        if next == Page::PendingPassword {
+            self.popup
+                .set_status("Unsaved password waiting in the main window.", false);
+        }
     }
 
     /// Locks immediately: keys and plaintext are wiped, and everything showing
@@ -1112,21 +1566,13 @@ impl App {
         if !self.ctrl.borrow_mut().lock(&p) {
             return;
         }
-        tray::set_locked(self.main.hwnd(), true);
-        for s in [&self.main, &self.popup] {
-            s.clear_revealed_state();
-            s.list.copied.set(None);
-            s.list.copied_secret.set(None);
-            s.list.ids.borrow_mut().clear();
-            s.list.secret_ids.borrow_mut().clear();
-            s.list.reset_filter();
-            s.suggest.clear();
-            s.goto(Page::Unlock);
-        }
+        self.show_locked();
     }
 
     pub fn copy_field(&self, s: &Surface, account: AccountId, kind: CopyKind) {
         let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
         let outcome = self.ctrl.borrow_mut().copy_field(&p, &account, kind);
         match outcome {
             CopyOutcome::NoVault => {}
@@ -1145,6 +1591,8 @@ impl App {
 
     pub fn copy_secret_value(&self, s: &Surface, secret: SecretId) {
         let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
         let outcome = self.ctrl.borrow_mut().copy_secret_value(&p, &secret);
         match outcome {
             CopyOutcome::NoVault => {}
@@ -1158,6 +1606,42 @@ impl App {
                 s.list.copied_secret.set(Some(secret));
                 list::bind(s);
             }
+        }
+    }
+
+    pub fn copy_new(&self, s: &Surface, fields: EditFields<'_>, value: &[u8]) {
+        let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
+        let outcome = self.ctrl.borrow_mut().copy_new(&p, fields, value);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => s.set_status(&status, false),
+        }
+    }
+
+    pub fn copy_current(&self, s: &Surface) {
+        let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
+        let outcome = self.ctrl.borrow_mut().copy_current(&p);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => s.set_status(&status, false),
+        }
+    }
+
+    pub fn copy_pending(&self, s: &Surface) {
+        let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
+        let outcome = self.ctrl.borrow_mut().copy_pending(&p);
+        match outcome {
+            CopyOutcome::NoVault => {}
+            CopyOutcome::Failed { message } => s.set_status(&message, true),
+            CopyOutcome::Copied { status } => s.set_status(&status, false),
         }
     }
 
@@ -1201,19 +1685,7 @@ impl App {
         let effect = self.ctrl.borrow_mut().on_timer(&p, timer);
         match effect {
             TimerEffect::None => {}
-            TimerEffect::Locked => {
-                tray::set_locked(self.main.hwnd(), true);
-                for s in [&self.main, &self.popup] {
-                    s.clear_revealed_state();
-                    s.list.copied.set(None);
-                    s.list.copied_secret.set(None);
-                    s.list.ids.borrow_mut().clear();
-                    s.list.secret_ids.borrow_mut().clear();
-                    s.list.reset_filter();
-                    s.suggest.clear();
-                    s.goto(Page::Unlock);
-                }
-            }
+            TimerEffect::Locked => self.show_locked(),
             TimerEffect::ClipboardCleared => {
                 for s in [&self.main, &self.popup] {
                     s.set_status("", false);
@@ -1254,10 +1726,342 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
+    pub(super) fn has_banner(&self) -> bool {
+        !self.banner_hwnd.get().is_null()
+    }
+
+    pub fn banner_visible(&self) -> bool {
+        self.main.page.get() != Page::PendingPassword
+            && self.ctrl.borrow().pending_update().is_some()
+    }
+
+    fn ensure_banner(&self) -> HWND {
+        let existing = self.banner_hwnd.get();
+        if !existing.is_null() {
+            return existing;
+        }
+        let main_hwnd = self.main.hwnd();
+        let banner = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                wide(BANNER_CLASS).as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                self.main.top_offset(),
+                0,
+                0,
+                main_hwnd,
+                null_mut(),
+                hinstance(),
+                null(),
+            )
+        };
+        if banner.is_null() {
+            return null_mut();
+        }
+        let status = make(
+            banner,
+            "STATIC",
+            "",
+            SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS | WS_CLIPSIBLINGS,
+            0,
+            ID_UPDATE_STATUS,
+        );
+        Style::PanelLabel.apply(status);
+        set_font(status, self.main.font(Style::PanelLabel));
+
+        for (id, label, style) in [
+            (ID_UPDATE_NOW, "Update", Style::Primary),
+            (ID_UPDATE_SKIP, "Skip this version", Style::Outline),
+            (ID_UPDATE_LATER, "Remind me later", Style::Outline),
+        ] {
+            let btn = make(
+                banner,
+                "BUTTON",
+                label,
+                BS_OWNERDRAW as u32 | WS_TABSTOP | WS_CLIPSIBLINGS,
+                0,
+                id,
+            );
+            style.apply(btn);
+            set_font(btn, self.main.font(style));
+        }
+        self.banner_hwnd.set(banner);
+        banner
+    }
+
+    fn destroy_banner(&self) {
+        let old = self.banner_hwnd.replace(null_mut());
+        if !old.is_null() {
+            unsafe { DestroyWindow(old) };
+        }
+    }
+
+    fn layout_update_banner(&self) {
+        let banner = self.banner_hwnd.get();
+        if banner.is_null() {
+            return;
+        }
+        let dpi = self.main.dpi.get();
+        let d = |v| scale(v, dpi);
+        let (w, _) = client_size(self.main.hwnd());
+        let bh = d(BANNER_HEIGHT);
+        let top = self.main.top_offset();
+        place_if_changed(banner, 0, top, w, bh);
+
+        let pad = d(12);
+        let gap = d(8);
+        let btn_h = d(28);
+        let btn_y = (bh - btn_h) / 2;
+
+        let mut x = w - pad;
+        for id in [ID_UPDATE_LATER, ID_UPDATE_SKIP, ID_UPDATE_NOW] {
+            let btn = dlg(banner, id);
+            if btn.is_null() {
+                continue;
+            }
+            set_font(btn, self.main.font(Style::of(btn)));
+            let bw = (text_width(btn, self.main.font(Style::of(btn))) + d(20)).max(d(64));
+            x -= bw;
+            place(btn, x, btn_y, bw, btn_h);
+            x -= gap;
+        }
+
+        let status = dlg(banner, ID_UPDATE_STATUS);
+        if !status.is_null() {
+            let font = self.main.font(Style::PanelLabel);
+            set_font(status, font);
+            let text_h = d(20);
+            place(status, pad, (bh - text_h) / 2, (x - pad).max(0), text_h);
+        }
+        invalidate(banner);
+    }
+
+    pub fn sync_update_banner(&self) {
+        let version = if self.main.page.get() == Page::PendingPassword {
+            None
+        } else {
+            self.ctrl.borrow().pending_update().map(|r| r.version)
+        };
+        let was_shown = !self.banner_hwnd.get().is_null();
+        if let Some(ver) = version {
+            let banner = self.ensure_banner();
+            if banner.is_null() {
+                return;
+            }
+            if !self.update_applying.get() {
+                let status = dlg(banner, ID_UPDATE_STATUS);
+                if !status.is_null() {
+                    set_text_if_changed(status, &format!("Apocra v{ver} is available"));
+                }
+                self.set_banner_buttons_enabled(true);
+            }
+            self.layout_update_banner();
+            unsafe {
+                SetWindowPos(
+                    banner,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            self.destroy_banner();
+        }
+        if was_shown != version.is_some() {
+            self.main.resize_page_container();
+            self.main.layout();
+        }
+    }
+
+    fn set_banner_buttons_enabled(&self, enabled: bool) {
+        let banner = self.banner_hwnd.get();
+        if banner.is_null() {
+            return;
+        }
+        for id in [ID_UPDATE_NOW, ID_UPDATE_SKIP, ID_UPDATE_LATER] {
+            let btn = dlg(banner, id);
+            if !btn.is_null() {
+                unsafe { EnableWindow(btn, i32::from(enabled)) };
+            }
+        }
+    }
+
+    fn set_banner_status(&self, text: &str) {
+        let banner = self.banner_hwnd.get();
+        if banner.is_null() {
+            return;
+        }
+        let status = dlg(banner, ID_UPDATE_STATUS);
+        if !status.is_null() {
+            set_text_if_changed(status, text);
+            invalidate(status);
+        }
+    }
+
+    pub fn begin_update_check(&self, manual: bool) {
+        if self.update_checking.get() {
+            if manual {
+                self.update_check_manual.set(true);
+            }
+            return;
+        }
+        self.update_check_manual.set(false);
+        self.update_checking.set(true);
+        observe::emit(|| Event::UpdateCheckStarted);
+
+        let target = self.main.hwnd() as isize;
+        let check_id = NEXT_UPDATE_CHECK_ID.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let result = update::fetch_latest_release();
+            store_update_check(check_id, UpdateCheckDone { manual, result });
+            if unsafe { PostMessageW(target as HWND, WM_APP_UPDATE_CHECK, 0, check_id as isize) }
+                == 0
+            {
+                let _ = take_update_check(check_id);
+            }
+        });
+    }
+
+    fn on_update_check_done(&self, done: UpdateCheckDone) {
+        self.update_checking.set(false);
+        let manual = done.manual || self.update_check_manual.replace(false);
+        let decision = self
+            .ctrl
+            .borrow_mut()
+            .on_update_check_result(done.result, manual);
+        match decision {
+            UpdateDecision::Prompt(release) => {
+                self.sync_update_banner();
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                    self.main
+                        .set_message(&format!("v{} available.", release.version), false);
+                }
+            }
+            UpdateDecision::UpToDate => {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                    self.main.set_message("You are up to date.", false);
+                }
+            }
+            UpdateDecision::ShowError(msg) => {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                    self.main.set_message(msg, true);
+                }
+            }
+            UpdateDecision::SilentIgnore => {}
+        }
+    }
+
+    pub fn begin_update_apply(&self) {
+        if self.update_applying.get() {
+            return;
+        }
+        let Some(release) = self.ctrl.borrow().pending_update().cloned() else {
+            return;
+        };
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.set_banner_status("Could not locate executable.");
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        };
+        let generation = self.ctrl.borrow().generation();
+        let new_exe = update::exe_with_suffix(&current_exe, ".new");
+        self.update_applying.set(true);
+        self.set_banner_buttons_enabled(false);
+        self.set_banner_status("Downloading and verifying…");
+
+        let target = self.main.hwnd() as isize;
+        let apply_id = NEXT_UPDATE_APPLY_ID.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let result = update::download_and_verify(&release, &new_exe);
+            store_update_apply(
+                apply_id,
+                UpdateApplyDone {
+                    generation,
+                    new_exe,
+                    result,
+                },
+            );
+            if unsafe { PostMessageW(target as HWND, WM_APP_UPDATE_DONE, 0, apply_id as isize) }
+                == 0
+                && let Some(done) = take_update_apply(apply_id)
+            {
+                let _ = std::fs::remove_file(&done.new_exe);
+            }
+        });
+    }
+
+    fn on_update_apply_done(&self, done: UpdateApplyDone) {
+        self.update_applying.set(false);
+        if self.ctrl.borrow().generation() != done.generation
+            || unsafe { IsWindowEnabled(self.main.hwnd()) } == 0
+            || self.main.page.get() == Page::PendingPassword
+            || self.ctrl.borrow().pending_update().is_none()
+        {
+            let _ = std::fs::remove_file(&done.new_exe);
+            return;
+        }
+        if let Err(msg) = done.result {
+            let _ = std::fs::remove_file(&done.new_exe);
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status(msg);
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        }
+        let Ok(current_exe) = std::env::current_exe() else {
+            let _ = std::fs::remove_file(&done.new_exe);
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status("Could not locate executable.");
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        };
+        if let Err(msg) = update::swap_binaries(&current_exe, &done.new_exe) {
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status(msg);
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        }
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        self.shutdown();
+        let mutex = self.instance_mutex.replace(null_mut());
+        if !mutex.is_null() {
+            unsafe { CloseHandle(mutex) };
+        }
+        let _ = update::relaunch(&current_exe, &args);
+        observe::emit(|| Event::UpdateApplyResult { status: "applied" });
+        observe::flush();
+        unsafe { PostQuitMessage(0) };
+    }
+
+    pub fn skip_pending_update(&self) {
+        let Some(ver) = self.ctrl.borrow().pending_update().map(|r| r.version) else {
+            return;
+        };
+        self.ctrl.borrow_mut().skip_update_version(ver);
+        self.sync_update_banner();
+    }
+
+    pub fn remind_update_later(&self) {
+        self.ctrl.borrow_mut().remind_update_later();
+        self.sync_update_banner();
+    }
+
     /// Runs on quit and at Windows session end.
     fn shutdown(&self) {
         let p = self.platform();
         self.ctrl.borrow_mut().shutdown(&p);
+        clear_pending_unlocks();
+        clear_pending_update_checks();
+        clear_pending_update_applies();
+        self.destroy_banner();
+        self.main.clear_revealed_state();
+        self.popup.clear_revealed_state();
+        filter_popup::close();
+        generator_popup::close();
         self.main.wipe_secret_fields();
         self.popup.wipe_secret_fields();
         self.main.wipe_import_state();
@@ -1265,6 +2069,7 @@ impl App {
         self.main.destroy_list_container();
         self.popup.destroy_list_container();
         tray::remove(self.main.hwnd());
+        self.notifications.stop(self.main.hwnd());
         observe::emit(|| Event::AppStopping);
         observe::flush();
     }
@@ -1273,29 +2078,41 @@ impl App {
         self.ctrl.borrow().ui_prefs()
     }
 
+    /// Applies the controller's theme if it isn't the one showing.
+    fn sync_theme(&self) {
+        let choice = self.ui_prefs().theme;
+        if choice != self.shown_theme.get() {
+            self.apply_theme();
+        }
+    }
+
     /// Re-applies the theme, after the setting or the system's own one changed.
     pub fn apply_theme(&self) {
-        let theme = Theme::new(self.ui_prefs().theme);
+        let choice = self.ui_prefs().theme;
+        self.shown_theme.set(choice);
+        let theme = Theme::new(choice);
         observe::emit(|| Event::ThemeApplied { dark: theme.dark });
         *self.theme.borrow_mut() = theme;
+        let dark = {
+            let t = self.theme.borrow();
+            t.dark && !t.high_contrast
+        };
         for s in [&self.main, &self.popup] {
             if s.page.get() != Page::List {
                 s.destroy_list_container();
             }
-            self.theme.borrow().style_titlebar(s.hwnd());
-            unsafe extern "system" fn restyle(child: HWND, _: LPARAM) -> BOOL {
+            style_titlebar_dark(s.hwnd(), dark);
+            unsafe extern "system" fn restyle(child: HWND, dark: LPARAM) -> BOOL {
+                let use_dark = dark != 0;
                 if is_class(child, "combobox") {
-                    app().theme.borrow().style_control(child, "DarkMode_CFD");
+                    style_control_dark(child, "DarkMode_CFD", use_dark);
                 } else if is_class(child, super::list::LIST_CLASS) || is_class(child, PAGE_CLASS) {
-                    app()
-                        .theme
-                        .borrow()
-                        .style_control(child, "DarkMode_Explorer");
+                    style_control_dark(child, "DarkMode_Explorer", use_dark);
                 }
                 1
             }
             unsafe {
-                EnumChildWindows(s.hwnd(), Some(restyle), 0);
+                EnumChildWindows(s.hwnd(), Some(restyle), LPARAM::from(dark));
                 RedrawWindow(
                     s.hwnd(),
                     null(),
@@ -1305,6 +2122,18 @@ impl App {
             }
         }
         filter_popup::on_theme_changed();
+        generator_popup::on_theme_changed();
+        let banner = self.banner_hwnd.get();
+        if !banner.is_null() {
+            unsafe {
+                RedrawWindow(
+                    banner,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+        }
     }
 
     fn set_hover(&self, hwnd: HWND) {
@@ -1360,6 +2189,7 @@ impl App {
 /// Returns `true` only if the user explicitly confirms.
 pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) -> bool {
     let app = app();
+    let opened = app.ctrl.borrow().generation();
     let dpi = dpi_of(owner);
     let d = |v| scale(v, dpi);
     let w = d(420);
@@ -1403,15 +2233,26 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
     let state_ptr = Box::into_raw(state);
     unsafe { SetWindowLongPtrW(modal, GWLP_USERDATA, state_ptr as isize) };
 
-    let fonts = app.main.fonts.borrow();
+    let (body_font, button_font) = {
+        let fonts = app.main.fonts.borrow();
+        (fonts.body, fonts.button)
+    };
     let pad = d(24);
-    let msg_h = d(56);
     let lbl = make(modal, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 10);
     Style::PanelLabel.apply(lbl);
-    set_font(lbl, fonts.body);
+    set_font(lbl, body_font);
+    let msg_h = text_height(lbl, w - pad * 2, body_font).max(d(56));
     place(lbl, pad, pad, w - pad * 2, msg_h);
 
     let btn_h = d(36);
+    // Grows for a long message, which would otherwise lose its last lines.
+    let needed = pad + msg_h + d(20) + btn_h + pad;
+    let h = if needed > h {
+        place(modal, x, y - (needed - h) / 2, w, needed);
+        needed
+    } else {
+        h
+    };
     let btn_y = h - pad - btn_h;
     let del_w = d(96);
     let cancel_w = d(96);
@@ -1426,7 +2267,7 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         IDCANCEL,
     );
     Style::Outline.apply(cancel_btn);
-    set_font(cancel_btn, fonts.button);
+    set_font(cancel_btn, button_font);
     place(cancel_btn, w - pad - cancel_w, btn_y, cancel_w, btn_h);
 
     let del_btn = make(
@@ -1438,7 +2279,7 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         IDYES,
     );
     Style::DangerSolid.apply(del_btn);
-    set_font(del_btn, fonts.button);
+    set_font(del_btn, button_font);
     place(
         del_btn,
         w - pad - cancel_w - btn_gap - del_w,
@@ -1446,7 +2287,6 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         del_w,
         btn_h,
     );
-    drop(fonts);
 
     unsafe {
         EnableWindow(owner, 0);
@@ -1457,7 +2297,14 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
 
     let mut msg = unsafe { std::mem::zeroed::<MSG>() };
     let mut quit_code: Option<WPARAM> = None;
+    let mut outdated = false;
     loop {
+        // A lock or switch: the text may name an account, and on a shared login
+        // the next person could be reading it, or answering for someone else.
+        if app.ctrl.borrow().generation() != opened {
+            outdated = true;
+            break;
+        }
         if unsafe { (*state_ptr).done } {
             break;
         }
@@ -1479,13 +2326,16 @@ pub fn confirm_modal(owner: HWND, title: &str, text: &str, confirm_label: &str) 
         }
     }
 
-    let confirmed = unsafe { (*state_ptr).confirmed };
+    let confirmed = !outdated && unsafe { (*state_ptr).confirmed };
     unsafe {
         SetWindowLongPtrW(modal, GWLP_USERDATA, 0);
         drop(Box::from_raw(state_ptr));
         EnableWindow(owner, 1);
         DestroyWindow(modal);
-        SetForegroundWindow(owner);
+        // When outdated, the tray popup may be what is in use.
+        if !outdated {
+            SetForegroundWindow(owner);
+        }
         if let Some(code) = quit_code {
             PostQuitMessage(code as i32);
         }
@@ -1580,6 +2430,41 @@ unsafe extern "system" fn modal_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     }
 }
 
+unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let top_level = unsafe { GetParent(hwnd) };
+    match msg {
+        WM_COMMAND | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
+            SendMessageW(top_level, msg, w, l)
+        },
+        WM_ERASEBKGND => {
+            let mut rc = unsafe { std::mem::zeroed::<RECT>() };
+            unsafe {
+                GetClientRect(hwnd, &mut rc);
+                FillRect(w as HDC, &rc, app().theme.borrow().panel_brush());
+            }
+            1
+        }
+        WM_PAINT => {
+            let mut ps = unsafe { std::mem::zeroed::<PAINTSTRUCT>() };
+            let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let (w, h) = client_size(hwnd);
+            let theme = app().theme.borrow();
+            let line = RECT {
+                left: 0,
+                top: (h - 1).max(0),
+                right: w,
+                bottom: h,
+            };
+            unsafe {
+                FillRect(dc, &line, theme.divider_brush());
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
 unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetParent(hwnd) };
     match msg {
@@ -1605,6 +2490,150 @@ unsafe extern "system" fn page_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     }
 }
 
+impl App {
+    /// Whether a handler that uses the controller would run in the middle of
+    /// code already using it, and so panic (which aborts) or act on state half
+    /// changed.
+    pub fn must_defer(&self) -> bool {
+        if clipboard::is_busy() {
+            return true;
+        }
+        if self.ctrl.try_borrow_mut().is_ok() {
+            return false;
+        }
+        // Mutably borrowed, any use would panic. Only read, a handler on this
+        // thread may read too, but one delivered from another thread may write.
+        self.ctrl.try_borrow().is_err() || unsafe { InSendMessage() } != 0
+    }
+}
+
+/// Puts off a message that arrived while the controller was in use. Returns
+/// `None` for messages whose handlers never use it (painting, colours, hit
+/// testing and anything left to `DefWindowProcW`), which run as usual.
+///
+/// Every new `window_proc` arm must be placed: here if it can reach the
+/// controller, otherwise it is safe as it is.
+unsafe fn defer_reentered(
+    app: &App,
+    s: &Surface,
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> Option<LRESULT> {
+    unsafe {
+        let os_lock = if s.is_main() {
+            os_events::event_of(msg, w)
+        } else {
+            None
+        };
+        let cancels_copy = match msg {
+            WM_COMMAND => loword(w) as i32 == ID_LOCK,
+            WM_APP_QUIT => true,
+            _ => os_lock.is_some() && app.os_lock_cancels_copy.get(),
+        };
+        if cancels_copy {
+            clipboard::cancel_write();
+        }
+        if let Some(event) = os_lock {
+            app.pending_os_lock.set(Some(event));
+            // Not the same message: some values of these carry pointers.
+            PostMessageW(hwnd, WM_APP_OS_LOCK, 0, 0);
+            return Some(os_events::result_of(msg));
+        }
+        match msg {
+            // These carry only values, so the same message can simply be posted.
+            WM_COMMAND | WM_CLOSE | WM_TIMER | WM_SIZE | WM_SETFOCUS | WM_VSCROLL
+            | WM_MOUSEWHEEL | WM_APP_TRAY | WM_APP_UNLOCKED | WM_APP_CLICK | WM_APP_QUIT
+            | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION | WM_APP_OS_LOCK
+            | WM_APP_AFTER_LOCK | WM_APP_UPDATE_CHECK | WM_APP_UPDATE_DONE => {
+                PostMessageW(hwnd, msg, w, l);
+                Some(0)
+            }
+            _ if msg == app.msg_activate || msg == app.msg_taskbar_created => {
+                PostMessageW(hwnd, msg, w, l);
+                Some(0)
+            }
+            WM_SETTINGCHANGE => {
+                // The name is only valid during this message.
+                if s.is_main() && is_colour_change(l) {
+                    PostMessageW(hwnd, WM_APP_THEME, 0, 0);
+                }
+                Some(0)
+            }
+            WM_DPICHANGED => {
+                let bounds = *(l as *const RECT);
+                s.deferred_dpi.set(Some((hiword(w) as i32, bounds)));
+                PostMessageW(hwnd, WM_APP_DPI, 0, 0);
+                Some(0)
+            }
+            WM_ACTIVATE => {
+                if loword(w) == WA_INACTIVE {
+                    s.saved_focus.set(GetFocus());
+                }
+                PostMessageW(hwnd, WM_APP_ACTIVATION, w, 0);
+                Some(DefWindowProcW(hwnd, msg, w, l))
+            }
+            WM_ENDSESSION if w != 0 => {
+                // The process may end as soon as this returns, so this can't wait.
+                clipboard::stop_writing();
+                let main = app.main.hwnd();
+                let _ = clipboard::clear_if_ours(main);
+                tray::remove(main);
+                PostMessageW(main, WM_APP_QUIT, 0, 0);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// SAFETY: `l` is the `lParam` of a `WM_SETTINGCHANGE` being handled.
+unsafe fn is_colour_change(l: LPARAM) -> bool {
+    if l == 0 {
+        return false;
+    }
+    unsafe {
+        let name = l as *const u16;
+        let len = (0..64).take_while(|&i| *name.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(name, len)) == "ImmersiveColorSet"
+    }
+}
+
+fn on_activation(app: &App, s: &Surface, w: WPARAM) {
+    if loword(w) == WA_INACTIVE {
+        if s.is_popup() {
+            app.hide_popup();
+        }
+    } else if s.is_main() {
+        filter_popup::on_main_activated();
+        generator_popup::on_main_activated();
+        // It may have been changed in Windows Settings meanwhile.
+        pages::refresh_startup(s);
+    }
+}
+
+fn on_dpi_changed(s: &Surface, dpi: i32, suggested: RECT) {
+    if s.is_main() {
+        filter_popup::close();
+        generator_popup::close();
+    }
+    s.set_dpi(dpi);
+    if s.is_main() {
+        unsafe {
+            SetWindowPos(
+                s.hwnd(),
+                null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let Some(s) = surface_of(hwnd) else {
@@ -1612,8 +2641,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         };
         let app = app();
 
+        if app.must_defer()
+            && let Some(result) = defer_reentered(app, s, hwnd, msg, w, l)
+        {
+            return result;
+        }
+
         if msg == app.msg_taskbar_created && s.is_main() {
             tray::add(hwnd, WM_APP_TRAY, app.is_locked());
+            // Windows can lock while that waits for Explorer.
+            tray::set_locked(hwnd, app.is_locked());
             return 0;
         }
         if msg == app.msg_activate && s.is_main() {
@@ -1795,11 +2832,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         suggest::on_kill_focus(s, id);
                     }
                     EN_SETFOCUS | EN_KILLFOCUS => invalidate(s.page_hwnd()),
+                    CBN_SELENDCANCEL if id == ID_PROFILE_PICKER => {
+                        // Esc or a click away: close-up must not commit the highlight.
+                        profiles::restore_picked(s);
+                    }
+                    CBN_SELCHANGE | CBN_CLOSEUP if id == ID_PROFILE_PICKER => {
+                        app.touch();
+                        // While the list is open this is only a highlight moving.
+                        let closed = code == CBN_SELCHANGE
+                            && SendMessageW(l as HWND, CB_GETDROPPEDSTATE, 0, 0) == 0;
+                        if code == CBN_CLOSEUP || closed {
+                            PostMessageW(hwnd, WM_APP_PROFILE, usize::from(closed), 0);
+                        }
+                    }
                     CBN_SELCHANGE if id == ID_SUGGEST || id == ID_TAGS_LIST => {
                         app.touch();
                         pages::on_listbox_selchange(s, id);
                     }
-                    CBN_SELCHANGE => {
+                    CBN_SELCHANGE
+                        if matches!(
+                            id,
+                            pages::ID_AUTOLOCK | pages::ID_CACHE | pages::ID_CLIPCLEAR
+                        ) =>
+                    {
                         app.touch();
                         pages::on_combo_changed(s, id);
                     }
@@ -1811,7 +2866,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app.quit();
                 0
             }
+            WM_APP_PROFILE => {
+                profiles::on_picked(s, w != 0);
+                0
+            }
             WM_APP_CLICK => {
+                // Ignore clicks posted to a top-level window disabled by a modal.
+                if IsWindowEnabled(hwnd) == 0 {
+                    return 0;
+                }
                 pages::on_click(s, w as i32);
                 0
             }
@@ -1830,9 +2893,45 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_APP_UNLOCKED => {
-                // SAFETY: created by Box::into_raw in begin_unlock, delivered once.
-                let done = Box::from_raw(l as *mut UnlockDone);
-                app.on_unlock_done(*done);
+                if let Some(done) = take_unlock_done(l as u64) {
+                    app.on_unlock_done(done);
+                }
+                0
+            }
+            WM_APP_UPDATE_CHECK if s.is_main() => {
+                if let Some(done) = take_update_check(l as u64) {
+                    app.on_update_check_done(done);
+                }
+                0
+            }
+            WM_APP_UPDATE_DONE if s.is_main() => {
+                if let Some(done) = take_update_apply(l as u64) {
+                    app.on_update_apply_done(done);
+                }
+                0
+            }
+            WM_WTSSESSION_CHANGE | WM_POWERBROADCAST if s.is_main() => {
+                match os_events::event_of(msg, w) {
+                    Some(event) => {
+                        app.on_os_lock(event);
+                        os_events::result_of(msg)
+                    }
+                    None => DefWindowProcW(hwnd, msg, w, l),
+                }
+            }
+            WM_APP_OS_LOCK if s.is_main() => {
+                app.handle_pending_os_lock();
+                0
+            }
+            WM_APP_AFTER_LOCK if s.is_main() => {
+                if app.is_locked() {
+                    EndMenu();
+                    close_dialogs();
+                }
+                0
+            }
+            WM_TIMER if w == TIMER_NOTIFICATIONS && s.is_main() => {
+                app.notifications.retry(hwnd, TIMER_NOTIFICATIONS);
                 0
             }
             WM_TIMER => {
@@ -1844,7 +2943,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if hdr.code == NM_CUSTOMDRAW {
                     let cd = &*(l as *const NMCUSTOMDRAW);
                     let style = Style::of(cd.hdr.hwndFrom);
-                    if matches!(style, Style::Segment | Style::SegmentActive)
+                    if matches!(style, Style::Segment | Style::SegmentActive | Style::Toggle)
                         && cd.dwDrawStage == CDDS_PREPAINT
                     {
                         let mut state = 0u32;
@@ -1857,7 +2956,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         if cd.uItemState & CDIS_DISABLED != 0 {
                             state |= ODS_DISABLED;
                         }
-                        if cd.uItemState & CDIS_SHOWKEYBOARDCUES == 0 {
+                        // Not every checkbox is told of keyboard cues in its item
+                        // state, so a toggle asks its window.
+                        let cues = if style == Style::Toggle {
+                            let ui = SendMessageW(cd.hdr.hwndFrom, WM_QUERYUISTATE, 0, 0);
+                            ui as u32 & UISF_HIDEFOCUS == 0
+                        } else {
+                            cd.uItemState & CDIS_SHOWKEYBOARDCUES != 0
+                        };
+                        if !cues {
                             state |= ODS_NOFOCUSRECT;
                         }
                         let item = DRAWITEMSTRUCT {
@@ -1920,7 +3027,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let on_panel = msg == WM_CTLCOLORLISTBOX || style.is_on_panel();
                 let text = if style.is_muted_text() {
                     theme.muted
-                } else if style == Style::Error {
+                } else if matches!(style, Style::Error | Style::PanelError) {
                     theme.danger
                 } else {
                     theme.text
@@ -1948,6 +3055,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_SIZE => {
+                if s.is_main() {
+                    app.layout_update_banner();
+                }
                 s.resize_page_container();
                 s.layout();
                 0
@@ -1992,51 +3102,44 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let info = &mut *(l as *mut MINMAXINFO);
                 let dpi = dpi_of(hwnd);
                 info.ptMinTrackSize = POINT {
-                    x: scale(560, dpi),
+                    x: scale(600, dpi),
                     y: scale(600, dpi),
                 };
                 0
             }
             WM_DPICHANGED => {
-                let dpi = hiword(w) as i32;
-                let suggested = &*(l as *const RECT);
-                s.set_dpi(dpi);
-                if s.is_main() {
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                on_dpi_changed(s, hiword(w) as i32, *(l as *const RECT));
+                0
+            }
+            WM_APP_DPI => {
+                if let Some((dpi, bounds)) = s.deferred_dpi.take() {
+                    on_dpi_changed(s, dpi, bounds);
                 }
                 0
             }
             WM_SETTINGCHANGE => {
-                if l != 0 {
-                    let name = l as *const u16;
-                    let len = (0..64).take_while(|&i| *name.add(i) != 0).count();
-                    if String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
-                        == "ImmersiveColorSet"
-                        && s.is_main()
-                    {
-                        app.apply_theme();
-                    }
+                if s.is_main() && is_colour_change(l) {
+                    app.apply_theme();
                 }
+                0
+            }
+            WM_APP_THEME => {
+                app.apply_theme();
                 0
             }
             WM_ACTIVATE => {
                 if loword(w) == WA_INACTIVE {
                     s.saved_focus.set(GetFocus());
-                    if s.is_popup() {
-                        app.hide_popup();
-                    }
-                } else if s.is_main() {
-                    filter_popup::on_main_activated();
                 }
+                on_activation(app, s, w);
                 DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_APP_ACTIVATION => {
+                // Skip a deactivation that has been undone since it was put off.
+                if loword(w) != WA_INACTIVE || GetForegroundWindow() != hwnd {
+                    on_activation(app, s, w);
+                }
+                0
             }
             WM_SETFOCUS => {
                 let saved = s.saved_focus.get();
@@ -2062,13 +3165,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         window: Window::Main,
                     });
                     filter_popup::close();
+                    generator_popup::close();
                     s.mask_revealed();
                     s.wipe_import_state();
+                    app.wipe_typed_master(s);
                     show(hwnd, false);
                 }
                 0
             }
             WM_ENDSESSION if w != 0 => {
+                clipboard::stop_writing();
                 app.shutdown();
                 0
             }
@@ -2081,6 +3187,7 @@ fn register_window_class() {
     let class = wide(WINDOW_CLASS);
     let page_class = wide(PAGE_CLASS);
     let modal_class = wide(MODAL_CLASS);
+    let banner_class = wide(BANNER_CLASS);
     unsafe {
         let icon = LoadIconW(hinstance(), wide_id(tray::ICON_APP));
         let wc = WNDCLASSEXW {
@@ -2130,6 +3237,22 @@ fn register_window_class() {
             hIconSm: icon,
         };
         RegisterClassExW(&mc);
+
+        let bc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(banner_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance(),
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: banner_class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&bc);
     }
 }
 
@@ -2187,28 +3310,141 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Names the instance after the vault, so one vault has at most one process.
-fn instance_tag(path: &std::path::Path) -> String {
-    let lowered = path.to_string_lossy().to_lowercase();
-    let hash = lowered.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("Apocra-{hash:016x}")
+/// Names an instance after a canonicalized path: a vault under `--vault`, the
+/// data directory in profiles mode.
+fn instance_tag(path: &Path) -> String {
+    format!("Apocra-{:016x}", hash_lowered(&canonical_path_key(path)))
+}
+
+fn profiles_tag(root: &Path) -> String {
+    format!(
+        "Apocra-profiles-{:016x}",
+        hash_lowered(&canonical_path_key(root))
+    )
+}
+
+/// Resolves junctions, symlinks, `subst` drives, and 8.3 short names where the
+/// path (or an existing ancestor) exists, normalizing ASCII case.
+fn canonical_path_key(path: &Path) -> String {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        let Some(name) = existing.file_name() else {
+            return path.to_string_lossy().to_ascii_lowercase();
+        };
+        tail.push(name);
+        match existing.parent() {
+            Some(parent) if parent != existing => existing = parent,
+            _ => return path.to_string_lossy().to_ascii_lowercase(),
+        }
+    }
+    let resolved = match std::fs::canonicalize(existing) {
+        Ok(mut base) => {
+            for component in tail.into_iter().rev() {
+                base.push(component);
+            }
+            base
+        }
+        Err(_) => path.to_path_buf(),
+    };
+    let text = resolved.to_string_lossy();
+    let normalized = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        text.into_owned()
+    };
+    normalized.to_ascii_lowercase()
+}
+
+fn hash_lowered(text: &str) -> u64 {
+    text.to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Moves a vault left by a version without profiles into a profile. Returns that
+/// vault's path when it is invalid, can't be moved and is all there is: it then
+/// gets the invalid-vault screen where it lies, as in single-vault mode.
+fn adopt_single_vault(store: &Profiles) -> Option<(PathBuf, bool)> {
+    let old = store.root().join("vault.db");
+    if std::fs::symlink_metadata(&old).is_err() {
+        return None;
+    }
+    // Held while moving, so an older Apocra can't open the file meanwhile.
+    let name = wide(&instance_tag(&old));
+    let (held, in_use) = unsafe {
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        // A null handle is someone else's mutex that we may not open: also in use.
+        (
+            handle,
+            handle.is_null() || GetLastError() == ERROR_ALREADY_EXISTS,
+        )
+    };
+    let problem = if in_use {
+        Some("Another Apocra is using it. Quit that one from its tray icon, then start Apocra again.".to_owned())
+    } else {
+        store.adopt_single_vault().err().map(|e| {
+            observe::emit(|| Event::Failed {
+                during: "moving the single vault into a profile",
+                error: e.kind(),
+            });
+            e.to_string()
+        })
+    };
+    if !held.is_null() {
+        unsafe { CloseHandle(held) };
+    }
+    let problem = problem?;
+    let message = format!(
+        "Apocra found a vault at {} but could not move it into a profile. Nothing was moved.\n\n{problem}",
+        old.display()
+    );
+    // Setup would look as if every password had been lost.
+    if store.list().map_or(true, |list| list.is_empty()) {
+        if !in_use {
+            match Vault::open(&old) {
+                Err(Error::UnsupportedFormat) => return Some((old, false)),
+                Err(Error::NewerVersion) => return Some((old, true)),
+                _ => {}
+            }
+        }
+        fatal(&message);
+    }
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(&message).as_ptr(),
+            wide("Apocra").as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+    None
 }
 
 pub fn run() {
     // Before any window or `Fonts::new`; on failure the fonts fall back to Segoe UI.
     super::kit::load_embedded_fonts();
-    let options = options::from_args();
-    let path = options.vault;
+    let options = options::from_args().unwrap_or_else(|message| fatal(&message));
     let start_in_tray = options.start_in_tray;
-    let tag = instance_tag(&path);
+    let tag = match &options.location {
+        Location::Vault(path) => instance_tag(path),
+        Location::DataDir(root) => profiles_tag(root),
+    };
     let msg_activate = unsafe { RegisterWindowMessageW(wide(&format!("{tag}-activate")).as_ptr()) };
 
-    // The handle stays open for the life of the process, holding the name.
-    unsafe {
-        CreateMutexW(null(), 0, wide(&tag).as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+    // The handle stays open for the life of the process (or until self-update
+    // releases it right before relaunch), holding the name.
+    let instance_mutex = unsafe {
+        let handle = CreateMutexW(null(), 0, wide(&tag).as_ptr());
+        // Access denied is an instance we may not open, such as an elevated one.
+        if matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED) {
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
             AllowSetForegroundWindow(ASFW_ANY);
             PostMessageW(HWND_BROADCAST, msg_activate, 0, 0);
             return;
@@ -2218,7 +3454,10 @@ pub fn run() {
             dwICC: ICC_STANDARD_CLASSES,
         };
         InitCommonControlsEx(&controls);
-    }
+        handle
+    };
+
+    update::cleanup_stale_binaries();
 
     if options.debug
         && let Some(problem) = debug_console::start(options.log_file.as_deref(), request_quit)
@@ -2232,43 +3471,92 @@ pub fn run() {
             );
         }
     }
-    observe::emit(|| Event::AppStarted {
-        vault: path.clone(),
-        vault_exists: Vault::exists(&path),
-    });
-
-    let (vault, invalid_newer) = if Vault::exists(&path) {
-        match Vault::open(&path) {
-            Ok(vault) => (Some(vault), None),
-            Err(Error::UnsupportedFormat) => (None, Some(false)),
-            Err(Error::NewerVersion) => (None, Some(true)),
-            Err(e) => fatal(&format!(
-                "Could not open the vault at {}.\n\n{e}",
-                path.display()
-            )),
+    let startup = match &options.location {
+        Location::Vault(_) => None,
+        Location::DataDir(root) => Some(startup::Entry::new(
+            options.data_dir_given.then(|| root.clone()),
+        )),
+    };
+    if let Some(entry) = &startup {
+        entry.repair();
+    }
+    let (ctrl, single_vault, initial_page) = match options.location {
+        Location::Vault(path) => {
+            observe::emit(|| Event::AppStarted {
+                vault: path.clone(),
+                vault_exists: Vault::exists(&path),
+            });
+            let (vault, invalid_newer) = if Vault::exists(&path) {
+                match Vault::open(&path) {
+                    Ok(vault) => (Some(vault), None),
+                    Err(Error::UnsupportedFormat) => (None, Some(false)),
+                    Err(Error::NewerVersion) => (None, Some(true)),
+                    Err(e) => fatal(&format!(
+                        "Could not open the vault at {}.\n\n{e}",
+                        path.display()
+                    )),
+                }
+            } else {
+                (None, None)
+            };
+            let page = match invalid_newer {
+                Some(newer) => Page::Invalid { newer },
+                None => Page::initial(vault.is_some()),
+            };
+            let mut ctrl = Controller::new(vault, tick());
+            let state_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            ctrl.set_update_state_dir(state_dir);
+            (ctrl, Some(path), page)
         }
-    } else {
-        (None, None)
+        Location::DataDir(root) => {
+            // The data directory is logged, and profiles only by their random ids.
+            observe::emit(|| Event::AppStarted {
+                vault: root.clone(),
+                vault_exists: root.join("profiles").is_dir() || root.join("vault.db").is_file(),
+            });
+            let store = Profiles::new(root.clone());
+            store.finish_deletes();
+            if let Some((path, newer)) = adopt_single_vault(&store) {
+                let page = Page::Invalid { newer };
+                (Controller::new(None, tick()), Some(path), page)
+            } else {
+                let ctrl = Controller::with_profiles(store, tick()).unwrap_or_else(|e| {
+                    fatal(&format!(
+                        "Could not read the profiles in {}.\n\n{e}",
+                        root.display()
+                    ))
+                });
+                let page = ctrl.profile_home().unwrap_or(Page::Setup);
+                (ctrl, None, page)
+            }
+        }
     };
-    let has_vault = vault.is_some();
-    let initial_page = match invalid_newer {
-        Some(newer) => Page::Invalid { newer },
-        None => Page::initial(has_vault),
-    };
-    let theme_choice = vault
-        .as_ref()
-        .map(Vault::ui_prefs)
-        .unwrap_or_default()
-        .theme;
+    // Setup, invalid and failed screens need the window, so --tray waits.
+    let ready_for_tray = initial_page == Page::Unlock && ctrl.has_vault();
+    let theme_choice = ctrl.ui_prefs().theme;
 
     let state: &'static App = Box::leak(Box::new(App {
-        path,
-        ctrl: RefCell::new(Controller::new(vault, tick())),
+        single_vault,
+        ctrl: RefCell::new(ctrl),
         theme: RefCell::new(Theme::new(theme_choice)),
+        shown_theme: Cell::new(theme_choice),
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
         filter_popup: FilterPopupState::new(),
+        generator_popup: GeneratorPopupState::new(),
+        startup,
+        notifications: Notifications::new(),
+        os_lock_cancels_copy: Cell::new(true),
+        pending_os_lock: Cell::new(None),
         unlocking: Cell::new(false),
+        instance_mutex: Cell::new(instance_mutex),
+        banner_hwnd: Cell::new(null_mut()),
+        update_checking: Cell::new(false),
+        update_check_manual: Cell::new(false),
+        update_applying: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
         title_hover: Cell::new(TitleBtn::None),
@@ -2281,6 +3569,7 @@ pub fn run() {
     register_window_class();
     list::register();
     filter_popup::register();
+    generator_popup::register();
     create_window(
         &state.main,
         "Apocra",
@@ -2311,10 +3600,16 @@ pub fn run() {
     state.popup.goto(Page::Unlock);
     tray::add(state.main.hwnd(), WM_APP_TRAY, true);
     MAIN_WINDOW.store(state.main.hwnd() as isize, Ordering::Release);
+    state
+        .notifications
+        .start(state.main.hwnd(), TIMER_NOTIFICATIONS);
 
-    // Setup and invalid-vault screens can't happen in the tray, so always show the window.
-    if !start_in_tray || !has_vault || invalid_newer.is_some() {
+    if !start_in_tray || !ready_for_tray {
         state.show_main();
+    }
+
+    if state.ctrl.borrow().should_check_update_on_launch() {
+        state.begin_update_check(false);
     }
 
     let mut msg = unsafe { std::mem::zeroed::<MSG>() };
@@ -2331,10 +3626,17 @@ pub fn run() {
         {
             continue;
         }
-        if filter_popup::handle_key(&msg) {
+        if filter_popup::handle_key(&msg) || generator_popup::handle_key(&msg) {
             continue;
         }
-        let handled = surface.is_some() && unsafe { IsDialogMessageW(root, &msg) } != 0;
+        let handled = (surface.is_some() || generator_popup::is_open_for(root))
+            && unsafe { IsDialogMessageW(root, &msg) } != 0;
+        if handled
+            && msg.message == WM_KEYDOWN
+            && let Some(s) = surface
+        {
+            s.scroll_focus_into_view();
+        }
         if !handled {
             unsafe {
                 TranslateMessage(&msg);

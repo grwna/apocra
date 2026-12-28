@@ -6,6 +6,7 @@ use crate::platform::{
     Timer,
 };
 use crate::text::{ERR_WRONG_CURRENT_MASTER, check_passwords_match, copied_what_status};
+use crate::update::{self, ReleaseInfo, UpdateDecision, UpdateState, Version};
 use apocra::observe::{self, Event};
 use apocra::vault::{UnlockRequest, VaultKey};
 use apocra::{
@@ -13,8 +14,16 @@ use apocra::{
     ImportSummary, Rename, Result as CoreResult, SecretBuf, SecretDraft, SecretEntry, SecretId,
     Settings, Tag, TagId, ThemeChoice, UiPrefs, Vault,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod generator;
+mod profiles;
+
+use generator::EditSession;
+pub use generator::{EditFields, GeneratorChange, PendingOffer, SaveQuestion};
+use profiles::ProfileState;
+pub use profiles::{DeleteApproval, ProfileStatus, Replacing};
 
 /// Which account value is copied to the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +64,63 @@ pub enum SettingChange {
 pub enum UiPrefChange {
     Theme(ThemeChoice),
     CloseAction(CloseAction),
+    Compact(bool),
+}
+
+/// What the operating system said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsLockEvent {
+    SessionLock,
+    Suspend,
+    /// In case the suspend wasn't delivered.
+    Resume,
+}
+
+impl OsLockEvent {
+    /// Fixed name for the observability log.
+    pub fn name(self) -> &'static str {
+        match self {
+            OsLockEvent::SessionLock => "session lock",
+            OsLockEvent::Suspend => "suspend",
+            OsLockEvent::Resume => "resume",
+        }
+    }
+}
+
+/// What [`Controller::on_os_lock`] did, for the UI to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsLockOutcome {
+    /// It was unlocked and is now locked: tear down what showed its data.
+    Locked,
+    /// Any pending unlock is cancelled: wipe master passwords typed but not sent.
+    AlreadyLocked,
+    /// Unlocked, with the setting off.
+    Ignored,
+}
+
+impl OsLockOutcome {
+    fn name(self) -> &'static str {
+        match self {
+            OsLockOutcome::Locked => "locking",
+            OsLockOutcome::AlreadyLocked => "already locked, cancelled any unlock",
+            OsLockOutcome::Ignored => "staying unlocked, the setting is off",
+        }
+    }
+}
+
+/// A point in the controller's history. Locking, switching profile and shutting
+/// down end it, so anything begun before (a key derivation, a dialog) can tell
+/// that its answer is out of date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Generation(u64);
+
+/// What became of a key derived off the UI thread.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    Unlocked,
+    /// Locked, switched or quit since it was requested. The key was dropped.
+    Stale,
+    Failed(String),
 }
 
 /// UI follow-up required after [`Controller::on_timer`].
@@ -86,15 +152,142 @@ pub struct Controller {
     last_activity: u64,
     /// A copied password may still be on the clipboard.
     clip_pending: bool,
+    generation: Generation,
+    edit: Option<EditSession>,
+    /// `None` under `--vault`.
+    profiles: Option<ProfileState>,
+    /// See [`Controller::ui_prefs`].
+    prefs: UiPrefs,
+    update_state_path: Option<PathBuf>,
+    update_state: UpdateState,
+    /// Session-scoped dismissal for "Remind me later". Not cleared on lock.
+    update_dismissed: bool,
+    pending_update: Option<ReleaseInfo>,
 }
 
 impl Controller {
     pub fn new(vault: Option<Vault>, now_ms: u64) -> Self {
+        let prefs = vault.as_ref().map(Vault::ui_prefs).unwrap_or_default();
         Self {
             vault,
+            prefs,
             last_activity: now_ms,
             clip_pending: false,
+            generation: Generation(0),
+            edit: None,
+            profiles: None,
+            update_state_path: None,
+            update_state: UpdateState::default(),
+            update_dismissed: false,
+            pending_update: None,
         }
+    }
+
+    /// Points update-state persistence at `<dir>/update-state.txt` and loads
+    /// any existing state.
+    pub fn set_update_state_dir(&mut self, dir: &Path) {
+        let path = dir.join("update-state.txt");
+        self.update_state = UpdateState::load(&path);
+        self.update_state_path = Some(path);
+    }
+
+    pub fn update_check_enabled(&self) -> bool {
+        self.update_state.enabled
+    }
+
+    pub fn set_update_check_enabled(&mut self, on: bool) {
+        self.update_state.enabled = on;
+        self.save_update_state();
+    }
+
+    pub fn should_check_update_on_launch(&self) -> bool {
+        self.update_state.enabled
+    }
+
+    pub fn on_update_check_result(
+        &mut self,
+        result: Result<ReleaseInfo, &'static str>,
+        manual: bool,
+    ) -> UpdateDecision {
+        let is_err = result.is_err();
+        let current = Version::current();
+        let is_older_or_same = result.as_ref().is_ok_and(|r| r.version <= current);
+        let decision = update::evaluate(
+            current,
+            result,
+            &self.update_state,
+            self.update_dismissed,
+            manual,
+        );
+        let status = match &decision {
+            UpdateDecision::Prompt(release) => {
+                self.pending_update = Some(release.clone());
+                "available"
+            }
+            UpdateDecision::UpToDate => "up_to_date",
+            UpdateDecision::ShowError(_) => "error",
+            UpdateDecision::SilentIgnore => {
+                if is_err {
+                    "error"
+                } else if is_older_or_same {
+                    "up_to_date"
+                } else {
+                    "suppressed"
+                }
+            }
+        };
+        observe::emit(|| Event::UpdateCheckResult { status });
+        decision
+    }
+
+    pub fn skip_update_version(&mut self, version: Version) {
+        self.update_state.skipped_version = Some(version);
+        self.pending_update = None;
+        self.save_update_state();
+    }
+
+    pub fn remind_update_later(&mut self) {
+        self.update_dismissed = true;
+        self.pending_update = None;
+    }
+
+    pub fn pending_update(&self) -> Option<&ReleaseInfo> {
+        self.pending_update.as_ref()
+    }
+
+    pub fn clear_pending_update(&mut self) {
+        self.pending_update = None;
+    }
+
+    fn save_update_state(&self) {
+        if let Some(path) = &self.update_state_path
+            && let Err(e) = self.update_state.save(path)
+        {
+            observe::emit(|| Event::Failed {
+                during: "saving update preferences",
+                error: if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "permission denied"
+                } else {
+                    "io error"
+                },
+            });
+        }
+    }
+
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Whether nothing has locked, switched or quit since `then` and the vault
+    /// is unlocked. Check it after every dialog.
+    pub fn still_unlocked_since(&self, then: Generation) -> bool {
+        self.generation == then && !self.is_locked()
+    }
+
+    fn end_generation(&mut self) {
+        self.generation = Generation(self.generation.0.wrapping_add(1));
+        self.edit = None;
+        self.pending_update = None;
     }
 
     pub fn has_vault(&self) -> bool {
@@ -122,8 +315,22 @@ impl Controller {
         self.vault.as_ref().and_then(|v| v.settings().ok())
     }
 
+    /// The preferences in effect, for everything that acts on them: the last
+    /// unlocked profile's, which while unlocked is the open one's. Selecting a
+    /// profile on the lock screen doesn't change them. Deliberately the only way
+    /// to read preferences here, so that none can follow the picker by accident.
     pub fn ui_prefs(&self) -> UiPrefs {
-        self.vault.as_ref().map(Vault::ui_prefs).unwrap_or_default()
+        self.prefs
+    }
+
+    /// Puts the open vault's preferences into effect.
+    fn adopt_prefs(&mut self) {
+        self.prefs = self.vault.as_ref().map(Vault::ui_prefs).unwrap_or_default();
+    }
+
+    /// The lock setting, or `None` while locked: it is encrypted.
+    pub fn os_lock(&self) -> Option<bool> {
+        self.vault.as_ref().and_then(|v| v.os_lock().ok())
     }
 
     pub fn account(&self, id: &AccountId) -> Option<&Account> {
@@ -219,10 +426,25 @@ impl Controller {
         self.vault.as_ref().map(Vault::unlock_request)
     }
 
-    /// Completes an asynchronous unlock started from [`Self::unlock_request`].
-    pub fn finish_unlock(&mut self, key: CoreResult<VaultKey>) -> Result<(), String> {
-        key.and_then(|k| self.vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(k))
-            .map_err(|e| e.to_string())
+    /// Completes an unlock started from [`Self::unlock_request`] during
+    /// `requested`. A key that arrives after a lock, switch or shutdown is
+    /// dropped: it must not undo them.
+    pub fn finish_unlock(
+        &mut self,
+        requested: Generation,
+        key: CoreResult<VaultKey>,
+    ) -> UnlockOutcome {
+        if requested != self.generation || !self.is_locked() {
+            return UnlockOutcome::Stale;
+        }
+        match key.and_then(|k| self.vault.as_mut().ok_or(Error::NotFound)?.finish_unlock(k)) {
+            Ok(()) => {
+                self.remember_profile();
+                self.adopt_prefs();
+                UnlockOutcome::Unlocked
+            }
+            Err(e) => UnlockOutcome::Failed(e.to_string()),
+        }
     }
 
     /// Records activity and arms auto-lock after unlocking or creating a vault.
@@ -233,6 +455,16 @@ impl Controller {
 
     fn arm_timer(platform: &dyn Platform, timer: Timer, delay_ms: u64) {
         platform.set_timer(timer, Duration::from_millis(delay_ms.max(1)));
+    }
+
+    /// Clipboard clearing and the button feedback, after any copy.
+    fn arm_copy_timers(platform: &dyn Platform, clear_secs: u32) {
+        if clear_secs > 0 {
+            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
+        } else {
+            platform.cancel_timer(Timer::Clipboard);
+        }
+        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
     }
 
     fn auto_lock_deadline(&self) -> Option<u64> {
@@ -293,13 +525,15 @@ impl Controller {
     /// Locks immediately: keys and plaintext are wiped, clipboard is cleared if
     /// ours, and active timers are cancelled. Returns `true` if a lock occurred.
     pub fn lock(&mut self, platform: &dyn Platform) -> bool {
+        // Even when already locked: this must cancel a key still being derived.
+        self.end_generation();
         if self.is_locked() {
             return false;
         }
-        self.clear_clipboard(platform);
         if let Some(vault) = self.vault.as_mut() {
             vault.lock();
         }
+        self.clear_clipboard(platform);
         for timer in [
             Timer::AutoLock,
             Timer::Cache,
@@ -309,6 +543,32 @@ impl Controller {
             platform.cancel_timer(timer);
         }
         true
+    }
+
+    /// The operating system locked or slept. While locked the setting can't be
+    /// read, so it then always fails safe: a key still being derived must not
+    /// open the vault behind the system's lock screen.
+    pub fn on_os_lock(&mut self, platform: &dyn Platform, event: OsLockEvent) -> OsLockOutcome {
+        let outcome = match self.os_lock() {
+            Some(false) => OsLockOutcome::Ignored,
+            Some(true) => OsLockOutcome::Locked,
+            None => OsLockOutcome::AlreadyLocked,
+        };
+        observe::emit(|| Event::OsLock {
+            cause: event.name(),
+            result: outcome.name(),
+        });
+        match outcome {
+            OsLockOutcome::Ignored => {}
+            OsLockOutcome::Locked => {
+                self.lock(platform);
+            }
+            OsLockOutcome::AlreadyLocked => {
+                self.end_generation();
+                self.clear_clipboard(platform);
+            }
+        }
+        outcome
     }
 
     /// Decrypts (or hits cache) and copies the account's password, arming the
@@ -325,6 +585,57 @@ impl Controller {
     /// Copies the account's username without disturbing the plaintext password cache.
     pub fn copy_username(&mut self, platform: &dyn Platform, account: &AccountId) -> CopyOutcome {
         self.copy_field(platform, account, CopyKind::Username)
+    }
+
+    fn sync_cache_timer(&self, platform: &dyn Platform, now: u64) {
+        match self.vault.as_ref().and_then(Vault::cache_deadline) {
+            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
+            None => platform.cancel_timer(Timer::Cache),
+        }
+    }
+
+    fn finish_copy(
+        &mut self,
+        platform: &dyn Platform,
+        now: u64,
+        uses_cache: bool,
+        label: &str,
+        outcome: CoreResult<Result<(), &'static str>>,
+        read_during: &'static str,
+    ) -> CopyOutcome {
+        // with_password/with_secret populate or extend the cache even if the clipboard write fails.
+        if uses_cache && outcome.is_ok() {
+            self.sync_cache_timer(platform, now);
+        }
+        match outcome {
+            Ok(Ok(())) => {
+                self.clip_pending = true;
+                let clear_secs = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.settings().ok())
+                    .map_or(0, |s| s.clipboard_clear_secs);
+                Self::arm_copy_timers(platform, clear_secs);
+                CopyOutcome::Copied {
+                    status: copied_what_status(label, clear_secs),
+                }
+            }
+            Ok(Err(message)) => {
+                observe::emit(|| Event::Failed {
+                    during: "copying to the clipboard",
+                    error: message,
+                });
+                CopyOutcome::Failed {
+                    message: message.to_owned(),
+                }
+            }
+            Err(e) => {
+                report_failure(read_during, &e);
+                CopyOutcome::Failed {
+                    message: e.to_string(),
+                }
+            }
+        }
     }
 
     /// Copies an account value. Only [`CopyKind::Password`] touches the
@@ -353,49 +664,14 @@ impl Controller {
                 },
             }
         };
-        match outcome {
-            Ok(Ok(())) => self.clip_pending = true,
-            Ok(Err(message)) => {
-                observe::emit(|| Event::Failed {
-                    during: "copying to the clipboard",
-                    error: message,
-                });
-                return CopyOutcome::Failed {
-                    message: message.to_owned(),
-                };
-            }
-            Err(e) => {
-                report_failure("reading the account value", &e);
-                return CopyOutcome::Failed {
-                    message: e.to_string(),
-                };
-            }
-        }
-
-        let (deadline, clear_secs) = {
-            let v = self.vault.as_ref();
-            (
-                v.and_then(Vault::cache_deadline),
-                v.and_then(|v| v.settings().ok())
-                    .map_or(0, |s| s.clipboard_clear_secs),
-            )
-        };
-        if kind == CopyKind::Password {
-            match deadline {
-                Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
-                None => platform.cancel_timer(Timer::Cache),
-            }
-        }
-        if clear_secs > 0 {
-            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
-        } else {
-            platform.cancel_timer(Timer::Clipboard);
-        }
-        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
-
-        CopyOutcome::Copied {
-            status: copied_what_status(kind.label(), clear_secs),
-        }
+        self.finish_copy(
+            platform,
+            now,
+            kind == CopyKind::Password,
+            kind.label(),
+            outcome,
+            "reading the account value",
+        )
     }
 
     /// Handles a timer firing from the host event loop.
@@ -439,6 +715,10 @@ impl Controller {
 
     /// Best-effort clipboard clear and vault lock during quit or session end.
     pub fn shutdown(&mut self, platform: &dyn Platform) {
+        self.end_generation();
+        if let Some(vault) = self.vault.as_mut() {
+            vault.lock();
+        }
         // The retry timer won't outlive the app, so this is the last chance to
         // take a password off the clipboard.
         for _ in 0..SHUTDOWN_CLIPBOARD_ATTEMPTS {
@@ -446,9 +726,6 @@ impl Controller {
             if !self.clip_pending {
                 break;
             }
-        }
-        if let Some(vault) = self.vault.as_mut() {
-            vault.lock();
         }
     }
 
@@ -461,7 +738,9 @@ impl Controller {
         check_passwords_match(master, confirm).map_err(str::to_owned)?;
         match Vault::create(path, master) {
             Ok(vault) => {
+                self.end_generation();
                 self.vault = Some(vault);
+                self.adopt_prefs();
                 Ok(())
             }
             Err(e) => {
@@ -477,14 +756,10 @@ impl Controller {
         draft: AccountDraft<'_>,
         rename: Rename,
     ) -> Result<bool, Error> {
-        let Some(vault) = self.vault.as_mut() else {
+        if self.vault.is_none() {
             return Ok(false);
-        };
-        let result = match account {
-            None => vault.add_account(draft).map(|_| ()),
-            Some(id) => vault.update_account(&id, draft, rename),
-        };
-        match result {
+        }
+        match self.save_checked(account, draft, rename) {
             Ok(()) => Ok(true),
             Err(e) => {
                 report_failure("saving the account", &e);
@@ -550,47 +825,14 @@ impl Controller {
             };
             vault.with_secret(secret, now, |plain| platform.copy_value("value", plain))
         };
-        match outcome {
-            Ok(Ok(())) => self.clip_pending = true,
-            Ok(Err(message)) => {
-                observe::emit(|| Event::Failed {
-                    during: "copying to the clipboard",
-                    error: message,
-                });
-                return CopyOutcome::Failed {
-                    message: message.to_owned(),
-                };
-            }
-            Err(e) => {
-                report_failure("reading the secret value", &e);
-                return CopyOutcome::Failed {
-                    message: e.to_string(),
-                };
-            }
-        }
-
-        let (deadline, clear_secs) = {
-            let v = self.vault.as_ref();
-            (
-                v.and_then(Vault::cache_deadline),
-                v.and_then(|v| v.settings().ok())
-                    .map_or(0, |s| s.clipboard_clear_secs),
-            )
-        };
-        match deadline {
-            Some(at) => Self::arm_timer(platform, Timer::Cache, at.saturating_sub(now)),
-            None => platform.cancel_timer(Timer::Cache),
-        }
-        if clear_secs > 0 {
-            Self::arm_timer(platform, Timer::Clipboard, u64::from(clear_secs) * 1000);
-        } else {
-            platform.cancel_timer(Timer::Clipboard);
-        }
-        Self::arm_timer(platform, Timer::Feedback, FEEDBACK_MS);
-
-        CopyOutcome::Copied {
-            status: copied_what_status("Value", clear_secs),
-        }
+        self.finish_copy(
+            platform,
+            now,
+            true,
+            "Value",
+            outcome,
+            "reading the secret value",
+        )
     }
 
     /// Decrypts a `Visible` or `Hidden` secret entry for temporary display and
@@ -668,12 +910,28 @@ impl Controller {
         self.set_settings(settings, platform)
     }
 
+    pub fn set_os_lock(&mut self, on: bool) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.set_os_lock(on) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                report_failure("saving the lock setting", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn set_ui_prefs(&mut self, prefs: UiPrefs) -> Result<bool, String> {
         let Some(vault) = self.vault.as_mut() else {
             return Ok(false);
         };
         match vault.set_ui_prefs(prefs) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.prefs = prefs;
+                Ok(true)
+            }
             Err(e) => Err(e.to_string()),
         }
     }
@@ -686,6 +944,7 @@ impl Controller {
         match change {
             UiPrefChange::Theme(t) => prefs.theme = t,
             UiPrefChange::CloseAction(a) => prefs.close_action = a,
+            UiPrefChange::Compact(on) => prefs.compact = on,
         }
         self.set_ui_prefs(prefs)
     }

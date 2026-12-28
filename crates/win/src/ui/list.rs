@@ -40,6 +40,7 @@ const ID_EMPTY: i32 = 999;
 pub const LIST_CLASS: &str = "ApocraList";
 
 pub const ROW_HEIGHT: i32 = 56;
+pub const COMPACT_ROW_HEIGHT: i32 = 40;
 
 const ALL_SLOTS: [i32; 10] = [
     SLOT_PLATFORM,
@@ -56,6 +57,8 @@ const ALL_SLOTS: [i32; 10] = [
 
 pub struct ListState {
     pub hwnd: Cell<HWND>,
+    /// One line a row. The preference as last given to [`set_compact`].
+    pub compact: Cell<bool>,
     /// Active tab above the list; persists until the app quits.
     pub tab: Cell<ListTab>,
     /// Accounts passing the search and facet filters, in display order.
@@ -88,6 +91,7 @@ impl ListState {
     pub fn new() -> Self {
         Self {
             hwnd: Cell::new(null_mut()),
+            compact: Cell::new(false),
             tab: Cell::new(ListTab::Accounts),
             ids: RefCell::default(),
             secret_ids: RefCell::default(),
@@ -164,9 +168,9 @@ pub fn split_second_line_widths(
                 (ew, uw)
             } else {
                 let half = avail / 2;
-                if ew < half {
+                if ew <= half {
                     (ew, (avail - ew).max(0))
-                } else if uw < half {
+                } else if uw <= half {
                     ((avail - uw).max(0), uw)
                 } else {
                     (half, avail - half)
@@ -174,6 +178,73 @@ pub fn split_second_line_widths(
             }
         }
     }
+}
+
+/// The fixed parts of a compact row's line.
+#[derive(Clone, Copy)]
+struct LineParts {
+    icon_w: i32,
+    sep_w: i32,
+    gap: i32,
+    /// Between the platform or name and what follows it.
+    lead: i32,
+    /// A platform this short stays whole while the values keep `value_min`.
+    platform_keep: i32,
+    value_min: i32,
+}
+
+/// Computes the widths of the platform, email and username on the one line of a
+/// compact row. When they don't fit, the platform is put first, as it says which
+/// entry this is: it keeps half the space for text, or more in a window as
+/// narrow as the popup. The other two share the rest as on a second line.
+fn compact_line_widths(
+    total_w: i32,
+    platform_w: i32,
+    email_w: Option<i32>,
+    user_w: Option<i32>,
+    parts: LineParts,
+) -> (i32, i32, i32) {
+    let LineParts {
+        icon_w,
+        sep_w,
+        gap,
+        lead,
+        platform_keep,
+        value_min,
+    } = parts;
+    let fixed = match (email_w, user_w) {
+        (None, None) => return (total_w.max(0), 0, 0),
+        (Some(_), Some(_)) => icon_w * 2 + sep_w + gap * 4,
+        _ => icon_w + gap,
+    };
+    let avail = (total_w - lead - fixed).max(0);
+    let others = email_w.unwrap_or(0) + user_w.unwrap_or(0);
+    let least = email_w.map_or(0, |w| w.min(value_min)) + user_w.map_or(0, |w| w.min(value_min));
+    let room = (avail - others)
+        .max(avail / 2)
+        .max((avail - least).min(platform_keep));
+    let platform = platform_w.min(room);
+    let rest = (total_w - lead - platform).max(0);
+    let (email, user) = split_second_line_widths(rest, email_w, user_w, icon_w, sep_w, gap);
+    (platform, email, user)
+}
+
+/// How many rows the pool needs for a list this high: one may be partly shown.
+fn pool_size(height: i32, row_height: i32) -> usize {
+    (height / row_height.max(1) + 1).max(1) as usize
+}
+
+/// Switches density. The rows are rebuilt, also in a cached list that is hidden.
+pub fn set_compact(s: &Surface, compact: bool) {
+    if s.list.compact.replace(compact) == compact || s.list.hwnd.get().is_null() {
+        return;
+    }
+    reset_pool(s);
+    s.list.hovered_row.set(None);
+    s.list.wheel_remainder.set(0);
+    s.list.painted.set((0, 0, 0, 0));
+    bind(s);
+    invalidate(s.list.hwnd.get());
 }
 
 pub fn create(s: &Surface, parent: HWND) -> HWND {
@@ -188,6 +259,8 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
         super::pages::ID_LIST,
     );
     s.list.hwnd.set(list);
+    // The list is built afresh on each unlock, so this follows the profile.
+    s.list.compact.set(app().ctrl.borrow().ui_prefs().compact);
     s.list.pool.set(0);
     s.list.top.set(0);
     s.list.hovered_row.set(None);
@@ -199,7 +272,8 @@ pub fn create(s: &Surface, parent: HWND) -> HWND {
         .style_control(list, "DarkMode_Explorer");
     let empty = make(list, "STATIC", "", SS_CENTER | SS_NOPREFIX, 0, ID_EMPTY);
     Style::PanelMuted.apply(empty);
-    set_font(empty, s.fonts.borrow().for_style(Style::PanelMuted));
+    let muted_font = s.fonts.borrow().for_style(Style::PanelMuted);
+    set_font(empty, muted_font);
     list
 }
 
@@ -261,7 +335,12 @@ fn current_len(s: &Surface) -> usize {
 }
 
 fn row_h(s: &Surface) -> i32 {
-    scale(ROW_HEIGHT, s.dpi.get())
+    let height = if s.list.compact.get() {
+        COMPACT_ROW_HEIGHT
+    } else {
+        ROW_HEIGHT
+    };
+    scale(height, s.dpi.get())
 }
 
 fn make_button(s: &Surface, list: HWND, row: usize, slot: i32, text: &str, style: Style) {
@@ -274,13 +353,15 @@ fn make_button(s: &Surface, list: HWND, row: usize, slot: i32, text: &str, style
         row_id(row, slot),
     );
     style.apply(b);
-    set_font(b, s.fonts.borrow().for_style(style));
+    let font = s.fonts.borrow().for_style(style);
+    set_font(b, font);
 }
 
 fn make_static(s: &Surface, list: HWND, row: usize, slot: i32, style: Style, flags: u32) {
     let h = make(list, "STATIC", "", flags, 0, row_id(row, slot));
     style.apply(h);
-    set_font(h, s.fonts.borrow().for_style(style));
+    let font = s.fonts.borrow().for_style(style);
+    set_font(h, font);
 }
 
 /// Grows the row pool to cover the current height. It never shrinks: a few
@@ -288,7 +369,7 @@ fn make_static(s: &Surface, list: HWND, row: usize, slot: i32, style: Style, fla
 fn ensure_pool(s: &Surface) {
     let list = s.list.hwnd.get();
     let (_, h) = client_size(list);
-    let want = (h / row_h(s).max(1) + 1).max(1) as usize;
+    let want = pool_size(h, row_h(s));
     let have = s.list.pool.get();
     if have >= want {
         return;
@@ -390,7 +471,8 @@ fn bind_secrets(s: &Surface) {
     // Mask a revealed Hidden secret as soon as its row scrolls out of view.
     let revealed_id = s.revealed.borrow().as_ref().map(|(id, _)| *id);
     if let Some(rid) = revealed_id {
-        let end = (top + fits).min(ids.len());
+        let visible_rows = ((h + rh - 1) / rh.max(1)).max(1) as usize;
+        let end = (top + visible_rows).min(ids.len());
         if !ids[top..end].contains(&rid) {
             s.clear_revealed_state();
             app().ctrl.borrow().cancel_reveal(&app().platform());
@@ -423,6 +505,8 @@ fn bind_secrets(s: &Surface) {
     let sep_w = d(10);
     let gap = d(4);
     let small_font = s.fonts.borrow().for_style(Style::PanelSmall);
+    let strong_font = s.fonts.borrow().for_style(Style::PanelStrong);
+    let compact = s.list.compact.get();
 
     for row in 0..s.list.pool.get() {
         let name_lbl = dlg(list, row_id(row, SLOT_PLATFORM));
@@ -450,7 +534,8 @@ fn bind_secrets(s: &Surface) {
                 sec.name.clone(),
                 sec.key.clone(),
                 sec.level,
-                sec.visible_value.clone(),
+                // Compact rows have nowhere to show it (D5).
+                sec.visible_value.clone().filter(|_| !compact),
                 sec.damaged,
             ))
         });
@@ -462,10 +547,15 @@ fn bind_secrets(s: &Surface) {
                     show_if_changed(h, false);
                 }
             }
+            // A hidden control must not keep a value.
+            for h in [key_lbl, val_lbl] {
+                set_text_if_changed(h, "");
+            }
             continue;
         };
 
         let is_revealed = s.is_main()
+            && !compact
             && level == SecretLevel::Hidden
             && !damaged
             && s.revealed
@@ -484,7 +574,7 @@ fn bind_secrets(s: &Surface) {
             SecretLevel::Hidden | SecretLevel::Secret => Zeroizing::new(SECRET_MASK.to_owned()),
         };
 
-        let can_show = s.is_main() && level == SecretLevel::Hidden && !damaged;
+        let can_show = s.is_main() && !compact && level == SecretLevel::Hidden && !damaged;
         let y = row as i32 * rh;
         let mut right = w - pad;
         for (b, bw, show_it) in [
@@ -506,14 +596,41 @@ fn bind_secrets(s: &Surface) {
             right -= d(8);
         }
         let label_w = (right - pad - d(4)).max(0);
-        place_if_changed(name_lbl, pad, y + d(9), label_w, d(20));
-        set_text_if_changed(name_lbl, &name_text);
-        show_if_changed(name_lbl, true);
-
         let line_y = y + d(30);
         let line_h = d(18);
         let has_key = !key_text.is_empty();
-        if has_key {
+        if compact {
+            // Name, then key. No value at any level, and so no separator.
+            let lead = d(10);
+            let raw_kw = has_key.then(|| measure_str_width(key_lbl, &key_text, small_font));
+            let raw_nw = measure_str_width(name_lbl, &name_text, strong_font);
+            let parts = LineParts {
+                icon_w: 0,
+                sep_w: 0,
+                gap: 0,
+                lead,
+                platform_keep: d(90),
+                value_min: d(22),
+            };
+            let (nw, kw, _) = compact_line_widths(label_w, raw_nw, raw_kw, None, parts);
+            place_if_changed(name_lbl, pad, y + (rh - d(20)) / 2, nw, d(20));
+            if has_key {
+                let key_y = y + (rh - line_h) / 2 + d(1);
+                place_if_changed(key_lbl, pad + nw + lead, key_y, kw, line_h);
+            }
+        } else {
+            place_if_changed(name_lbl, pad, y + d(9), label_w, d(20));
+        }
+        set_text_if_changed(name_lbl, &name_text);
+        show_if_changed(name_lbl, true);
+
+        if compact {
+            set_text_if_changed(key_lbl, &key_text);
+            set_text_if_changed(val_lbl, "");
+            show_if_changed(key_lbl, has_key);
+            show_if_changed(sep_lbl, false);
+            show_if_changed(val_lbl, false);
+        } else if has_key {
             let raw_kw = measure_str_width(key_lbl, &key_text, small_font);
             let raw_vw = measure_str_width(val_lbl, &value_text, small_font);
             let (kw, vw) =
@@ -535,6 +652,7 @@ fn bind_secrets(s: &Surface) {
             show_if_changed(key_lbl, true);
             show_if_changed(sep_lbl, false);
             show_if_changed(val_lbl, false);
+            set_text_if_changed(val_lbl, "");
         }
 
         let is_copied = id.is_some() && copied_secret == id;
@@ -553,7 +671,8 @@ fn bind_secrets(s: &Surface) {
             let style_changed = Style::of(show_btn) != show_style;
             if style_changed {
                 show_style.apply(show_btn);
-                set_font(show_btn, s.fonts.borrow().for_style(show_style));
+                let show_font = s.fonts.borrow().for_style(show_style);
+                set_font(show_btn, show_font);
             }
             if text_changed || style_changed {
                 invalidate(show_btn);
@@ -612,6 +731,8 @@ fn bind_accounts(s: &Surface) {
     let sep_w = d(10);
     let gap = d(4);
     let small_font = s.fonts.borrow().for_style(Style::PanelSmall);
+    let strong_font = s.fonts.borrow().for_style(Style::PanelStrong);
+    let compact = s.list.compact.get();
 
     for row in 0..s.list.pool.get() {
         let platform_lbl = dlg(list, row_id(row, SLOT_PLATFORM));
@@ -653,6 +774,10 @@ fn bind_accounts(s: &Surface) {
                     show_if_changed(b, false);
                 }
             }
+            // These slots hold values on the Secrets tab.
+            for h in [email_lbl, user_lbl] {
+                set_text_if_changed(h, "");
+            }
             continue;
         };
 
@@ -676,19 +801,36 @@ fn bind_accounts(s: &Surface) {
             for h in [email_lbl, user_lbl, sep_lbl, copy_email_btn, copy_user_btn] {
                 show_if_changed(h, false);
             }
+            for h in [email_lbl, user_lbl] {
+                set_text_if_changed(h, "");
+            }
         } else {
-            place_if_changed(platform_lbl, pad, y + d(9), label_w, d(20));
-            let line_y = y + d(30);
             let line_h = d(18);
-            let icon_y = line_y + (line_h - icon_s) / 2;
-
             let raw_email_w =
                 has_email.then(|| measure_str_width(email_lbl, &email_text, small_font));
             let raw_user_w = has_user.then(|| measure_str_width(user_lbl, &user_text, small_font));
-            let (ew, uw) =
-                split_second_line_widths(label_w, raw_email_w, raw_user_w, icon_s, sep_w, gap);
-
-            let mut x = pad;
+            let (mut x, line_y, ew, uw) = if compact {
+                let lead = d(10);
+                let raw_pw = measure_str_width(platform_lbl, &platform_text, strong_font);
+                let parts = LineParts {
+                    icon_w: icon_s,
+                    sep_w,
+                    gap,
+                    lead,
+                    platform_keep: d(90),
+                    value_min: d(22),
+                };
+                let (pw, ew, uw) =
+                    compact_line_widths(label_w, raw_pw, raw_email_w, raw_user_w, parts);
+                place_if_changed(platform_lbl, pad, y + (rh - d(20)) / 2, pw, d(20));
+                (pad + pw + lead, y + (rh - line_h) / 2 + d(1), ew, uw)
+            } else {
+                let (ew, uw) =
+                    split_second_line_widths(label_w, raw_email_w, raw_user_w, icon_s, sep_w, gap);
+                place_if_changed(platform_lbl, pad, y + d(9), label_w, d(20));
+                (pad, y + d(30), ew, uw)
+            };
+            let icon_y = line_y + (line_h - icon_s) / 2;
             if has_email {
                 place_if_changed(email_lbl, x, line_y, ew, line_h);
                 set_text_if_changed(email_lbl, &email_text);
@@ -703,6 +845,7 @@ fn bind_accounts(s: &Surface) {
                 show_if_changed(copy_email_btn, true);
                 x += icon_s;
             } else {
+                set_text_if_changed(email_lbl, "");
                 show_if_changed(email_lbl, false);
                 show_if_changed(copy_email_btn, false);
             }
@@ -729,6 +872,7 @@ fn bind_accounts(s: &Surface) {
                 }
                 show_if_changed(copy_user_btn, true);
             } else {
+                set_text_if_changed(user_lbl, "");
                 show_if_changed(user_lbl, false);
                 show_if_changed(copy_user_btn, false);
             }
@@ -891,6 +1035,14 @@ fn paint_rows(s: &Surface, hwnd: HWND) {
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let top_level = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let surface = surface_of(top_level);
+    // These rebind rows, which reads the controller. See `App::must_defer`.
+    if matches!(msg, WM_SIZE | WM_VSCROLL | WM_MOUSEWHEEL)
+        && surface.is_some()
+        && app().must_defer()
+    {
+        unsafe { PostMessageW(hwnd, msg, w, l) };
+        return 0;
+    }
     match (msg, surface) {
         (WM_CTLCOLORSTATIC, Some(s)) => {
             let control = l as HWND;
@@ -1036,7 +1188,16 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_second_line_widths, wheel_rows};
+    use super::{LineParts, compact_line_widths, pool_size, split_second_line_widths, wheel_rows};
+
+    const PARTS: LineParts = LineParts {
+        icon_w: 20,
+        sep_w: 10,
+        gap: 4,
+        lead: 10,
+        platform_keep: 90,
+        value_min: 22,
+    };
 
     #[test]
     fn small_wheel_deltas_add_up_to_a_row() {
@@ -1077,6 +1238,69 @@ mod tests {
         let (ew, uw) = split_second_line_widths(260, Some(40), Some(200), 20, 10, 4);
         assert_eq!(ew, 40);
         assert_eq!(uw, 260 - (40 + 10 + 16) - 40);
+    }
+
+    #[test]
+    fn a_compact_line_never_overflows_and_keeps_both_icons_inside() {
+        let LineParts {
+            icon_w: icon,
+            sep_w: sep,
+            gap,
+            lead,
+            ..
+        } = PARTS;
+        for total in (120..700).step_by(7) {
+            for p in [10, 60, 150, 900] {
+                for e in [None, Some(8), Some(90), Some(700)] {
+                    for u in [None, Some(8), Some(90), Some(700)] {
+                        let (pw, ew, uw) = compact_line_widths(total, p, e, u, PARTS);
+                        let used = match (e, u) {
+                            (None, None) => pw,
+                            (Some(_), Some(_)) => {
+                                pw + lead + ew + gap + icon + gap + sep + gap + uw + gap + icon
+                            }
+                            _ => pw + lead + ew + uw + gap + icon,
+                        };
+                        let case = (total, p, e, u);
+                        assert!(used <= total, "{case:?}");
+                        assert!(pw >= 0 && ew >= 0 && uw >= 0, "{case:?}");
+                        if e.is_some() || u.is_some() {
+                            assert!(pw <= p, "{case:?}");
+                            assert!(ew <= e.unwrap_or(0) && uw <= u.unwrap_or(0), "{case:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_compact_line_shows_everything_that_fits_and_shares_what_does_not() {
+        assert_eq!(
+            compact_line_widths(500, 80, Some(120), Some(70), PARTS),
+            (80, 120, 70)
+        );
+        let (p, e, u) = compact_line_widths(320, 400, Some(400), Some(400), PARTS);
+        assert!(p >= 90 && e >= 60 && u >= 60, "{p} {e} {u}");
+        assert_eq!(compact_line_widths(200, 50, None, None, PARTS), (200, 0, 0));
+    }
+
+    #[test]
+    fn a_short_platform_stays_whole_in_the_popup() {
+        let (p, e, u) = compact_line_widths(173, 52, Some(120), Some(70), PARTS);
+        assert_eq!(p, 52);
+        assert!(e >= 20 && u >= 20, "{e} {u}");
+    }
+
+    #[test]
+    fn the_pool_covers_both_densities() {
+        use super::{COMPACT_ROW_HEIGHT, ROW_HEIGHT};
+        for row in [ROW_HEIGHT, COMPACT_ROW_HEIGHT] {
+            for height in 0..1200 {
+                let pool = pool_size(height, row) as i32;
+                assert!(pool * row > height && (pool - 1) * row <= height);
+            }
+        }
     }
 
     #[test]

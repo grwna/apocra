@@ -6,7 +6,7 @@
 //! * a number, duration or enum;
 //! * a `&'static str`, which is a label fixed at compile time, so it cannot hold
 //!   a password typed or decrypted at runtime;
-//! * an [`AccountRef`], derived from an account's random id and not its name;
+//! * an [`AccountRef`] or [`ProfileRef`], derived from a random id and not a name;
 //! * a [`Blob`], a summary of bytes as stored in the database, which only this
 //!   crate can create and only from data already on disk in the clear.
 //!
@@ -25,6 +25,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Actor {
     User,
+    /// The operating system.
+    System,
     App,
     Screen,
     Vault,
@@ -62,6 +64,28 @@ impl fmt::Display for AccountRef {
 }
 
 impl fmt::Debug for AccountRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// The first bytes of a profile's random folder id. Never its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProfileRef([u8; 4]);
+
+impl ProfileRef {
+    pub(crate) fn new(id: &[u8; 8]) -> Self {
+        Self([id[0], id[1], id[2], id[3]])
+    }
+}
+
+impl fmt::Display for ProfileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for ProfileRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
@@ -167,6 +191,28 @@ pub enum Event {
         remaining: Duration,
     },
 
+    // The operating system.
+    OsLock {
+        cause: &'static str,
+        result: &'static str,
+    },
+    OsNotifications {
+        kind: &'static str,
+        state: &'static str,
+    },
+    StartupEntry {
+        state: &'static str,
+    },
+
+    // Updates (fixed labels only; never URLs, filenames, or bodies).
+    UpdateCheckStarted,
+    UpdateCheckResult {
+        status: &'static str,
+    },
+    UpdateApplyResult {
+        status: &'static str,
+    },
+
     // Vault lifecycle.
     VaultCreated,
     VaultOpened {
@@ -180,6 +226,9 @@ pub enum Event {
         accounts: usize,
         damaged: usize,
     },
+    MalformedRows {
+        count: usize,
+    },
     UnlockRejected,
     Locked {
         accounts_wiped: usize,
@@ -191,6 +240,16 @@ pub enum Event {
     PrefsChanged {
         prefs: UiPrefs,
     },
+    OsLockChanged {
+        on: bool,
+    },
+    // The generator. Lengths only, never which characters.
+    GeneratorOptionsChanged {
+        length: u8,
+    },
+    PasswordGenerated {
+        length: usize,
+    },
     MasterPasswordChanged,
     ImportFinished {
         added: usize,
@@ -198,6 +257,26 @@ pub enum Event {
     },
     ImportRejected {
         problems: usize,
+    },
+
+    // Profiles.
+    ProfileSelected {
+        profile: ProfileRef,
+    },
+    ProfileCreated {
+        profile: ProfileRef,
+    },
+    ProfileRenamed {
+        profile: ProfileRef,
+    },
+    ProfileDeleted {
+        profile: ProfileRef,
+    },
+    ProfileRemoved {
+        profile: ProfileRef,
+    },
+    ProfileAdopted {
+        profile: ProfileRef,
     },
 
     // Cryptography.
@@ -269,7 +348,15 @@ impl Event {
     pub fn route(&self) -> (Actor, Actor) {
         use Actor::*;
         match self {
-            Event::AppStarted { .. } | Event::AppStopping | Event::Failed { .. } => (App, App),
+            Event::AppStarted { .. }
+            | Event::AppStopping
+            | Event::Failed { .. }
+            | Event::OsNotifications { .. }
+            | Event::StartupEntry { .. }
+            | Event::UpdateCheckStarted
+            | Event::UpdateCheckResult { .. }
+            | Event::UpdateApplyResult { .. } => (App, App),
+            Event::OsLock { .. } => (System, App),
             Event::WindowShown { .. }
             | Event::WindowHidden { .. }
             | Event::PageShown { .. }
@@ -283,12 +370,23 @@ impl Event {
             | Event::VaultRejected { .. }
             | Event::VaultSetAside
             | Event::Unlocked { .. }
+            | Event::MalformedRows { .. }
             | Event::UnlockRejected
             | Event::Locked { .. }
             | Event::MasterPasswordChanged
             | Event::ImportFinished { .. }
             | Event::ImportRejected { .. } => (Vault, App),
-            Event::SettingsChanged { .. } | Event::PrefsChanged { .. } => (App, Vault),
+            Event::SettingsChanged { .. }
+            | Event::PrefsChanged { .. }
+            | Event::OsLockChanged { .. }
+            | Event::GeneratorOptionsChanged { .. } => (App, Vault),
+            Event::PasswordGenerated { .. } => (Crypto, App),
+            Event::ProfileSelected { .. } => (User, App),
+            Event::ProfileCreated { .. }
+            | Event::ProfileRenamed { .. }
+            | Event::ProfileDeleted { .. }
+            | Event::ProfileRemoved { .. }
+            | Event::ProfileAdopted { .. } => (App, Vault),
             Event::KeyDerivationStarted { .. } => (Vault, Crypto),
             Event::KeyDerived { .. }
             | Event::Encrypted { .. }

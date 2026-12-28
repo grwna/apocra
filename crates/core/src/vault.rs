@@ -9,10 +9,12 @@
 //! encrypted too.
 
 use crate::crypto::{self, KdfParams, SALT_LEN};
+use crate::generate::GeneratorOptions;
 use crate::import::ImportRow;
 use crate::observe::{self, AccountRef, Blob, Event};
+use crate::pending::{self, Pending, PendingDraft, PendingTarget};
 use crate::query::normalise;
-use crate::settings::{Settings, UiPrefs};
+use crate::settings::{self, Settings, UiPrefs};
 use crate::{DuplicateReason, Error, Result, SecretBuf};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +24,54 @@ use zeroize::Zeroizing;
 
 const APPLICATION_ID: i32 = 0x4C4B_4559; // "LKEY"
 const SCHEMA_VERSION: i32 = 2;
+
+/// The whole schema. [`Vault::open`] accepts exactly these definitions (ignoring
+/// whitespace) and nothing else: a trigger, or a clause such as a cascading
+/// foreign key, in a file someone else edited could silently change what our
+/// statements do. So any edit here, even of one word, needs a schema migration.
+const SCHEMA: [(&str, &str); 5] = [
+    (
+        "meta",
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
+    ),
+    (
+        "accounts",
+        "CREATE TABLE accounts (
+             id       BLOB PRIMARY KEY,
+             platform BLOB NOT NULL,
+             email    BLOB NOT NULL,
+             username BLOB NOT NULL,
+             password BLOB NOT NULL,
+             tags     BLOB NOT NULL,
+             history  BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+    (
+        "deleted",
+        "CREATE TABLE deleted (
+             id      BLOB PRIMARY KEY,
+             history BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+    (
+        "secrets",
+        "CREATE TABLE secrets (
+             id      BLOB PRIMARY KEY,
+             name    BLOB NOT NULL,
+             key     BLOB NOT NULL,
+             value   BLOB NOT NULL,
+             tags    BLOB NOT NULL,
+             history BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+    (
+        "deleted_secrets",
+        "CREATE TABLE deleted_secrets (
+             id      BLOB PRIMARY KEY,
+             history BLOB NOT NULL
+         ) WITHOUT ROWID",
+    ),
+];
 const MIN_MASTER_CHARS: usize = 8;
 
 const MAX_TAGS_PER_ACCOUNT: usize = 10;
@@ -204,7 +254,11 @@ impl UnlockRequest {
         let wrapping = derive_key(master, &self.salt, self.kdf)?;
         let aad = wrap_aad(&self.vault_id, &self.salt, self.kdf);
         match open(&wrapping, &aad, "vault key", None, &self.wrapped_key) {
-            Ok(key) if key.len() == crypto::KEY_LEN => Ok(VaultKey(key)),
+            Ok(key) if key.len() == crypto::KEY_LEN => Ok(VaultKey {
+                key,
+                vault_id: self.vault_id,
+                wrapped_key: self.wrapped_key.clone(),
+            }),
             _ => {
                 observe::emit(|| Event::UnlockRejected);
                 Err(Error::WrongPassword)
@@ -214,8 +268,13 @@ impl UnlockRequest {
 }
 
 /// An unwrapped vault key, passed from [`UnlockRequest::derive`] to
-/// [`Vault::finish_unlock`].
-pub struct VaultKey(SecretBuf);
+/// [`Vault::finish_unlock`]. It remembers where it came from, so it cannot be
+/// applied to another vault, or to a copy with another master password.
+pub struct VaultKey {
+    key: SecretBuf,
+    vault_id: [u8; 16],
+    wrapped_key: Vec<u8>,
+}
 
 /// Random revision history for a single value: current revision plus up to 15
 /// earlier revisions, newest first.
@@ -481,8 +540,8 @@ struct TagRegistry {
 }
 
 impl TagRegistry {
-    fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut out = Zeroizing::new(Vec::new());
         out.push(TAG_REGISTRY_FORMAT);
         let count: u32 = self
             .entries
@@ -544,6 +603,9 @@ impl TagRegistry {
         }
         let deleted_count = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
         at += 4;
+        if deleted_count.checked_mul(16 + REV_LEN) != Some(bytes.len() - at) {
+            return None;
+        }
         let mut deleted = Vec::with_capacity(deleted_count);
         for _ in 0..deleted_count {
             let id: TagId = bytes.get(at..at + 16)?.try_into().ok()?;
@@ -716,9 +778,12 @@ struct Unlocked {
     key: SecretBuf,
     accounts: Vec<Account>,
     secrets: Vec<SecretEntry>,
+    malformed_rows: usize,
     registry: TagRegistry,
     tags_sorted: Vec<Tag>,
     settings: Settings,
+    os_lock: bool,
+    generator: GeneratorOptions,
     cache: Option<PlaintextCache>,
     decryptions: u64,
 }
@@ -818,7 +883,7 @@ fn wipe_cache(state: &mut Unlocked, reason: &'static str) {
     }
 }
 
-fn check_master(master: &[u8]) -> Result<()> {
+pub(crate) fn check_master(master: &[u8]) -> Result<()> {
     let chars = std::str::from_utf8(master)
         .map(|s| s.chars().count())
         .unwrap_or(master.len());
@@ -830,11 +895,13 @@ fn check_master(master: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn open_connection(path: &Path) -> Result<Connection> {
+pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // secure_delete zeroes freed pages, so removed ciphertext does not linger.
+    // trusted_schema keeps a tampered schema from running functions.
     conn.execute_batch(
-        "PRAGMA secure_delete = ON;
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA secure_delete = ON;
          PRAGMA synchronous = FULL;
          PRAGMA temp_store = MEMORY;",
     )?;
@@ -848,7 +915,7 @@ fn reject_vault(reason: &'static str, err: Error) -> Error {
 
 /// Maps corruption and unreadable-database errors to `UnsupportedFormat`.
 /// Other errors (such as busy or I/O failures) keep their real cause.
-fn classify_db_error(e: Error) -> Error {
+pub(crate) fn classify_db_error(e: Error) -> Error {
     match e {
         Error::Db(rusqlite::Error::SqliteFailure(f, _))
             if matches!(f.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) =>
@@ -859,65 +926,120 @@ fn classify_db_error(e: Error) -> Error {
     }
 }
 
-fn is_missing_schema_error(e: &rusqlite::Error) -> bool {
-    match e {
-        rusqlite::Error::SqliteFailure(_, Some(msg)) => {
-            let lower = msg.to_lowercase();
-            lower.contains("no such table") || lower.contains("no such column")
-        }
-        _ => false,
-    }
+/// Collapses runs of ASCII whitespace. None of [`SCHEMA`] has string literals,
+/// so text that matches it afterwards means the same thing.
+fn squash(sql: &str) -> String {
+    sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Requires exactly [`SCHEMA`]. Runs before anything reads a table.
 fn verify_schema(conn: &Connection) -> Result<()> {
-    let queries = [
-        "SELECT id, platform, email, username, password, tags, history FROM accounts LIMIT 0",
-        "SELECT id, history FROM deleted LIMIT 0",
-        "SELECT id, name, key, value, tags, history FROM secrets LIMIT 0",
-        "SELECT id, history FROM deleted_secrets LIMIT 0",
-    ];
-    for sql in queries {
-        if let Err(e) = conn.prepare(sql) {
-            if is_missing_schema_error(&e) {
-                return Err(reject_vault(
-                    "missing table or column",
-                    Error::UnsupportedFormat,
-                ));
-            }
-            return Err(classify_db_error(e.into()));
-        }
-    }
-    Ok(())
+    let read = || -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
+        let mut stmt = conn.prepare("SELECT type, name, sql FROM sqlite_master")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        // One more than expected is enough to refuse, however many there are.
+        rows.take(SCHEMA.len() + 1).collect()
+    };
+    let unexpected = || reject_vault("unexpected schema", Error::UnsupportedFormat);
+    let found = match read() {
+        Ok(found) => found,
+        // Text that isn't UTF-8, or a value of the wrong type.
+        Err(
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..),
+        ) => return Err(unexpected()),
+        Err(e) => return Err(classify_db_error(e.into())),
+    };
+    let matches = found.len() == SCHEMA.len()
+        && SCHEMA.iter().all(|(table, sql)| {
+            found.iter().any(|(kind, name, stored)| {
+                kind == "table"
+                    && name == table
+                    && stored.as_deref().is_some_and(|s| squash(s) == squash(sql))
+            })
+        });
+    if matches { Ok(()) } else { Err(unexpected()) }
 }
 
-/// Renames an invalid vault file (and its rollback journal if present) aside
-/// without overwriting any existing file.
+const MAX_WRAPPED_KEY_LEN: i64 = 1024;
+const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn path_present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn value_as_blob(value: rusqlite::types::Value) -> Option<Vec<u8>> {
+    match value {
+        rusqlite::types::Value::Blob(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Renames an invalid vault file (and its rollback journal, WAL, and SHM
+/// sidecars if present) aside without overwriting any existing file or symlink.
 pub fn set_aside(path: &Path, stamp: &str) -> Result<PathBuf> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or(Error::Invalid("Invalid vault path."))?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let src_journal = parent.join(format!("{file_name}-journal"));
+    let src_sidecars: Vec<PathBuf> = SIDECARS
+        .iter()
+        .map(|s| parent.join(format!("{file_name}{s}")))
+        .collect();
 
     let mut suffix = 1u32;
-    let (dest, dest_journal) = loop {
+    let (dest, dest_sidecars) = loop {
         let name = if suffix == 1 {
             format!("{file_name}.invalid-{stamp}")
         } else {
             format!("{file_name}.invalid-{stamp}-{suffix}")
         };
         let candidate = parent.join(&name);
-        let candidate_journal = parent.join(format!("{name}-journal"));
-        if !candidate.exists() && !candidate_journal.exists() {
-            break (candidate, candidate_journal);
+        let candidates: Vec<PathBuf> = SIDECARS
+            .iter()
+            .map(|s| parent.join(format!("{name}{s}")))
+            .collect();
+        let mut occupied = path_present(&candidate)?;
+        if !occupied {
+            for c in &candidates {
+                if path_present(c)? {
+                    occupied = true;
+                    break;
+                }
+            }
         }
-        suffix += 1;
+        if !occupied {
+            break (candidate, candidates);
+        }
+        suffix = suffix
+            .checked_add(1)
+            .ok_or(Error::Invalid("Too many set-aside vaults."))?;
     };
 
     std::fs::rename(path, &dest)?;
-    if src_journal.exists() {
-        std::fs::rename(&src_journal, &dest_journal)?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = vec![(path.to_path_buf(), dest.clone())];
+    for (src, dst) in src_sidecars.iter().zip(dest_sidecars.iter()) {
+        if path_present(src)? {
+            if let Err(err) = std::fs::rename(src, dst) {
+                for (orig, target) in moved.into_iter().rev() {
+                    let _ = std::fs::rename(target, orig);
+                }
+                return Err(err.into());
+            }
+            moved.push((src.clone(), dst.clone()));
+        }
     }
     observe::emit(|| Event::VaultSetAside);
     Ok(dest)
@@ -967,10 +1089,67 @@ fn get_meta_logged(
     Ok(value)
 }
 
+/// For records that have a default. Of the wrong type is damaged, so the
+/// default applies: it must not stop the vault opening.
+fn get_optional_meta(conn: &Connection, key: &'static str) -> Result<Option<Vec<u8>>> {
+    match get_meta(conn, key) {
+        Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => Ok(None),
+        other => other,
+    }
+}
+
+/// What [`Vault::set_pending_password`] replaced, still sealed, so that a copy
+/// that failed can put it back.
+#[derive(Debug)]
+pub struct Replaced(Option<Vec<u8>>);
+
+const PENDING_KEY: &str = "generator_pending";
+
+/// The sealed pending record, unless it is too large or of the wrong type to be
+/// genuine: then `Some(None)`, without reading it.
+fn get_sealed_pending(conn: &Connection) -> Result<Option<Option<Vec<u8>>>> {
+    let found: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT CASE WHEN typeof(value) = 'blob' AND length(value) <= ?2 THEN value END
+             FROM meta WHERE key = ?1",
+            params![PENDING_KEY, pending::MAX_SEALED as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    observe::emit(|| Event::DbRead {
+        target: PENDING_KEY,
+        account: None,
+        value: found
+            .as_ref()
+            .and_then(Option::as_deref)
+            .map(Blob::of_stored),
+    });
+    Ok(found)
+}
+
+fn clear_pending(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [PENDING_KEY])?;
+    observe::emit(|| Event::DbWrite {
+        operation: "DELETE",
+        target: PENDING_KEY,
+        account: None,
+        bytes: 0,
+    });
+    Ok(())
+}
+
 fn require_meta<const N: usize>(conn: &Connection, key: &'static str) -> Result<[u8; N]> {
-    get_meta(conn, key)?
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| reject_vault("missing or invalid header", Error::UnsupportedFormat))
+    match get_meta(conn, key) {
+        Ok(Some(v)) => v
+            .try_into()
+            .ok()
+            .ok_or_else(|| reject_vault("missing or invalid header", Error::UnsupportedFormat)),
+        Ok(None) | Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => Err(reject_vault(
+            "missing or invalid header",
+            Error::UnsupportedFormat,
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 fn kdf_bytes(kdf: KdfParams) -> [u8; 12] {
@@ -1119,8 +1298,10 @@ impl Vault {
     /// As [`Vault::create`] with explicit KDF costs, so tests can run quickly.
     pub fn create_with_kdf(path: &Path, master: &[u8], kdf: KdfParams) -> Result<Self> {
         check_master(master)?;
-        if path.exists() {
-            return Err(Error::AlreadyExists);
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(Error::AlreadyExists),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -1147,51 +1328,46 @@ impl Vault {
         )?;
 
         // Built under a temporary name and renamed once complete, so a crash
-        // here can never leave a half-made file that blocks first-run setup.
-        let tmp = path.with_extension("db.creating");
-        let _ = std::fs::remove_file(&tmp);
-        let mut conn = open_connection(&tmp)?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(&format!(
-            "PRAGMA application_id = {APPLICATION_ID};
-             PRAGMA user_version = {SCHEMA_VERSION};
-             CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
-             CREATE TABLE accounts (
-                 id       BLOB PRIMARY KEY,
-                 platform BLOB NOT NULL,
-                 email    BLOB NOT NULL,
-                 username BLOB NOT NULL,
-                 password BLOB NOT NULL,
-                 tags     BLOB NOT NULL,
-                 history  BLOB NOT NULL
-             ) WITHOUT ROWID;
-             CREATE TABLE deleted (
-                 id      BLOB PRIMARY KEY,
-                 history BLOB NOT NULL
-             ) WITHOUT ROWID;
-             CREATE TABLE secrets (
-                 id      BLOB PRIMARY KEY,
-                 name    BLOB NOT NULL,
-                 key     BLOB NOT NULL,
-                 value   BLOB NOT NULL,
-                 tags    BLOB NOT NULL,
-                 history BLOB NOT NULL
-             ) WITHOUT ROWID;
-             CREATE TABLE deleted_secrets (
-                 id      BLOB PRIMARY KEY,
-                 history BLOB NOT NULL
-             ) WITHOUT ROWID;"
-        ))?;
-        put_meta(&tx, "vault_id", &vault_id)?;
-        put_meta(&tx, "salt", &salt)?;
-        put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
-        put_meta(&tx, "wrapped_key", &wrapped_key)?;
-        put_meta(&tx, "key_history", &key_history_ct)?;
-        tx.commit()?;
-        drop(conn);
+        // here can never leave a half-made file that blocks initial setup.
+        let tmp = sidecar_path(path, ".creating");
+        let remove_tmp = |tmp: &Path| {
+            let _ = std::fs::remove_file(tmp);
+            for s in SIDECARS {
+                let _ = std::fs::remove_file(sidecar_path(tmp, s));
+            }
+        };
+        remove_tmp(&tmp);
+        let write_result = (|| -> Result<()> {
+            let mut conn = open_connection(&tmp)?;
+            let tx = conn.transaction()?;
+            tx.execute_batch(&format!(
+                "PRAGMA application_id = {APPLICATION_ID};
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?;
+            for (_, sql) in SCHEMA {
+                tx.execute_batch(sql)?;
+            }
+            put_meta(&tx, "vault_id", &vault_id)?;
+            put_meta(&tx, "salt", &salt)?;
+            put_meta(&tx, "kdf", &kdf_bytes(kdf))?;
+            put_meta(&tx, "wrapped_key", &wrapped_key)?;
+            put_meta(&tx, "key_history", &key_history_ct)?;
+            tx.commit()?;
+            drop(conn);
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            remove_tmp(&tmp);
+            return Err(err);
+        }
         std::fs::rename(&tmp, path)?;
 
         let conn = open_connection(path)?;
+        let key = VaultKey {
+            key,
+            vault_id,
+            wrapped_key: wrapped_key.clone(),
+        };
         let header = UnlockRequest {
             vault_id,
             salt,
@@ -1205,7 +1381,7 @@ impl Vault {
             unlocked: None,
         };
         observe::emit(|| Event::VaultCreated);
-        vault.finish_unlock(VaultKey(key))?;
+        vault.finish_unlock(key)?;
         Ok(vault)
     }
 
@@ -1236,18 +1412,34 @@ impl Vault {
                 Error::UnsupportedFormat,
             ));
         }
+        verify_schema(&conn)?;
+        let wrapped_key: Vec<u8> = conn
+            .query_row(
+                "SELECT CASE WHEN typeof(value) = 'blob' AND length(value) <= ?2 THEN value END
+                 FROM meta WHERE key = ?1",
+                params!["wrapped_key", MAX_WRAPPED_KEY_LEN],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+            .flatten()
+            .ok_or_else(|| {
+                reject_vault("missing or invalid wrapped key", Error::UnsupportedFormat)
+            })?;
+        observe::emit(|| Event::DbRead {
+            target: "wrapped_key",
+            account: None,
+            value: Some(Blob::of_stored(&wrapped_key)),
+        });
         let header = UnlockRequest {
             vault_id: require_meta(&conn, "vault_id")?,
             salt: require_meta(&conn, "salt")?,
             kdf: kdf_from_bytes(require_meta(&conn, "kdf")?)
                 .validate()
                 .map_err(|e| reject_vault("invalid kdf params", e))?,
-            wrapped_key: get_meta(&conn, "wrapped_key")?
-                .ok_or_else(|| reject_vault("missing wrapped key", Error::UnsupportedFormat))?,
+            wrapped_key,
         };
-        verify_schema(&conn)?;
         // Vaults made before these preferences existed have no row: defaults apply.
-        let ui_prefs = get_meta(&conn, "ui_prefs")?
+        let ui_prefs = get_optional_meta(&conn, "ui_prefs")?
             .and_then(|bytes| UiPrefs::decode(&bytes))
             .unwrap_or_default();
         observe::emit(|| Event::VaultOpened { prefs: ui_prefs });
@@ -1275,28 +1467,47 @@ impl Vault {
     }
 
     pub fn finish_unlock(&mut self, key: VaultKey) -> Result<()> {
-        let key = key.0;
+        if key.vault_id != self.header.vault_id || key.wrapped_key != self.header.wrapped_key {
+            return Err(Error::KeyMismatch);
+        }
+        let key = key.key;
         let registry = self.load_tag_registry(&key)?;
         let known_ids: HashSet<TagId> = registry.entries.iter().map(|e| e.id).collect();
-        let accounts = self.load_accounts(&key, &known_ids)?;
-        let secrets = self.load_secrets(&key, &known_ids)?;
+        let (accounts, malformed_accounts) = self.load_accounts(&key, &known_ids)?;
+        let (secrets, malformed_secrets) = self.load_secrets(&key, &known_ids)?;
+        let malformed_rows = malformed_accounts + malformed_secrets;
         // Damaged settings fall back to the defaults, which are the safe ones.
-        let settings = get_meta(&self.conn, "settings")?
+        let settings = get_optional_meta(&self.conn, "settings")?
             .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
             .and_then(|plain| Settings::decode(plain.as_slice()))
+            .unwrap_or_default();
+        let os_lock = get_optional_meta(&self.conn, "os_lock")?
+            .and_then(|blob| open(&key, &self.os_lock_aad(), "os-lock", None, &blob).ok())
+            .is_none_or(|plain| settings::decode_os_lock(plain.as_slice()));
+        let generator = get_optional_meta(&self.conn, "generator")?
+            .and_then(|blob| open(&key, &self.generator_aad(), "generator", None, &blob).ok())
+            .and_then(|plain| GeneratorOptions::decode(plain.as_slice()))
             .unwrap_or_default();
         let tags_sorted = registry.public_tags();
         observe::emit(|| Event::Unlocked {
             accounts: accounts.len(),
             damaged: accounts.iter().filter(|a| a.damaged).count(),
         });
+        if malformed_rows > 0 {
+            observe::emit(|| Event::MalformedRows {
+                count: malformed_rows,
+            });
+        }
         self.unlocked = Some(Unlocked {
             key,
             accounts,
             secrets,
+            malformed_rows,
             registry,
             tags_sorted,
             settings,
+            os_lock,
+            generator,
             cache: None,
             decryptions: 0,
         });
@@ -1324,6 +1535,18 @@ impl Vault {
 
     fn settings_aad(&self) -> Vec<u8> {
         aad(&self.header.vault_id, "settings", &[])
+    }
+
+    fn os_lock_aad(&self) -> Vec<u8> {
+        aad(&self.header.vault_id, "os-lock", &[])
+    }
+
+    fn generator_aad(&self) -> Vec<u8> {
+        aad(&self.header.vault_id, "generator", &[])
+    }
+
+    fn pending_aad(&self) -> Vec<u8> {
+        aad(&self.header.vault_id, "generator-pending", &[])
     }
 
     fn tag_registry_aad(&self) -> Vec<u8> {
@@ -1427,8 +1650,12 @@ impl Vault {
     }
 
     fn load_tag_registry(&self, key: &SecretBuf) -> Result<TagRegistry> {
-        let Some(blob) = get_meta_logged(&self.conn, "tags", "meta.tags")? else {
-            return Ok(TagRegistry::default());
+        let blob = match get_meta_logged(&self.conn, "tags", "meta.tags") {
+            Ok(Some(blob)) => blob,
+            Ok(None) | Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => {
+                return Ok(TagRegistry::default());
+            }
+            Err(e) => return Err(e),
         };
         let Ok(plain) = open(key, &self.tag_registry_aad(), "tag-registry", None, &blob) else {
             return Ok(TagRegistry::default());
@@ -1532,162 +1759,196 @@ impl Vault {
         &self,
         key: &SecretBuf,
         known_tags: &HashSet<TagId>,
-    ) -> Result<Vec<SecretEntry>> {
+    ) -> Result<(Vec<SecretEntry>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, name, key, value, tags FROM secrets")?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, rusqlite::types::Value>(0)?,
+                r.get::<_, rusqlite::types::Value>(1)?,
+                r.get::<_, rusqlite::types::Value>(2)?,
+                r.get::<_, rusqlite::types::Value>(3)?,
+                r.get::<_, rusqlite::types::Value>(4)?,
             ))
         })?;
         let mut secrets = Vec::new();
+        let mut malformed = 0;
         for row in rows {
             let (id, name, secret_key, value, tags) = row?;
-            let Ok(id) = SecretId::try_from(id) else {
+            let Some(id) = value_as_blob(id).and_then(|b| SecretId::try_from(b).ok()) else {
+                malformed += 1;
                 continue;
             };
+            let name = value_as_blob(name);
+            let secret_key = value_as_blob(secret_key);
+            let value = value_as_blob(value);
+            let tags = value_as_blob(tags);
             observe::emit(|| Event::DbRead {
                 target: "secrets.name",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&name)),
+                value: name.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "secrets.key",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&secret_key)),
+                value: secret_key.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "secrets.value",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&value)),
+                value: value.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "secrets.tags",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&tags)),
+                value: tags.as_deref().map(Blob::of_stored),
             });
-            // Decrypt value into a SecretBuf only to read its level; wipe immediately
-            // when the entry is Hidden or Secret.
-            let opened_value = open(
-                key,
-                &self.field_aad("secret.value", &id),
-                "secrets.value",
-                Some(&id),
-                &value,
-            )
-            .and_then(|plain| {
-                let (level, rest) = decode_secret_value(&plain)?;
-                let visible = if level == SecretLevel::Visible {
-                    let text = std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?;
-                    Some(Zeroizing::new(text.to_owned()))
-                } else {
-                    None
-                };
-                Ok((level, visible))
-            });
-            let entry = match (
-                self.open_secret_text(key, "secret.name", "secrets.name", &id, &name),
-                self.open_secret_text(key, "secret.key", "secrets.key", &id, &secret_key),
-                opened_value,
-                self.open_secret_tags(key, &id, &tags, known_tags),
-            ) {
-                (Ok(name), Ok(secret_key), Ok((level, visible_value)), Ok(tags)) => SecretEntry {
-                    id,
-                    name,
-                    key: secret_key,
-                    level,
-                    visible_value,
-                    tags,
-                    damaged: false,
-                },
-                _ => SecretEntry {
-                    id,
-                    name: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
-                    key: Zeroizing::new(String::new()),
-                    level: SecretLevel::Secret,
-                    visible_value: None,
-                    tags: Vec::new(),
-                    damaged: true,
-                },
+            let damaged = || SecretEntry {
+                id,
+                name: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
+                key: Zeroizing::new(String::new()),
+                level: SecretLevel::Secret,
+                visible_value: None,
+                tags: Vec::new(),
+                damaged: true,
+            };
+            let entry = match (name, secret_key, value, tags) {
+                (Some(name), Some(secret_key), Some(value), Some(tags)) => {
+                    // Decrypt value into a SecretBuf only to read its level; wipe immediately
+                    // when the entry is Hidden or Secret.
+                    let opened_value = open(
+                        key,
+                        &self.field_aad("secret.value", &id),
+                        "secrets.value",
+                        Some(&id),
+                        &value,
+                    )
+                    .and_then(|plain| {
+                        let (level, rest) = decode_secret_value(&plain)?;
+                        let visible = if level == SecretLevel::Visible {
+                            let text = std::str::from_utf8(rest).map_err(|_| Error::Corrupt)?;
+                            Some(Zeroizing::new(text.to_owned()))
+                        } else {
+                            None
+                        };
+                        Ok((level, visible))
+                    });
+                    match (
+                        self.open_secret_text(key, "secret.name", "secrets.name", &id, &name),
+                        self.open_secret_text(key, "secret.key", "secrets.key", &id, &secret_key),
+                        opened_value,
+                        self.open_secret_tags(key, &id, &tags, known_tags),
+                    ) {
+                        (Ok(name), Ok(secret_key), Ok((level, visible_value)), Ok(tags)) => {
+                            SecretEntry {
+                                id,
+                                name,
+                                key: secret_key,
+                                level,
+                                visible_value,
+                                tags,
+                                damaged: false,
+                            }
+                        }
+                        _ => damaged(),
+                    }
+                }
+                _ => damaged(),
             };
             secrets.push(entry);
         }
         sort_secrets(&mut secrets);
-        Ok(secrets)
+        Ok((secrets, malformed))
     }
 
-    fn load_accounts(&self, key: &SecretBuf, known_tags: &HashSet<TagId>) -> Result<Vec<Account>> {
+    fn load_accounts(
+        &self,
+        key: &SecretBuf,
+        known_tags: &HashSet<TagId>,
+    ) -> Result<(Vec<Account>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, platform, email, username, tags FROM accounts")?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, rusqlite::types::Value>(0)?,
+                r.get::<_, rusqlite::types::Value>(1)?,
+                r.get::<_, rusqlite::types::Value>(2)?,
+                r.get::<_, rusqlite::types::Value>(3)?,
+                r.get::<_, rusqlite::types::Value>(4)?,
             ))
         })?;
         let mut accounts = Vec::new();
+        let mut malformed = 0;
         for row in rows {
             let (id, platform, email, username, tags) = row?;
-            let Ok(id) = AccountId::try_from(id) else {
+            let Some(id) = value_as_blob(id).and_then(|b| AccountId::try_from(b).ok()) else {
+                malformed += 1;
                 continue;
             };
+            let platform = value_as_blob(platform);
+            let email = value_as_blob(email);
+            let username = value_as_blob(username);
+            let tags = value_as_blob(tags);
             observe::emit(|| Event::DbRead {
                 target: "accounts.platform",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&platform)),
+                value: platform.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "accounts.email",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&email)),
+                value: email.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "accounts.username",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&username)),
+                value: username.as_deref().map(Blob::of_stored),
             });
             observe::emit(|| Event::DbRead {
                 target: "accounts.tags",
                 account: Some(account_ref(&id)),
-                value: Some(Blob::of_stored(&tags)),
+                value: tags.as_deref().map(Blob::of_stored),
             });
+            let damaged = || Account {
+                id,
+                platform: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
+                email: Zeroizing::new(String::new()),
+                username: Zeroizing::new(String::new()),
+                tags: Vec::new(),
+                damaged: true,
+            };
             // One damaged row must not lock the user out of all the others.
-            let account = match (
-                self.open_text(key, "platform", &id, &platform),
-                self.open_text(key, "email", &id, &email),
-                self.open_text(key, "username", &id, &username),
-                self.open_tags(key, &id, &tags, known_tags),
-            ) {
-                (Ok(platform), Ok(email), Ok(username), Ok(tags)) => Account {
-                    id,
-                    platform,
-                    email,
-                    username,
-                    tags,
-                    damaged: false,
+            let account = match (platform, email, username, tags) {
+                (Some(platform), Some(email), Some(username), Some(tags)) => match (
+                    self.open_text(key, "platform", &id, &platform),
+                    self.open_text(key, "email", &id, &email),
+                    self.open_text(key, "username", &id, &username),
+                    self.open_tags(key, &id, &tags, known_tags),
+                ) {
+                    (Ok(platform), Ok(email), Ok(username), Ok(tags)) => Account {
+                        id,
+                        platform,
+                        email,
+                        username,
+                        tags,
+                        damaged: false,
+                    },
+                    _ => damaged(),
                 },
-                _ => Account {
-                    id,
-                    platform: Zeroizing::new(DAMAGED_PLACEHOLDER.to_owned()),
-                    email: Zeroizing::new(String::new()),
-                    username: Zeroizing::new(String::new()),
-                    tags: Vec::new(),
-                    damaged: true,
-                },
+                _ => damaged(),
             };
             accounts.push(account);
         }
         sort_accounts(&mut accounts);
-        Ok(accounts)
+        Ok((accounts, malformed))
+    }
+
+    /// Number of rows skipped during unlock because their id was not a 16-byte BLOB.
+    /// Returns `0` while locked.
+    pub fn malformed_row_count(&self) -> usize {
+        self.unlocked.as_ref().map_or(0, |u| u.malformed_rows)
     }
 
     /// Accounts sorted by platform, email and username, ignoring case.
@@ -1906,6 +2167,20 @@ impl Vault {
     }
 
     pub fn add_account(&mut self, draft: AccountDraft<'_>) -> Result<AccountId> {
+        self.add_account_inner(draft, false)
+    }
+
+    /// [`Self::add_account`], clearing the pending password in the same
+    /// transaction. Only for the edit that the pending password belongs to.
+    pub fn add_account_clearing_pending(&mut self, draft: AccountDraft<'_>) -> Result<AccountId> {
+        self.add_account_inner(draft, true)
+    }
+
+    fn add_account_inner(
+        &mut self,
+        draft: AccountDraft<'_>,
+        clears_pending: bool,
+    ) -> Result<AccountId> {
         let raw_platform = draft.platform.trim();
         let raw_email = draft.email.trim();
         let username = draft.username.trim();
@@ -1982,6 +2257,9 @@ impl Vault {
         });
         if let Some(ref ct) = reg_ct {
             put_meta_logged(&tx, "tags", "meta.tags", ct)?;
+        }
+        if clears_pending {
+            clear_pending(&tx)?;
         }
         tx.commit()?;
 
@@ -2199,6 +2477,27 @@ impl Vault {
         id: &AccountId,
         draft: AccountDraft<'_>,
         rename: Rename,
+    ) -> Result<()> {
+        self.update_account_inner(id, draft, rename, false)
+    }
+
+    /// [`Self::update_account`], clearing the pending password in the same
+    /// transaction. Only for the edit that the pending password belongs to.
+    pub fn update_account_clearing_pending(
+        &mut self,
+        id: &AccountId,
+        draft: AccountDraft<'_>,
+        rename: Rename,
+    ) -> Result<()> {
+        self.update_account_inner(id, draft, rename, true)
+    }
+
+    fn update_account_inner(
+        &mut self,
+        id: &AccountId,
+        draft: AccountDraft<'_>,
+        rename: Rename,
+        clears_pending: bool,
     ) -> Result<()> {
         let raw_platform = draft.platform.trim();
         let raw_email = draft.email.trim();
@@ -2421,6 +2720,9 @@ impl Vault {
         if let Some(ref ct) = reg_ct {
             put_meta_logged(&tx, "tags", "meta.tags", ct)?;
         }
+        if clears_pending {
+            clear_pending(&tx)?;
+        }
         tx.commit()?;
 
         sort_accounts(&mut next_accounts);
@@ -2436,15 +2738,13 @@ impl Vault {
 
     pub fn delete_account(&mut self, id: &AccountId) -> Result<()> {
         let key = &self.state()?.key;
-        let existed = self.account(id).is_some();
-        let tombstone_ct = if existed {
-            let history = self.load_account_history(key, id)?;
-            let delete_rev: [u8; REV_LEN] = crypto::random_bytes()?;
-            let deleted_plain = history.encode_deleted(delete_rev);
-            Some(self.seal_field(key, "deleted", id, &deleted_plain)?)
-        } else {
-            None
-        };
+        if self.account(id).is_none() {
+            return Err(Error::NotFound);
+        }
+        let history = self.load_account_history(key, id)?;
+        let delete_rev: [u8; REV_LEN] = crypto::random_bytes()?;
+        let deleted_plain = history.encode_deleted(delete_rev);
+        let tombstone_ct = self.seal_field(key, "deleted", id, &deleted_plain)?;
 
         let tx = self.conn.transaction()?;
         let removed = tx.execute("DELETE FROM accounts WHERE id = ?1", [&id[..]])?;
@@ -2454,19 +2754,17 @@ impl Vault {
             account: Some(account_ref(id)),
             bytes: 0,
         });
-        if removed > 0
-            && let Some(ref ct) = tombstone_ct
-        {
+        if removed > 0 {
             tx.execute(
                 "INSERT INTO deleted (id, history) VALUES (?1, ?2)
                  ON CONFLICT (id) DO UPDATE SET history = excluded.history",
-                params![&id[..], ct],
+                params![&id[..], tombstone_ct],
             )?;
             observe::emit(|| Event::DbWrite {
                 operation: "INSERT",
                 target: "deleted",
                 account: Some(account_ref(id)),
-                bytes: ct.len(),
+                bytes: tombstone_ct.len(),
             });
         }
         tx.commit()?;
@@ -2715,7 +3013,12 @@ impl Vault {
                 Some(id),
                 &blob,
             )?;
-            let (_, existing_bytes) = decode_secret_value(&plain)?;
+            let (stored_level, existing_bytes) = decode_secret_value(&plain)?;
+            if stored_level == SecretLevel::Secret && draft.level != SecretLevel::Secret {
+                return Err(Error::Invalid(
+                    "Enter a new value when changing away from Secret.",
+                ));
+            }
             let reencoded = encode_secret_value(draft.level, existing_bytes);
             let ct = self.seal_secret_field(
                 key,
@@ -3011,6 +3314,142 @@ impl Vault {
         Ok(())
     }
 
+    /// Whether to lock when the operating system locks or sleeps. It is
+    /// encrypted, so it can't be known while locked.
+    pub fn os_lock(&self) -> Result<bool> {
+        Ok(self.state()?.os_lock)
+    }
+
+    pub fn set_os_lock(&mut self, on: bool) -> Result<()> {
+        let blob = seal(
+            &self.state()?.key,
+            &self.os_lock_aad(),
+            "os-lock",
+            None,
+            &settings::encode_os_lock(on),
+        )?;
+        put_meta(&self.conn, "os_lock", &blob)?;
+        self.state_mut()?.os_lock = on;
+        observe::emit(|| Event::OsLockChanged { on });
+        Ok(())
+    }
+
+    pub fn generator_options(&self) -> Result<GeneratorOptions> {
+        Ok(self.state()?.generator)
+    }
+
+    pub fn set_generator_options(&mut self, options: GeneratorOptions) -> Result<()> {
+        let key = &self.state()?.key;
+        options.validate()?;
+        let blob = seal(
+            key,
+            &self.generator_aad(),
+            "generator",
+            None,
+            &options.encode(),
+        )?;
+        put_meta(&self.conn, "generator", &blob)?;
+        self.state_mut()?.generator = options;
+        observe::emit(|| Event::GeneratorOptionsChanged {
+            length: options.length,
+        });
+        Ok(())
+    }
+
+    /// The copied password that was never saved. Damaged, oversized or unknown
+    /// data is not offered.
+    pub fn pending_password(&self) -> Result<Option<Pending>> {
+        let key = &self.state()?.key;
+        let Some(sealed) = get_sealed_pending(&self.conn)? else {
+            return Ok(None);
+        };
+        let refused = |ciphertext: Blob| {
+            observe::emit(|| Event::AuthenticationFailed {
+                field: "generator-pending",
+                account: None,
+                ciphertext,
+            });
+            Ok(None)
+        };
+        let Some(blob) = sealed else {
+            return refused(Blob::of_stored(&[]));
+        };
+        let Ok(plain) = open(key, &self.pending_aad(), "generator-pending", None, &blob) else {
+            return Ok(None); // open reported it
+        };
+        match Pending::decode(plain.as_slice()) {
+            Some(pending) => Ok(Some(pending)),
+            None => refused(Blob::of_stored(&blob)),
+        }
+    }
+
+    /// Seals `draft` as the one pending password. Do this before the password
+    /// reaches the clipboard.
+    pub fn set_pending_password(&mut self, draft: PendingDraft<'_>) -> Result<Replaced> {
+        let key = &self.state()?.key;
+        let plain = draft.encode()?;
+        let blob = seal(
+            key,
+            &self.pending_aad(),
+            "generator-pending",
+            None,
+            plain.as_slice(),
+        )?;
+        let replaced = Replaced(get_sealed_pending(&self.conn)?.flatten());
+        put_meta(&self.conn, PENDING_KEY, &blob)?;
+        Ok(replaced)
+    }
+
+    /// Puts back what [`Self::set_pending_password`] replaced.
+    pub fn undo_pending_password(&mut self, replaced: Replaced) -> Result<()> {
+        self.state()?;
+        match replaced.0 {
+            Some(blob) => put_meta(&self.conn, PENDING_KEY, &blob),
+            None => clear_pending(&self.conn),
+        }
+    }
+
+    pub fn discard_pending_password(&mut self) -> Result<()> {
+        self.state()?;
+        clear_pending(&self.conn)
+    }
+
+    /// Replaces only the password of the pending password's account, and clears
+    /// it, as one transaction.
+    pub fn save_pending_password(&mut self) -> Result<()> {
+        let pending = self.pending_password()?.ok_or(Error::NotFound)?;
+        let PendingTarget::Existing(id) = pending.target else {
+            return Err(Error::Invalid("This password is for a new account."));
+        };
+        if self.account(&id).is_none() {
+            return Err(Error::NotFound);
+        }
+        let key = &self.state()?.key;
+        let mut history = self.load_account_history(key, &id)?;
+        history.password.bump()?;
+        let password_ct = self.seal_field(key, "password", &id, pending.password.as_slice())?;
+        let history_ct = self.seal_field(key, "history", &id, &history.encode())?;
+
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE accounts SET password = ?2, history = ?3 WHERE id = ?1",
+            params![&id[..], password_ct, history_ct],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound);
+        }
+        observe::emit(|| Event::DbWrite {
+            operation: "UPDATE",
+            target: "accounts",
+            account: Some(account_ref(&id)),
+            bytes: password_ct.len() + history_ct.len(),
+        });
+        clear_pending(&tx)?;
+        tx.commit()?;
+        wipe_cache(self.state_mut()?, "account edited");
+        Ok(())
+    }
+
     /// Re-wraps the vault key under a new master password and updates `key_history`.
     pub fn change_master(&mut self, current: &[u8], new: &[u8]) -> Result<()> {
         self.state()?;
@@ -3060,6 +3499,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pending::MAX_PENDING_FIELD;
     use crate::settings::{CloseAction, ThemeChoice};
 
     const FAST: KdfParams = KdfParams {
@@ -3686,6 +4126,117 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_of_schema_tampering_is_refused() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "trigger",
+                "CREATE TRIGGER t AFTER INSERT ON accounts BEGIN SELECT 1; END",
+            ),
+            ("view", "CREATE VIEW v AS SELECT 1"),
+            ("index", "CREATE INDEX i ON accounts(platform)"),
+            ("extra table", "CREATE TABLE stash(k)"),
+            ("statistics", "ANALYZE"),
+            ("missing table", "DROP TABLE deleted_secrets"),
+            ("renamed table", "ALTER TABLE deleted RENAME TO gone"),
+            (
+                "foreign key",
+                "ALTER TABLE secrets ADD COLUMN x BLOB REFERENCES accounts(id) ON DELETE CASCADE",
+            ),
+            (
+                "generated column",
+                "ALTER TABLE accounts ADD COLUMN g AS (length(password))",
+            ),
+            ("default", "ALTER TABLE accounts ADD COLUMN d DEFAULT 1"),
+            (
+                "check",
+                "ALTER TABLE accounts ADD COLUMN c CHECK(c IS NULL)",
+            ),
+            (
+                "conflict clause",
+                "DROP TABLE deleted; CREATE TABLE deleted (id BLOB PRIMARY KEY, history BLOB NOT NULL ON CONFLICT IGNORE) WITHOUT ROWID",
+            ),
+            (
+                "comment",
+                "DROP TABLE deleted; CREATE TABLE deleted (id BLOB PRIMARY KEY, history BLOB NOT NULL /**/) WITHOUT ROWID",
+            ),
+            (
+                "view in place of a table",
+                "DROP TABLE deleted; CREATE VIEW deleted AS SELECT key AS id, value AS history FROM meta",
+            ),
+            (
+                "virtual table",
+                "DROP TABLE deleted; CREATE VIRTUAL TABLE deleted USING fts5(id, history)",
+            ),
+            (
+                "meta replaced by a view",
+                "ALTER TABLE meta RENAME TO real_meta; CREATE VIEW meta AS SELECT * FROM real_meta",
+            ),
+            (
+                "name that is not UTF-8",
+                "PRAGMA writable_schema = ON; UPDATE sqlite_master SET sql = CAST(x'FFFE' AS TEXT) WHERE name = 'deleted'",
+            ),
+        ];
+        for (what, sql) in cases {
+            let t = TempVault::new();
+            drop(t.create());
+            t.raw().execute_batch(sql).unwrap();
+            assert!(
+                matches!(Vault::open(&t.path), Err(Error::UnsupportedFormat)),
+                "{what} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_version_is_reported_before_its_schema_is_judged() {
+        let t = TempVault::new();
+        drop(t.create());
+        t.raw()
+            .execute_batch("CREATE TABLE future(k); PRAGMA user_version = 3;")
+            .unwrap();
+        assert!(matches!(Vault::open(&t.path), Err(Error::NewerVersion)));
+    }
+
+    #[test]
+    fn a_key_is_accepted_only_by_the_vault_it_came_from() {
+        let (a, b) = (TempVault::new(), TempVault::new());
+        drop(a.create());
+        drop(b.create());
+        let key = Vault::open(&a.path)
+            .unwrap()
+            .unlock_request()
+            .derive(MASTER)
+            .unwrap();
+        let mut other = Vault::open(&b.path).unwrap();
+        assert!(matches!(other.finish_unlock(key), Err(Error::KeyMismatch)));
+        assert!(other.is_locked());
+    }
+
+    #[test]
+    fn a_key_is_refused_by_a_copy_with_another_master_password() {
+        let (original, copy) = (TempVault::new(), TempVault::new());
+        drop(original.create());
+        std::fs::copy(&original.path, &copy.path).unwrap();
+        let mut changed = Vault::open(&copy.path).unwrap();
+        changed.unlock(MASTER).unwrap();
+        changed
+            .change_master(MASTER, b"another master password")
+            .unwrap();
+        changed.lock();
+        // Same vault id and vault key, but the old password must not open it.
+        let key = Vault::open(&original.path)
+            .unwrap()
+            .unlock_request()
+            .derive(MASTER)
+            .unwrap();
+        assert!(matches!(
+            changed.finish_unlock(key),
+            Err(Error::KeyMismatch)
+        ));
+        assert!(changed.is_locked());
+    }
+
+    #[test]
     fn set_aside_moves_journal_and_never_overwrites() {
         let t = TempVault::new();
         std::fs::write(&t.path, b"first").unwrap();
@@ -3825,6 +4376,7 @@ mod tests {
         let prefs = UiPrefs {
             theme: ThemeChoice::Light,
             close_action: CloseAction::Quit,
+            compact: true,
         };
         v.set_ui_prefs(prefs).unwrap();
         drop(v);
@@ -3832,6 +4384,519 @@ mod tests {
         let v = Vault::open(&t.path).unwrap();
         assert!(v.is_locked());
         assert_eq!(v.ui_prefs(), prefs);
+    }
+
+    #[test]
+    fn os_lock_is_on_unless_a_genuine_record_says_off() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert!(v.os_lock().unwrap(), "no record");
+        v.set_os_lock(false).unwrap();
+        assert!(!v.os_lock().unwrap());
+        v.lock();
+        assert!(matches!(v.os_lock(), Err(Error::Locked)));
+        assert!(matches!(v.set_os_lock(true), Err(Error::Locked)));
+        v.unlock(MASTER).unwrap();
+        assert!(!v.os_lock().unwrap(), "kept across a lock");
+        v.change_master(MASTER, b"another master password").unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(b"another master password").unwrap();
+        assert!(!v.os_lock().unwrap(), "kept across a password change");
+        assert_eq!(v.settings().unwrap(), Settings::default());
+
+        let key = SecretBuf::from_slice(v.state().unwrap().key.as_slice());
+        let sealed = |field: &str, plain: &[u8]| {
+            let aad = aad(&v.header.vault_id, field, &[]);
+            crypto::seal(&key, &aad, plain).unwrap()
+        };
+        let other_key = SecretBuf::from_slice(&[7; 32]);
+        let forged = crypto::seal(
+            &other_key,
+            &aad(&v.header.vault_id, "os-lock", &[]),
+            &[1, 0],
+        );
+        let mut flipped = sealed("os-lock", &[1, 0]);
+        *flipped.last_mut().unwrap() ^= 1;
+        let cases = [
+            ("forged with another key", forged.unwrap()),
+            ("moved from another field", sealed("settings", &[1, 0])),
+            ("another format", sealed("os-lock", &[2, 0])),
+            ("an unknown value", sealed("os-lock", &[1, 9])),
+            ("too long", sealed("os-lock", &[1, 0, 0])),
+            ("a flipped bit", flipped),
+            ("empty", Vec::new()),
+            ("plaintext", vec![1, 0]),
+        ];
+        drop(v);
+        for (what, blob) in cases {
+            t.raw()
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'os_lock'",
+                    params![blob],
+                )
+                .unwrap();
+            let mut v = Vault::open(&t.path).unwrap();
+            v.unlock(b"another master password").unwrap();
+            assert!(v.os_lock().unwrap(), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_optional_record_of_the_wrong_type_means_its_default() {
+        for (key, value) in [
+            ("os_lock", "'text'"),
+            ("os_lock", "7"),
+            ("settings", "'text'"),
+            ("ui_prefs", "1.5"),
+        ] {
+            let t = TempVault::new();
+            drop(t.create());
+            t.raw()
+                .execute(
+                    &format!("INSERT OR REPLACE INTO meta (key, value) VALUES ('{key}', {value})"),
+                    [],
+                )
+                .unwrap();
+            let mut v = Vault::open(&t.path).unwrap();
+            v.unlock(MASTER).unwrap();
+            assert!(v.os_lock().unwrap(), "{key} {value}");
+            assert_eq!(v.settings().unwrap(), Settings::default(), "{key} {value}");
+            assert_eq!(v.ui_prefs(), UiPrefs::default(), "{key} {value}");
+        }
+    }
+
+    fn pending_draft(target: PendingTarget, password: &[u8]) -> PendingDraft<'_> {
+        PendingDraft {
+            target,
+            platform: "PendingPlatform",
+            email: "Pending@example.test",
+            username: "PendingUser",
+            password,
+        }
+    }
+
+    fn pending_of(v: &Vault) -> Option<(PendingTarget, Vec<u8>)> {
+        v.pending_password()
+            .unwrap()
+            .map(|p| (p.target, p.password.as_slice().to_vec()))
+    }
+
+    #[test]
+    fn generator_options_round_trip_and_damage_gives_defaults() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(v.generator_options().unwrap(), GeneratorOptions::default());
+        let changed = GeneratorOptions {
+            length: 64,
+            lowercase: false,
+            uppercase: true,
+            digits: false,
+            symbols: true,
+            avoid_lookalikes: true,
+        };
+        v.set_generator_options(changed).unwrap();
+        let none = GeneratorOptions {
+            uppercase: false,
+            symbols: false,
+            ..changed
+        };
+        assert!(matches!(
+            v.set_generator_options(none),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            v.generator_options().unwrap(),
+            changed,
+            "a refusal changes nothing"
+        );
+        v.lock();
+        assert!(matches!(v.generator_options(), Err(Error::Locked)));
+        assert!(matches!(
+            v.set_generator_options(changed),
+            Err(Error::Locked)
+        ));
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.generator_options().unwrap(), changed, "kept");
+
+        let key = SecretBuf::from_slice(v.state().unwrap().key.as_slice());
+        let vault_id = v.header.vault_id;
+        let sealed = |field: &str, plain: &[u8]| {
+            crypto::seal(&key, &aad(&vault_id, field, &[]), plain).unwrap()
+        };
+        let cases = [
+            vec![1, 2, 3],
+            sealed("settings", &[1, 30, 15]),
+            sealed("generator", &[2, 30, 15]),
+            sealed("generator", &[1, 7, 15]),
+            sealed("generator", &[1, 65, 15]),
+            sealed("generator", &[1, 30, 0]),
+            sealed("generator", &[1, 30, 16]),
+            sealed("generator", &[1, 30, 32 | 15]),
+            sealed("generator", &[1, 30]),
+            sealed("generator", &[1, 30, 15, 0]),
+        ];
+        drop(v);
+        for blob in cases {
+            t.raw()
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'generator'",
+                    params![blob],
+                )
+                .unwrap();
+            let mut v = Vault::open(&t.path).unwrap();
+            v.unlock(MASTER).unwrap();
+            assert_eq!(v.generator_options().unwrap(), GeneratorOptions::default());
+        }
+        t.raw()
+            .execute("UPDATE meta SET value = 'text' WHERE key = 'generator'", [])
+            .unwrap();
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.generator_options().unwrap(), GeneratorOptions::default());
+    }
+
+    #[test]
+    fn a_pending_password_survives_lock_reopen_and_password_change() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(pending_of(&v), None);
+        let target = PendingTarget::Existing([9; 16]);
+        let secret = "p\u{e4}ss \u{1f511}".as_bytes();
+        v.set_pending_password(pending_draft(target, secret))
+            .unwrap();
+        let read = v.pending_password().unwrap().unwrap();
+        assert_eq!(read.platform.as_str(), "PendingPlatform");
+        assert_eq!(read.email.as_str(), "Pending@example.test");
+        assert_eq!(read.username.as_str(), "PendingUser");
+        assert_eq!(pending_of(&v), Some((target, secret.to_vec())));
+        let shown = format!("{read:?}");
+        assert!(!shown.contains("Pending@") && !shown.contains("PendingPlatform"));
+        assert!(!shown.contains("p\u{e4}ss"));
+
+        v.lock();
+        assert!(matches!(v.pending_password(), Err(Error::Locked)));
+        assert!(matches!(
+            v.set_pending_password(pending_draft(target, b"x")),
+            Err(Error::Locked)
+        ));
+        assert!(matches!(v.discard_pending_password(), Err(Error::Locked)));
+        drop(v);
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        v.change_master(MASTER, b"a newer master password").unwrap();
+        drop(v);
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(b"a newer master password").unwrap();
+        assert_eq!(pending_of(&v), Some((target, secret.to_vec())));
+
+        // Empty details are normal: Copy new can come before typing the platform.
+        let bare = PendingDraft {
+            target: PendingTarget::New,
+            platform: "",
+            email: "",
+            username: "",
+            password: b"bare",
+        };
+        v.set_pending_password(bare).unwrap();
+        assert_eq!(pending_of(&v), Some((PendingTarget::New, b"bare".to_vec())));
+        v.discard_pending_password().unwrap();
+        assert_eq!(pending_of(&v), None);
+    }
+
+    #[test]
+    fn replacing_a_pending_password_can_be_undone() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let first = v
+            .set_pending_password(pending_draft(PendingTarget::New, b"first"))
+            .unwrap();
+        let second = v
+            .set_pending_password(pending_draft(PendingTarget::New, b"second"))
+            .unwrap();
+        v.undo_pending_password(second).unwrap();
+        assert_eq!(
+            pending_of(&v),
+            Some((PendingTarget::New, b"first".to_vec()))
+        );
+        v.undo_pending_password(first).unwrap();
+        assert_eq!(pending_of(&v), None);
+    }
+
+    #[test]
+    fn pending_fields_are_bounded_both_ways() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let most = vec![b'x'; MAX_PENDING_FIELD];
+        let over = vec![b'x'; MAX_PENDING_FIELD + 1];
+        v.set_pending_password(pending_draft(PendingTarget::New, &most))
+            .unwrap();
+        assert!(matches!(
+            v.set_pending_password(pending_draft(PendingTarget::New, &over)),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            v.set_pending_password(pending_draft(PendingTarget::New, b"")),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            pending_of(&v),
+            Some((PendingTarget::New, most)),
+            "a refusal keeps the last"
+        );
+    }
+
+    #[test]
+    fn damaged_or_oversized_pending_data_is_not_offered() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.set_pending_password(pending_draft(PendingTarget::New, b"real"))
+            .unwrap();
+        let key = SecretBuf::from_slice(v.state().unwrap().key.as_slice());
+        let vault_id = v.header.vault_id;
+        let seal_as = |field: &str, plain: &[u8]| {
+            crypto::seal(&key, &aad(&vault_id, field, &[]), plain).unwrap()
+        };
+        let plain = |head: &[u8], fields: [&[u8]; 4]| {
+            let mut out = head.to_vec();
+            for field in fields {
+                out.extend((field.len() as u32).to_le_bytes());
+                out.extend(field);
+            }
+            out
+        };
+        let new = [&[1u8, 0][..], &[0; 16]].concat();
+        let existing = [&[1u8, 1][..], &[4; 16]].concat();
+        let good = plain(&new, [b"p", b"e", b"u", b"pw"]);
+        let check = |blob: Vec<u8>| {
+            v.conn
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'generator_pending'",
+                    params![blob],
+                )
+                .unwrap();
+            pending_of(&v).is_some()
+        };
+        assert!(
+            check(seal_as("generator-pending", &good)),
+            "the test's own encoding"
+        );
+        assert!(check(seal_as(
+            "generator-pending",
+            &plain(&existing, [b"", b"", b"", b"pw"])
+        )));
+
+        let mut huge_length = good.clone();
+        huge_length[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut flipped = seal_as("generator-pending", &good);
+        *flipped.last_mut().unwrap() ^= 1;
+        let long = vec![b'x'; MAX_PENDING_FIELD + 1];
+        let bad = [
+            ("plaintext", good.clone()),
+            ("empty", Vec::new()),
+            ("flipped", flipped),
+            ("another field", seal_as("generator", &good)),
+            (
+                "format",
+                seal_as("generator-pending", &[&[2u8][..], &good[1..]].concat()),
+            ),
+            (
+                "kind",
+                seal_as("generator-pending", &[&[1u8, 2][..], &good[2..]].concat()),
+            ),
+            (
+                "new with an id",
+                seal_as(
+                    "generator-pending",
+                    &[&[1u8, 0, 7][..], &good[3..]].concat(),
+                ),
+            ),
+            (
+                "truncated",
+                seal_as("generator-pending", &good[..good.len() - 1]),
+            ),
+            (
+                "trailing",
+                seal_as("generator-pending", &[&good[..], &[0]].concat()),
+            ),
+            ("head only", seal_as("generator-pending", &new)),
+            ("short", seal_as("generator-pending", &[1])),
+            ("huge length", seal_as("generator-pending", &huge_length)),
+            (
+                "no password",
+                seal_as("generator-pending", &plain(&new, [b"p", b"", b"", b""])),
+            ),
+            (
+                "platform not UTF-8",
+                seal_as(
+                    "generator-pending",
+                    &plain(&new, [&[0xff], b"", b"", b"pw"]),
+                ),
+            ),
+            (
+                "password not UTF-8",
+                seal_as("generator-pending", &plain(&new, [b"", b"", b"", &[0xff]])),
+            ),
+            (
+                "long field",
+                seal_as("generator-pending", &plain(&new, [&long, b"", b"", b"pw"])),
+            ),
+            ("enormous", vec![0; 5 * 1024 * 1024]),
+        ];
+        for (what, blob) in bad {
+            assert!(!check(blob), "{what}");
+        }
+        v.conn
+            .execute(
+                "UPDATE meta SET value = 'text' WHERE key = 'generator_pending'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(pending_of(&v), None, "wrong column type");
+        v.lock();
+        v.unlock(MASTER).expect("damage never blocks unlocking");
+        v.set_pending_password(pending_draft(PendingTarget::New, b"usable again"))
+            .unwrap();
+        assert!(pending_of(&v).is_some());
+    }
+
+    #[test]
+    fn saving_clears_pending_only_when_asked() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        v.set_pending_password(pending_draft(PendingTarget::New, b"waiting"))
+            .unwrap();
+        let id = v
+            .add_account(draft("One", "", "u", Some(b"pw"), &[]))
+            .unwrap();
+        v.update_account(&id, draft("One", "", "w", None, &[]), Rename::default())
+            .unwrap();
+        assert!(pending_of(&v).is_some(), "an ordinary save leaves it");
+
+        v.update_account_clearing_pending(&id, draft("One", "", "x", None, &[]), Rename::default())
+            .unwrap();
+        assert_eq!(pending_of(&v), None);
+        v.set_pending_password(pending_draft(PendingTarget::New, b"waiting"))
+            .unwrap();
+        v.add_account_clearing_pending(draft("Two", "", "u", Some(b"pw"), &[]))
+            .unwrap();
+        assert_eq!(pending_of(&v), None);
+    }
+
+    /// PW-15: makes clearing fail, and then the save must not have happened.
+    #[test]
+    fn saving_and_clearing_pending_are_one_transaction() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let id = v
+            .add_account(draft("One", "", "u", Some(b"old"), &[]))
+            .unwrap();
+        let target = PendingTarget::Existing(id);
+        v.set_pending_password(pending_draft(target, b"copied"))
+            .unwrap();
+        v.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER keep BEFORE DELETE ON main.meta
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            )
+            .unwrap();
+
+        assert!(
+            v.add_account_clearing_pending(draft("Two", "", "u", Some(b"pw"), &[]))
+                .is_err()
+        );
+        assert_eq!(v.accounts().len(), 1);
+        assert!(
+            v.update_account_clearing_pending(
+                &id,
+                draft("Renamed", "", "u", Some(b"new"), &[]),
+                Rename::default()
+            )
+            .is_err()
+        );
+        assert_eq!(v.account(&id).unwrap().platform.as_str(), "One");
+        assert!(v.save_pending_password().is_err());
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old");
+        assert!(pending_of(&v).is_some());
+        drop(v);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.accounts().len(), 1, "nor on disk");
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old");
+        assert_eq!(pending_of(&v), Some((target, b"copied".to_vec())));
+    }
+
+    #[test]
+    fn saving_pending_replaces_only_that_password() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let id = v
+            .add_account(draft("Site", "a@b.test", "user", Some(b"old"), &["tag"]))
+            .unwrap();
+        let other = v
+            .add_account(draft("Other", "", "o", Some(b"untouched"), &[]))
+            .unwrap();
+        let before = v.account(&id).unwrap().clone();
+        let history = read_account_history(&v, &id);
+        assert_eq!(password_of(&mut v, &id, 0).unwrap(), b"old", "now cached");
+
+        v.set_pending_password(pending_draft(PendingTarget::Existing(id), b"new"))
+            .unwrap();
+        v.save_pending_password().unwrap();
+        assert_eq!(
+            password_of(&mut v, &id, 1).unwrap(),
+            b"new",
+            "not the cached one"
+        );
+        assert_eq!(password_of(&mut v, &other, 2).unwrap(), b"untouched");
+        let after = v.account(&id).unwrap();
+        assert_eq!(after.platform, before.platform, "not the sealed platform");
+        assert_eq!(after.email, before.email);
+        assert_eq!(after.username, before.username);
+        assert_eq!(after.tags, before.tags);
+        let now = read_account_history(&v, &id);
+        assert_ne!(now.password.current, history.password.current);
+        assert_eq!(now.platform.current, history.platform.current);
+        assert_eq!(pending_of(&v), None);
+
+        assert!(v.save_pending_password().is_err(), "nothing pending");
+        v.set_pending_password(pending_draft(PendingTarget::New, b"n"))
+            .unwrap();
+        assert!(
+            v.save_pending_password().is_err(),
+            "no account to save it to"
+        );
+        v.set_pending_password(pending_draft(PendingTarget::Existing([3; 16]), b"n"))
+            .unwrap();
+        assert!(matches!(v.save_pending_password(), Err(Error::NotFound)));
+        assert!(pending_of(&v).is_some());
+    }
+
+    #[test]
+    fn generated_and_pending_values_never_reach_the_file_in_the_clear() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let made = GeneratorOptions::default().generate().unwrap();
+        v.set_pending_password(pending_draft(PendingTarget::New, made.as_slice()))
+            .unwrap();
+        let read = || std::fs::read(&t.path).unwrap();
+        let absent = |bytes: &[u8]| {
+            for needle in [
+                made.as_slice(),
+                b"PendingPlatform",
+                b"Pending@example.test",
+                b"PendingUser",
+            ] {
+                assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+            }
+        };
+        absent(&read());
+        v.add_account_clearing_pending(draft("Saved", "", "u", Some(made.as_slice()), &[]))
+            .unwrap();
+        drop(v);
+        absent(&read());
     }
 
     #[test]
@@ -4360,5 +5425,262 @@ mod tests {
         // lock clears secrets from memory.
         v.lock();
         assert!(v.secrets().is_empty());
+    }
+
+    #[test]
+    fn non_blob_columns_in_accounts_secrets_and_tags_do_not_block_unlock() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let good_acct = v
+            .add_account(draft("good", "a@b.com", "", Some(b"pw-good"), &["tag"]))
+            .unwrap();
+        let bad_acct = v
+            .add_account(draft("bad", "b@b.com", "", Some(b"pw-bad"), &[]))
+            .unwrap();
+        let good_sec = v
+            .add_secret(SecretDraft {
+                name: "GoodSec",
+                key: "GOOD",
+                value: Some(b"val-good"),
+                level: SecretLevel::Visible,
+                tags: &["tag"],
+            })
+            .unwrap();
+        let bad_sec = v
+            .add_secret(SecretDraft {
+                name: "BadSec",
+                key: "BAD",
+                value: Some(b"val-bad"),
+                level: SecretLevel::Hidden,
+                tags: &[],
+            })
+            .unwrap();
+        drop(v);
+
+        let raw = t.raw();
+        raw.execute(
+            "UPDATE accounts SET platform = 'not-a-blob' WHERE id = ?1",
+            [&bad_acct[..]],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history)
+             VALUES ('non-blob-id', x'00', x'00', x'00', x'00', x'00', x'00')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE secrets SET value = 42 WHERE id = ?1",
+            [&bad_sec[..]],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history)
+             VALUES (123, x'00', x'00', x'00', x'00', x'00')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE meta SET value = 'not-a-blob' WHERE key = 'tags'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(MASTER).unwrap();
+        assert!(v.tags().is_empty());
+        assert_eq!(v.accounts().len(), 2);
+        assert!(!v.account(&good_acct).unwrap().damaged);
+        assert!(v.account(&good_acct).unwrap().tags.is_empty());
+        assert!(v.account(&bad_acct).unwrap().damaged);
+        assert_eq!(v.secrets().len(), 2);
+        assert!(!v.secret(&good_sec).unwrap().damaged);
+        assert!(v.secret(&bad_sec).unwrap().damaged);
+    }
+
+    #[test]
+    fn non_blob_and_oversized_header_meta_are_unsupported_format() {
+        // Non-BLOB vault_id.
+        let t1 = TempVault::new();
+        drop(t1.create());
+        t1.raw()
+            .execute("UPDATE meta SET value = 'bad' WHERE key = 'vault_id'", [])
+            .unwrap();
+        assert!(matches!(
+            Vault::open(&t1.path),
+            Err(Error::UnsupportedFormat)
+        ));
+
+        // Non-BLOB wrapped_key.
+        let t2 = TempVault::new();
+        drop(t2.create());
+        t2.raw()
+            .execute("UPDATE meta SET value = 99 WHERE key = 'wrapped_key'", [])
+            .unwrap();
+        assert!(matches!(
+            Vault::open(&t2.path),
+            Err(Error::UnsupportedFormat)
+        ));
+
+        // Oversized wrapped_key (> 1024 bytes).
+        let t3 = TempVault::new();
+        drop(t3.create());
+        let big = vec![0u8; MAX_WRAPPED_KEY_LEN as usize + 1];
+        t3.raw()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'wrapped_key'",
+                params![big],
+            )
+            .unwrap();
+        assert!(matches!(
+            Vault::open(&t3.path),
+            Err(Error::UnsupportedFormat)
+        ));
+    }
+
+    #[test]
+    fn tag_registry_decode_rejects_huge_deleted_count_without_allocating() {
+        let mut bytes = Vec::new();
+        bytes.push(TAG_REGISTRY_FORMAT);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 entries
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // huge deleted_count
+        assert!(TagRegistry::decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn set_aside_moves_wal_and_shm_sidecars() {
+        let t = TempVault::new();
+        std::fs::write(&t.path, b"db").unwrap();
+        let wal = t.dir.join("vault.db-wal");
+        let shm = t.dir.join("vault.db-shm");
+        std::fs::write(&wal, b"wal").unwrap();
+        std::fs::write(&shm, b"shm").unwrap();
+
+        let dest = set_aside(&t.path, "20261228-010203").unwrap();
+        assert!(!t.path.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"db");
+        assert_eq!(std::fs::read(sidecar_path(&dest, "-wal")).unwrap(), b"wal");
+        assert_eq!(std::fs::read(sidecar_path(&dest, "-shm")).unwrap(), b"shm");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_aside_and_create_do_not_overwrite_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let t = TempVault::new();
+        let dangling = t.dir.join("vault.db.invalid-20261228-010203");
+        symlink(t.dir.join("missing-target"), &dangling).unwrap();
+        std::fs::write(&t.path, b"db").unwrap();
+
+        let dest = set_aside(&t.path, "20261228-010203").unwrap();
+        assert_eq!(
+            dest.file_name().unwrap().to_str().unwrap(),
+            "vault.db.invalid-20261228-010203-2"
+        );
+        assert!(std::fs::symlink_metadata(&dangling).is_ok());
+
+        let t2 = TempVault::new();
+        symlink(t2.dir.join("missing-target"), &t2.path).unwrap();
+        assert!(matches!(
+            Vault::create_with_kdf(&t2.path, MASTER, FAST),
+            Err(Error::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn create_with_kdf_cleans_stale_tmp_journal() {
+        let t = TempVault::new();
+        let tmp = sidecar_path(&t.path, ".creating");
+        let tmp_journal = sidecar_path(&tmp, "-journal");
+        std::fs::write(&tmp, b"stale-tmp").unwrap();
+        std::fs::write(&tmp_journal, b"stale-journal").unwrap();
+
+        let _v = Vault::create_with_kdf(&t.path, MASTER, FAST).unwrap();
+        assert!(!tmp.exists());
+        assert!(!tmp_journal.exists());
+    }
+
+    #[test]
+    fn delete_account_returns_not_found_for_unknown_id() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        let unknown: AccountId = [0xAB; 16];
+        assert!(matches!(v.delete_account(&unknown), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn malformed_row_ids_are_counted_and_reported_without_blocking_valid_rows() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<Event>>>);
+        impl observe::Sink for Capture {
+            fn record(&self, event: &Event) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let capture = Capture::default();
+        let installed = observe::install(Box::new(capture.clone()));
+
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert_eq!(v.malformed_row_count(), 0);
+        let acc_id = v
+            .add_account(AccountDraft {
+                platform: "example.com",
+                email: "a@example.com",
+                username: "alice",
+                password: Some(b"pw"),
+                tags: &[],
+            })
+            .unwrap();
+        let sec_id = v
+            .add_secret(SecretDraft {
+                name: "Token",
+                key: "api",
+                value: Some(b"secret"),
+                level: SecretLevel::Secret,
+                tags: &[],
+            })
+            .unwrap();
+        drop(v);
+
+        let conn = Connection::open(&t.path).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history) VALUES (X'010203', X'', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, platform, email, username, password, tags, history) VALUES ('not-a-blob', X'', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO secrets (id, name, key, value, tags, history) VALUES (X'0405', X'', X'', X'', X'', X'')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        assert_eq!(v.malformed_row_count(), 0);
+        v.unlock(MASTER).unwrap();
+        assert_eq!(v.malformed_row_count(), 3);
+        assert_eq!(v.accounts().len(), 1);
+        assert_eq!(v.accounts()[0].id, acc_id);
+        assert_eq!(v.secrets().len(), 1);
+        assert_eq!(v.secrets()[0].id, sec_id);
+        if installed {
+            let events = capture.0.lock().unwrap();
+            assert!(events.contains(&Event::MalformedRows { count: 3 }));
+        }
+        v.lock();
+        assert_eq!(v.malformed_row_count(), 0);
     }
 }

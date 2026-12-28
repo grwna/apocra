@@ -16,6 +16,8 @@ pub enum SettingsSection {
     General,
     Security,
     Appearance,
+    /// Profiles mode only.
+    Profile,
 }
 
 impl SettingsSection {
@@ -24,6 +26,7 @@ impl SettingsSection {
             SettingsSection::General => "general",
             SettingsSection::Security => "security",
             SettingsSection::Appearance => "appearance",
+            SettingsSection::Profile => "profile",
         }
     }
 
@@ -32,6 +35,7 @@ impl SettingsSection {
             SettingsSection::General => "General",
             SettingsSection::Security => "Security",
             SettingsSection::Appearance => "Appearance",
+            SettingsSection::Profile => "Profile",
         }
     }
 }
@@ -40,6 +44,12 @@ impl SettingsSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Setup,
+    /// `replacing` is Start fresh on an invalid profile.
+    AddProfile {
+        replacing: bool,
+    },
+    RemoveProfile,
+    DeleteProfile,
     Unlock,
     List,
     /// `None` is a new account.
@@ -47,6 +57,9 @@ pub enum Page {
     /// `None` is a new secret entry.
     EditSecret(Option<SecretId>),
     Tags,
+    /// After unlock, while a copied new password is unsaved. Left only by Save
+    /// or Discard.
+    PendingPassword,
     Settings(SettingsSection),
     Import,
     ChangeMaster,
@@ -70,6 +83,10 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Setup => "setup",
+            Page::AddProfile { replacing: false } => "add profile",
+            Page::AddProfile { replacing: true } => "replace invalid profile",
+            Page::RemoveProfile => "remove profile",
+            Page::DeleteProfile => "delete profile",
             Page::Unlock => "unlock",
             Page::List => "account list",
             Page::Edit(None) => "new account",
@@ -77,10 +94,12 @@ impl Page {
             Page::EditSecret(None) => "new secret",
             Page::EditSecret(Some(_)) => "edit secret",
             Page::Tags => "tags",
+            Page::PendingPassword => "unsaved password",
             Page::Settings(section) => match section {
                 SettingsSection::General => "settings (general)",
                 SettingsSection::Security => "settings (security)",
                 SettingsSection::Appearance => "settings (appearance)",
+                SettingsSection::Profile => "settings (profile)",
             },
             Page::Import => "import",
             Page::ChangeMaster => "change master password",
@@ -93,11 +112,18 @@ impl Page {
     pub fn ok_button_label(self) -> &'static str {
         match self {
             Page::Setup => "Create vault",
+            Page::AddProfile { .. } => "Create profile",
+            Page::RemoveProfile => "Remove profile",
+            Page::DeleteProfile => "Delete profile",
             Page::Unlock => "Unlock",
             Page::Edit(_) | Page::EditSecret(_) => "Save",
             Page::Import => "Import",
             Page::ChangeMaster => "Change password",
-            Page::List | Page::Tags | Page::Settings(_) | Page::Invalid { .. } => "Enter",
+            Page::List
+            | Page::Tags
+            | Page::PendingPassword
+            | Page::Settings(_)
+            | Page::Invalid { .. } => "Enter",
         }
     }
 
@@ -109,6 +135,13 @@ impl Page {
             }
             Page::Import => BackAction::Goto(Page::Settings(SettingsSection::General)),
             Page::ChangeMaster => BackAction::Goto(Page::Settings(SettingsSection::Security)),
+            Page::AddProfile { replacing: true } => {
+                BackAction::Goto(Page::Invalid { newer: false })
+            }
+            Page::AddProfile { replacing: false } | Page::RemoveProfile => {
+                BackAction::Goto(Page::Unlock)
+            }
+            Page::DeleteProfile => BackAction::Goto(Page::Settings(SettingsSection::Profile)),
             _ if is_popup => BackAction::HidePopup,
             Page::List if has_search => BackAction::ClearSearch,
             _ => BackAction::None,

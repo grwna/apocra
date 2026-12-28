@@ -1,0 +1,18 @@
+# End-to-end checks that fail because of Wine, not the app. Each line
+# is matched as plain text inside the check's name. Add one only after showing
+# that Wine is the cause (a build known to be good, such as v0.1.0, fails the
+# same way, or a program with nothing else in it does), and say why.
+
+# Wine lets another process read an ES_PASSWORD field.
+other processes cannot read a masked field
+# Wine repaints more often when the scroll bar moves.
+scroll bar steps paint one clean image each
+# Wine's console prints escape codes, which also shifts the columns.
+escape codes render instead of printing
+the column header lines up with the rows
+# Wine ends the process as soon as its console window closes.
+with the clipboard cleared, not left holding the password
+and the log records the shutdown
+# Wine's WTSUnRegisterSessionNotification is a stub that returns FALSE.
+# Shown with a program that only registers and unregisters.
+settings: Windows accepts unregistering them

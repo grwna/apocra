@@ -8,6 +8,8 @@ use apocra::observe::{self, Event, Sink};
 use apocra::{AccountDraft, Rename, SecretDraft, SecretLevel, Settings, Vault};
 use std::sync::{Arc, Mutex};
 
+const PROFILE_NAME: &str = "CANARY-profile-name";
+const PROFILE_RENAMED: &str = "CANARY-profile-renamed";
 const MASTER: &str = "CANARY-master-password";
 const NEW_MASTER: &str = "CANARY-second-master";
 const PLATFORM: &str = "CANARY-platform";
@@ -24,6 +26,11 @@ const SECRET_NAME: &str = "CANARY-secret-name";
 const SECRET_KEY: &str = "CANARY-secret-key";
 const SECRET_VALUE: &str = "CANARY-secret-value";
 const SECRET_NEW_VALUE: &str = "CANARY-secret-new-value";
+
+const PENDING_PLATFORM: &str = "CANARY-pending-platform";
+const PENDING_EMAIL: &str = "CANARY-pending-email@example.com";
+const PENDING_USERNAME: &str = "CANARY-pending-username";
+const PENDING_PASSWORD: &str = "CANARY-pending-password";
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<Event>>>);
@@ -133,7 +140,59 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     );
     vault.delete_secret(&sec_id).unwrap();
 
+    vault.set_os_lock(false).unwrap();
+    let mut prefs = vault.ui_prefs();
+    prefs.compact = true;
+    vault.set_ui_prefs(prefs).unwrap();
+    observe::emit(|| Event::OsLock {
+        cause: "session lock",
+        result: "locking",
+    });
+    observe::emit(|| Event::StartupEntry { state: "on" });
+
+    // The generator: a made value and a sealed one, and neither shows.
+    vault
+        .set_generator_options(apocra::GeneratorOptions {
+            length: 33,
+            ..Default::default()
+        })
+        .unwrap();
+    let made = vault.generator_options().unwrap().generate().unwrap();
+    vault
+        .set_pending_password(apocra::PendingDraft {
+            target: apocra::PendingTarget::New,
+            platform: PENDING_PLATFORM,
+            email: PENDING_EMAIL,
+            username: PENDING_USERNAME,
+            password: PENDING_PASSWORD.as_bytes(),
+        })
+        .unwrap();
+    let pending = vault.pending_password().unwrap().unwrap();
+    assert_eq!(pending.password.as_slice(), PENDING_PASSWORD.as_bytes());
+    assert!(!format!("{pending:?}").contains("CANARY"));
+    vault
+        .add_account_clearing_pending(AccountDraft {
+            platform: PENDING_PLATFORM,
+            email: PENDING_EMAIL,
+            username: PENDING_USERNAME,
+            password: Some(made.as_slice()),
+            tags: &[],
+        })
+        .unwrap();
+
     drop(vault);
+
+    // Every profile event: only random ids may appear.
+    let store = apocra::Profiles::new(dir.join("data"));
+    let (first, unlocked) = store.create(PROFILE_NAME, MASTER.as_bytes(), None).unwrap();
+    drop(unlocked);
+    store.report_selected(first.id);
+    store.rename(first.id, PROFILE_RENAMED).unwrap();
+    store.remove_aside(first.id, "20260101-000000").unwrap();
+    let stray = dir.join("data").join("vault.db");
+    std::fs::copy(&path, &stray).unwrap();
+    let adopted = store.adopt_single_vault().unwrap().unwrap();
+    store.delete(adopted.id).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     let events = capture.0.lock().unwrap().clone();
@@ -141,6 +200,8 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
 
     // No secret, in the clear or as hex, in either rendering of any event.
     for secret in [
+        PROFILE_NAME,
+        PROFILE_RENAMED,
         MASTER,
         NEW_MASTER,
         PLATFORM,
@@ -158,6 +219,10 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         SECRET_KEY,
         SECRET_VALUE,
         SECRET_NEW_VALUE,
+        PENDING_PLATFORM,
+        PENDING_EMAIL,
+        PENDING_USERNAME,
+        PENDING_PASSWORD,
     ] {
         assert!(!text.contains(secret), "{secret} leaked into the log");
         assert!(
@@ -166,6 +231,18 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         );
     }
     assert!(!text.contains("CANARY"), "a canary leaked into the log");
+
+    let made_text = std::str::from_utf8(made.as_slice()).unwrap();
+    assert!(!text.contains(made_text), "a generated password leaked");
+    assert!(!text.contains(&hex(made.as_slice())), "and as hex");
+    for line in [
+        "password generated: 33 characters",
+        "generator options saved: length 33",
+        "encrypted generator-pending",
+        "DELETE generator_pending",
+    ] {
+        assert!(text.contains(line), "missing from the log: {line}");
+    }
 
     let count = |matches: fn(&Event) -> bool| events.iter().filter(|e| matches(e)).count();
     let decrypted_password = |e: &Event| {
@@ -201,8 +278,28 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         }
     ));
 
+    for line in [
+        "setting saved: lock when the system locks or sleeps off",
+        "rows compact",
+        "session lock: locking",
+        "start with Windows: on",
+        "encrypted os-lock",
+    ] {
+        assert!(text.contains(line), "missing from the log: {line}");
+    }
+
     // The rest of the lifecycle is there too.
-    assert_eq!(count(|e| matches!(e, Event::VaultCreated)), 1);
+    assert_eq!(count(|e| matches!(e, Event::VaultCreated)), 2);
+    for happened in [
+        count(|e| matches!(e, Event::ProfileSelected { .. })),
+        count(|e| matches!(e, Event::ProfileCreated { .. })),
+        count(|e| matches!(e, Event::ProfileRenamed { .. })),
+        count(|e| matches!(e, Event::ProfileRemoved { .. })),
+        count(|e| matches!(e, Event::ProfileAdopted { .. })),
+        count(|e| matches!(e, Event::ProfileDeleted { .. })),
+    ] {
+        assert_eq!(happened, 1);
+    }
     assert_eq!(count(|e| matches!(e, Event::UnlockRejected)), 1);
     assert_eq!(count(|e| matches!(e, Event::Locked { .. })), 1);
     assert_eq!(count(|e| matches!(e, Event::MasterPasswordChanged)), 1);
@@ -215,7 +312,8 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
                 ..
             }
         )),
-        2
+        3,
+        "typed, imported, and saved from Copy new"
     );
     assert_eq!(
         count(|e| matches!(

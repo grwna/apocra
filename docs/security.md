@@ -6,9 +6,11 @@
 |---|---|
 | Vault file stolen or copied | Everything sensitive is encrypted; guessing the master password costs Argon2id each try |
 | File edited by someone else | Ciphertext tampering, or moving a ciphertext to another row, field or vault, is detected |
-| Someone at an unattended, unlocked machine | Auto-lock; saved passwords and **Secret**-level entries cannot be displayed; changing away from **Secret** requires typing a new value; shown **Hidden** entries re-mask after 30 s or when hidden/scrolled/locked |
+| Someone at an unattended, unlocked machine | Auto-lock; lock on session lock, suspend and resume (on unless turned off); saved passwords and **Secret**-level entries cannot be displayed; changing away from **Secret** requires typing a new value; shown **Hidden** entries re-mask after 30 s or when hidden/scrolled/locked |
 | Password lingering after use | Short plaintext cache, clipboard auto-clear, history and cloud-sync exclusion |
 | Secrets leaking through debug output | The event type has nowhere to put them |
+| Other people sharing the Windows login, casually | A profile each, with its own vault, key and master password. One is unlocked at a time |
+| A vault file whose schema was edited | `open` accepts only the exact table definitions, so no trigger, view or constraint of someone else's can run |
 
 Explicitly **not** defended (see also the README's Limits section):
 
@@ -19,6 +21,10 @@ Explicitly **not** defended (see also the README's Limits section):
   detected.
 - Guaranteed memory erasure. Wiping is best effort.
 - A forgotten master password. There is no recovery path, by design.
+- A hostile user of the same Windows login: they can copy, delete or tamper with
+  every profile's files, or log keys. Profiles give privacy from casual access
+  only.
+- A schema changed while the file is already open: it is checked at open.
 
 ## Cryptography
 
@@ -45,12 +51,68 @@ Changing the master password does **not** rotate the vault key. Someone who hold
 an old copy of the file and the old password can still open that copy, and the key
 inside it also opens current data.
 
+## Profiles on a shared login
+
+- The picker shows every profile's name before unlocking, so names and their
+  number are visible. The name is stored unencrypted beside the vault.
+- Anyone at the lock screen can remove any profile by typing its name. That only
+  moves the folder to `removed\`; restoring it is by hand.
+- Delete needs that profile's master password and a confirmation. It does not
+  guarantee erasure from the disk.
+- Switching needs a lock first, which wipes the previous profile. Locking also
+  closes open confirmations and menus, which show names, and voids the answer of
+  any dialog opened before it.
+- Unlock keys are bound to the vault and wrapped key they came from, and results
+  from before a lock or switch are dropped.
+- Hiding either window wipes a typed, unsubmitted master password: the next
+  person could otherwise press Enter on it.
+- Running `--vault` on a profile's file while the app is open lets two processes
+  use that file.
+
 ## What is visible without the password
 
 The number of accounts and deleted accounts, ciphertext lengths (which can hint
 at field lengths and shared values by equal length), the tag registry's total
-size, random ids, the KDF costs and salt, and the theme and close-button
-preferences. Account tag counts are hidden by fixed 161-byte padding.
+size, random ids, the KDF costs and salt, the theme, close-button and compact-row
+preferences, and whether the lock setting was ever changed (its row exists; its
+value is encrypted). Account tag counts are hidden by fixed 161-byte padding.
+
+## Lock with the operating system
+
+- The setting is its own sealed record. Missing, damaged, forged or unknown
+  means **on**.
+- It can't be read while locked, so a system lock then always voids a pending
+  unlock and wipes typed master passwords.
+- A system lock arriving during a copy cancels that copy if the setting is on.
+- Another program on the same login can send these messages. All they can do is
+  lock.
+
+## Start with Windows
+
+A per-user `Run` value, written only from the toggle, or at launch to repair an
+entry whose exe is gone from a fixed drive (keeping its arguments). Windows' own
+`StartupApproved` record is read and never written. Anything running as that
+user can edit the entry: see the hostile-login limit above.
+
+## Password generator and unsaved copied password
+
+- Generator options are stored sealed under `meta` key `generator` (AAD field
+  `generator`). Missing or damaged records fall back to defaults.
+- **Copy new** seals the field value (along with target account id, platform,
+  email, and username) under `meta` key `generator_pending` (AAD field
+  `generator-pending`) **before** writing the clipboard. If sealing fails,
+  nothing is copied; if the clipboard write fails, the previous pending record
+  is restored.
+- Both **Copy new** and **Copy current password** apply the same clipboard
+  history, cloud sync and monitor exclusion formats and auto-clear timer as any
+  password copy. **Copy current password** uses `Vault::with_password` and never
+  places the password in a control.
+- On Windows, `set_secret` writes generated passwords into the edit control via
+  a `Zeroizing` UTF-16 buffer so no extra unwiped staging copy lingers.
+- Whether an unsaved copied password exists, and its approximate ciphertext
+  length, are visible in the vault file. Damaged or oversized pending records
+  are refused without allocation beyond field bounds and emit
+  `AuthenticationFailed`.
 
 ## Secret handling in code
 
@@ -60,9 +122,10 @@ preferences. Account tag counts are hidden by fixed 161-byte padding.
 | Master password read out | `SecretBuf` | on drop |
 | Wrapping and vault keys | `SecretBuf` | on drop; vault key on lock |
 | Decrypted password or secret value | `SecretBuf` (shared single-entry cache) | expiry, replacement, edit, delete, settings change, lock |
-| Revealed `Hidden` secret value | `SecretBuf` (main window only) | Hide, 30 s expiry, scroll out of view, leaving the list, lock, window hide |
+| Revealed `Hidden` secret value | `SecretBuf` (main window only) | Hide, 30 s expiry, scroll out of view, leaving the list, lock, window hide, compact rows. The row's control text is replaced at the same moment |
 | Platforms, emails, usernames, tag names, secret names/keys/Visible values | `Zeroizing<String>` | on drop |
 | Clipboard copy (password, email, username, secret value) | Windows global memory | cleared after a delay, on lock and quit; freed memory is not wiped |
+| Generated or unsaved copied password | `SecretBuf` in memory; native edit control when placed by `set_secret` | `set_secret` wipes its temporary UTF-16 buffer immediately; pending copy is sealed in `meta` key `generator_pending` until Save or confirmed Discard |
 | CSV import file bytes and parsed passwords | `SecretBuf` | raw bytes wiped immediately after parsing; parsed rows wiped on finish, cancel, leaving the page, lock, and window hide |
 
 Email and username copy actions use the same history/cloud exclusion markers and
@@ -111,6 +174,8 @@ Check these before merging any change to `vault`, `crypto`, `secret`,
 
 ## Known limitations
 
-- Typed secrets may remain in hidden windows until their page is rebuilt.
-- Malformed rows may be skipped silently.
-- Release binaries are not signed.
+- Passwords or secret values typed on Edit pages may remain in hidden controls
+  while the window is hidden in the tray, until the page is rebuilt or locked.
+  Typed master passwords are wiped on hide.
+- Release binaries are not signed. The update checker relies on HTTPS to pinned
+  GitHub release hosts and SHA-256 verification against `SHA256SUMS.txt`.

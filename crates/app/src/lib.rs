@@ -6,13 +6,20 @@ pub mod options;
 pub mod page;
 pub mod platform;
 pub mod presets;
+pub mod startup;
 pub mod text;
+pub mod update;
 
 pub use apocra;
-pub use controller::{Controller, CopyKind, CopyOutcome, SettingChange, TimerEffect, UiPrefChange};
-pub use options::Options;
+pub use controller::{
+    Controller, CopyKind, CopyOutcome, DeleteApproval, EditFields, Generation, GeneratorChange,
+    OsLockEvent, OsLockOutcome, PendingOffer, ProfileStatus, Replacing, SaveQuestion,
+    SettingChange, TimerEffect, UiPrefChange, UnlockOutcome,
+};
+pub use options::{Location, Options};
 pub use page::{BackAction, ListTab, Page, SettingsSection};
 pub use platform::{
     CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
     Timer,
 };
+pub use update::{ReleaseInfo, UpdateDecision, UpdateState, Version};

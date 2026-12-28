@@ -6,9 +6,11 @@
 |---|---|---|---|
 | Core unit tests | `#[cfg(test)]` in `crates/core/src/*.rs`, `crates/core/src/observe/` | Linux or Windows | `cargo test` |
 | Observability test | `crates/core/tests/observe_no_secrets.rs` | Linux or Windows | `cargo test` |
-| Shared app tests | `crates/app/tests/controller.rs` (fake `Platform`) | Linux or Windows | `cargo test` |
+| Compatibility | `crates/core/tests/compatibility.rs` with vaults made by v0.1.0 | Linux or Windows | `cargo test` |
+| Shared app tests | `crates/app/tests/controller.rs`, `profiles.rs`, `startup.rs`, `generator.rs` (fake `Platform`) | Linux or Windows | `cargo test` |
 | UI unit tests | `#[cfg(test)]` in `crates/win/src/ui/` | Windows only | see below |
 | End to end | `tests/e2e/` | Windows, driven from WSL | `tests/e2e/run.sh` |
+| Windows build under Wine | `tests/e2e/run-wine.sh` | Linux | `bash tests/e2e/run-wine.sh` |
 | Benchmark (not a test) | `crates/core/examples/bench.rs` | either | `cargo run --release --example bench` |
 
 ### UI unit tests
@@ -31,6 +33,31 @@ Core and app test coverage includes `query.rs` (`normalise`, `suggest`,
 tag lifecycle and fixed-length blobs, schema v2 change tracking, open
 classification (`UnsupportedFormat`, `NewerVersion`, busy), `set_aside` journal
 handling, and `copy_email` / `copy_username` leaving the password cache alone.
+
+## On Linux with Wine
+
+The Windows build, its tests and the end-to-end script run under Wine, on a
+private display and prefix that leave your desktop and profiles alone. A pass
+under Wine is not a pass on Windows.
+
+```sh
+bash tests/e2e/run-wine.sh                # everything, about 12 minutes
+bash tests/e2e/run-wine.sh profiles       # one part, about a minute
+bash tests/e2e/run-wine.sh --list         # the parts
+bash tests/e2e/run-wine.sh --exe old.exe main    # another build
+```
+
+It fails on any failure not in `tests/e2e/wine/known-failures.txt`. Add a line
+there only for a check that fails the same way on a build known to be good.
+
+Profile tests, and any run of the app, use `--data-dir` or `--vault` in a
+temporary folder so real profiles are never touched.
+
+## Compatibility fixtures
+
+`crates/core/tests/fixtures/*.vault` were made by v0.1.0 and must never be
+regenerated with newer code. They are not named `.db` because those files are
+ignored.
 
 ## Shared app tests
 
@@ -86,6 +113,10 @@ Before running:
 - A logged-in Windows desktop is required. Windows appear on screen.
 - It uses the real clipboard. Text is saved and restored; other contents such as
   images are lost.
+- Existing sections use `--vault`. The Profiles section uses `--data-dir` inside
+  the test's temporary folder.
+- It writes and restores the `Apocra` startup values in the registry. If it is
+  killed, check them by hand.
 - Leave the app's windows alone. Input to them counts as activity and upsets the
   auto-lock checks.
 - The script expects PowerShell at `/mnt/c/Windows/System32/WindowsPowerShell/`.
@@ -98,20 +129,27 @@ captures only the app's windows.
 
 1. Mirror any new control id in the `$ID_*` block at the top of `e2e.ps1`. The ids
    are duplicated there by hand.
-2. Add steps in the relevant section. **Sections share state** (accounts, master
-   password, settings, theme), so later checks depend on earlier ones.
+2. Add steps in the relevant section. **Sections in one part share state**
+   (accounts, master password, settings, theme), so later checks depend on
+   earlier ones. Parts (`-Only`, the `if (Part '...')` blocks) stand alone: a
+   part must not use state from another one. A new part is added to `$PARTS` and
+   to `run-wine.sh`.
 3. Prefer `WaitFor` to `Start-Sleep`, and `SendClick`/`Click` to `BM_CLICK`.
 4. Keep the script's non-ASCII text built from code points; PowerShell 5.1 reads
    a file without a BOM as ANSI.
 5. After a failure, look at the screenshots and, for an aborted run,
    `zz-at-abort.png`.
 
+`tests/e2e/run-wine.sh` runs standalone parts (`main`, `import`, `profiles`,
+`settings`, `generator`, plus `unit`, `rename`, `storm`).
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main`. The `linux`
 job runs `tools/check.sh all`, covering formatting, lint, core and app tests and
-the Windows build. The `windows` job runs
-`cargo test --locked --workspace --target x86_64-pc-windows-gnu`, which compiles
+the `x86_64-pc-windows-gnu` release build. The `windows` job runs
+`cargo test --locked --workspace` on the runner's default MSVC target (because
+`embed-resource` emits MSVC `.lib` files on `windows-latest`), which compiles
 and runs the `crates/core`, `crates/app` and `crates/win` tests, including the
 `crates/win/src/ui` tests.
 

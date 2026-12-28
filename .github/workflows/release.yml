@@ -50,52 +50,8 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
           rustup default "$RUST_VERSION"
 
-      - name: Build the Windows app
-        run: cargo win --locked
-
-      - name: Package the binary and its checksums
-        run: |
-          built="target/$TARGET/release/apocra.exe"
-          if [[ "$(head --bytes=2 "$built")" != "MZ" ]]; then
-            echo "::error::$built is not a Windows executable"
-            exit 1
-          fi
-
-          # A tag can hold characters that don't belong in a file name.
-          version=$(printf '%s' "$GITHUB_REF_NAME" | tr --complement 'A-Za-z0-9._-' '-')
-          asset="apocra-$version-windows-x86_64.exe"
-          mkdir dist
-          cp "$built" "dist/$asset"
-          cp assets/fonts/OFL.txt dist/OFL.txt
-
-          cd dist
-          sha256sum "$asset" > SHA256SUMS
-          sha512sum "$asset" > SHA512SUMS
-          sha256sum --check SHA256SUMS
-          sha512sum --check SHA512SUMS
-          cd ..
-
-          {
-            echo '## Checksums'
-            echo
-            echo '```'
-            cat dist/SHA256SUMS
-            echo '```'
-            echo
-            echo 'To check your download in PowerShell, compare this with the value above:'
-            echo
-            echo '```powershell'
-            echo "(Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()"
-            echo '```'
-            echo
-            echo 'The binary is not code-signed, so Windows SmartScreen may warn when it first runs.'
-          } > checksums.md
-
-          declared=$(cargo metadata --no-deps --locked --format-version 1 |
-            python3 -c 'import json, sys; packages = json.load(sys.stdin)["packages"]; print(next(p["version"] for p in packages if p["name"] == "apocra-win"))')
-          if [[ "${GITHUB_REF_NAME#v}" != "$declared" ]]; then
-            echo "::warning::The tag $GITHUB_REF_NAME doesn't match version $declared in Cargo.toml"
-          fi
+      - name: Build and package the Windows app
+        run: tools/package_release.sh --tag "$GITHUB_REF_NAME"
 
       # Refuses to run again for a tag that already has a release, so binaries
       # that people may have downloaded are never silently replaced.
@@ -104,53 +60,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq '.body' > generated-notes.md
-          python3 - "$version" <<'PY'
-          import pathlib, re, sys
-
-          version = sys.argv[1]
-          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          generated = pathlib.Path("generated-notes.md").read_text(encoding="utf-8")
-          checksums = pathlib.Path("checksums.md").read_text(encoding="utf-8").strip()
-
-          # Extract the matching ## [<version>] section from CHANGELOG.md.
-          pattern = rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)"
-          m = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
-          cl_body = m.group(1).strip() if m else ""
-
-          # Split GitHub's generated notes into PR list, new contributors, and full changelog link.
-          prs, contrib, full_log = [], [], ""
-          section = None
-          for line in generated.splitlines():
-              if line.startswith("## What's Changed"):
-                  section = "prs"
-                  continue
-              if line.startswith("## New Contributors"):
-                  section = "contrib"
-                  continue
-              if line.startswith("**Full Changelog**:"):
-                  full_log = line.strip()
-                  section = None
-                  continue
-              if section == "prs" and line.strip():
-                  prs.append(line)
-              elif section == "contrib" and line.strip():
-                  contrib.append(line)
-
-          parts = []
-          if cl_body:
-              parts.append(f"## What's Changed\n\n{cl_body}")
-          if prs:
-              parts.append("## Merged PRs\n\n" + "\n".join(prs))
-          if full_log:
-              parts.append(full_log)
-          parts.append(checksums)
-          if contrib:
-              parts.append("## New Contributors\n\n" + "\n".join(contrib))
-
-          pathlib.Path("release-notes.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
-          PY
+          python3 tools/release_notes.py \
+            --version "$GITHUB_REF_NAME" \
+            --changelog CHANGELOG.md \
+            --generated-notes generated-notes.md \
+            --checksums checksums.md \
+            --output release-notes.md
 
           prerelease=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then

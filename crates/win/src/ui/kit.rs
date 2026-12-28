@@ -31,7 +31,11 @@ pub const ICON_CHECK: &str = "\u{E73E}";
 pub const ICON_CHEVRON_DOWN: &str = "\u{E70D}";
 
 pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    // Sized up front, so that no part copy of a value is left by growing.
+    let mut units = Vec::with_capacity(s.len() + 1);
+    units.extend(s.encode_utf16());
+    units.push(0);
+    units
 }
 
 /// MAKEINTRESOURCE.
@@ -72,7 +76,19 @@ pub fn dlg(parent: HWND, id: i32) -> HWND {
 }
 
 pub fn set_text(hwnd: HWND, text: &str) {
-    unsafe { SetWindowTextW(hwnd, wide(text).as_ptr()) };
+    // It may be a revealed value.
+    let units = Zeroizing::new(wide(text));
+    unsafe { SetWindowTextW(hwnd, units.as_ptr()) };
+}
+
+/// Writes UTF-8 secret bytes into an edit control through a zeroized UTF-16
+/// buffer so no unwiped copy is left behind.
+pub fn set_secret(hwnd: HWND, bytes: &[u8]) {
+    let text = std::str::from_utf8(bytes).unwrap_or("");
+    let mut units = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
+    units.extend(text.encode_utf16());
+    units.push(0);
+    unsafe { SetWindowTextW(hwnd, units.as_ptr()) };
 }
 
 pub fn get_text(hwnd: HWND) -> Zeroizing<String> {
@@ -186,8 +202,9 @@ pub fn show_if_changed(hwnd: HWND, visible: bool) {
 /// Like `set_text`, but leaves the control alone, unpainted, if it already says
 /// this. Returns whether the text changed.
 pub fn set_text_if_changed(hwnd: HWND, text: &str) -> bool {
-    let want: Vec<u16> = text.encode_utf16().collect();
-    let mut now = vec![0u16; want.len() + 2];
+    let mut want = Zeroizing::new(Vec::with_capacity(text.len()));
+    want.extend(text.encode_utf16());
+    let mut now = Zeroizing::new(vec![0u16; want.len() + 2]);
     let len = unsafe { GetWindowTextW(hwnd, now.as_mut_ptr(), now.len() as i32) } as usize;
     if now[..len] == want[..] {
         return false;
@@ -504,34 +521,43 @@ impl Theme {
 
     /// Applies the matching system chrome to a control or window.
     pub fn style_control(&self, hwnd: HWND, class_theme: &str) {
-        let use_dark = self.dark && !self.high_contrast;
-        let name = if use_dark {
-            wide(class_theme)
-        } else {
-            wide("")
-        };
-        unsafe { SetWindowTheme(hwnd, if use_dark { name.as_ptr() } else { null() }, null()) };
+        style_control_dark(hwnd, class_theme, self.dark && !self.high_contrast);
     }
 
     pub fn style_titlebar(&self, hwnd: HWND) {
-        let on = i32::from(self.dark && !self.high_contrast);
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                (&raw const on).cast(),
-                4,
-            );
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        style_titlebar_dark(hwnd, self.dark && !self.high_contrast);
+    }
+}
+
+/// Applies the matching system chrome to a control without holding a `Theme` borrow.
+pub fn style_control_dark(hwnd: HWND, class_theme: &str, use_dark: bool) {
+    let name = if use_dark {
+        wide(class_theme)
+    } else {
+        wide("")
+    };
+    unsafe { SetWindowTheme(hwnd, if use_dark { name.as_ptr() } else { null() }, null()) };
+}
+
+/// Updates a window's immersive dark title bar attribute without holding a `Theme` borrow.
+pub fn style_titlebar_dark(hwnd: HWND, use_dark: bool) {
+    let on = i32::from(use_dark);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const on).cast(),
+            4,
+        );
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -602,6 +628,7 @@ pub enum Style {
     Mono,
     PanelMono,
     RequiredLabel,
+    PanelError,
 }
 
 impl Style {
@@ -635,6 +662,7 @@ impl Style {
             26 => Style::Mono,
             27 => Style::PanelMono,
             28 => Style::RequiredLabel,
+            29 => Style::PanelError,
             _ => Style::Body,
         }
     }
@@ -652,6 +680,7 @@ impl Style {
                 | Style::PanelSmall
                 | Style::PanelMono
                 | Style::RequiredLabel
+                | Style::PanelError
         )
     }
 
@@ -800,6 +829,7 @@ impl Fonts {
             | Style::PanelLabel
             | Style::RequiredLabel
             | Style::Error
+            | Style::PanelError
             | Style::Field
             | Style::NavItem
             | Style::Segment
@@ -1256,14 +1286,19 @@ pub fn draw_toggle(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
             bottom: h,
         };
         FillRect(dc, &area, theme.panel_brush());
+        // An outline as well, since the track's border is already accent when on.
+        if focused {
+            frame_rect_pen(dc, &area, theme.accent_pen());
+        }
 
         let tw = d(40);
         let th = d(20);
+        let tx = d(4);
         let ty = (h - th) / 2;
         let track = RECT {
-            left: 0,
+            left: tx,
             top: ty,
-            right: tw,
+            right: tx + tw,
             bottom: ty + th,
         };
         let track_fill = if checked {
@@ -1282,7 +1317,7 @@ pub fn draw_toggle(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
 
         let inset = d(3).max(2);
         let thumb_s = th - inset * 2;
-        let thumb_x = if checked { tw - inset - thumb_s } else { inset };
+        let thumb_x = tx + if checked { tw - inset - thumb_s } else { inset };
         let thumb = RECT {
             left: thumb_x,
             top: ty + inset,
@@ -1299,13 +1334,15 @@ pub fn draw_toggle(item: &DRAWITEMSTRUCT, theme: &Theme, fonts: &Fonts, hovered:
             },
         );
 
+        // With no room for it, the label is only the control's accessible name.
         let label = read_units(item.hwndItem);
-        if !label.is_empty() {
+        let label_x = tx + tw + d(10);
+        if !label.is_empty() && label_x < w {
             let old_font = SelectObject(dc, fonts.body);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, theme.text);
             let mut text_rc = RECT {
-                left: tw + d(10),
+                left: label_x,
                 top: 0,
                 right: w,
                 bottom: h,
@@ -1707,7 +1744,7 @@ pub fn measure_str_width(hwnd: HWND, text: &str, f: HFONT) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let units = wide(text);
+    let units = Zeroizing::new(wide(text));
     let mut size = SIZE { cx: 0, cy: 0 };
     unsafe {
         let dc = GetDC(hwnd);
