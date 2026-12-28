@@ -60,14 +60,14 @@ fn newer_release(tag: &str, version: Version) -> ReleaseInfo {
     ReleaseInfo {
         version,
         tag: tag.to_owned(),
-        html_url: format!("https://github.com/grwna/password-manager/releases/tag/{tag}"),
+        html_url: format!("https://github.com/grwna/apocra/releases/tag/{tag}"),
         asset_name: format!("apocra-{tag}-windows-x86_64.exe"),
         asset_url: format!(
-            "https://github.com/grwna/password-manager/releases/download/{tag}/apocra-{tag}-windows-x86_64.exe"
+            "https://github.com/grwna/apocra/releases/download/{tag}/apocra-{tag}-windows-x86_64.exe"
         ),
         asset_size: 1024,
         checksums_url: format!(
-            "https://github.com/grwna/password-manager/releases/download/{tag}/SHA256SUMS.txt"
+            "https://github.com/grwna/apocra/releases/download/{tag}/SHA256SUMS.txt"
         ),
         checksums_size: 96,
     }

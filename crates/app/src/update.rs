@@ -11,9 +11,8 @@ use std::io;
 use std::path::Path;
 
 pub const REPO_OWNER: &str = "grwna";
-pub const REPO_NAME: &str = "password-manager";
-pub const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/grwna/password-manager/releases/latest";
+pub const REPO_NAME: &str = "apocra";
+pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/grwna/apocra/releases/latest";
 pub const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
 pub const MAX_RELEASE_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_CHECKSUMS_BYTES: usize = 16 * 1024;
@@ -834,7 +833,7 @@ mod tests {
   "assets": [
     {{
       "name": "OFL.txt",
-      "browser_download_url": "https://github.com/grwna/password-manager/releases/download/{tag}/OFL.txt",
+      "browser_download_url": "https://github.com/grwna/apocra/releases/download/{tag}/OFL.txt",
       "size": 4388,
       "uploader": {{"login": "bot", "tags": [1, 2, 3]}}
     }},
@@ -888,9 +887,9 @@ mod tests {
     fn parse_release_json_accepts_valid_payload() {
         let json = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         let info = parse_release_json(json.as_bytes()).unwrap();
         assert_eq!(info.version, Version::parse("0.2.0").unwrap());
@@ -907,42 +906,42 @@ mod tests {
 
         let pre = sample_json(
             "v0.2.0-rc1",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0-rc1",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0-rc1/apocra-v0.2.0-rc1-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0-rc1/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0-rc1",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0-rc1/apocra-v0.2.0-rc1-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0-rc1/SHA256SUMS.txt",
         );
         assert!(parse_release_json(pre.as_bytes()).is_err());
 
         let bad_html = sample_json(
             "v0.2.0",
             "https://evil.example/releases/tag/v0.2.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(bad_html.as_bytes()).is_err());
 
         let bad_bin = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0",
             "https://evil.example/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(bad_bin.as_bytes()).is_err());
 
         let wrong_tag_url = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.1.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0",
+            "https://github.com/grwna/apocra/releases/download/v0.1.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(wrong_tag_url.as_bytes()).is_err());
 
         let missing_sum = r#"{
             "tag_name": "v0.2.0",
-            "html_url": "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "html_url": "https://github.com/grwna/apocra/releases/tag/v0.2.0",
             "assets": [{
                 "name": "apocra-v0.2.0-windows-x86_64.exe",
-                "browser_download_url": "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+                "browser_download_url": "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
                 "size": 100
             }]
         }"#;
@@ -953,18 +952,18 @@ mod tests {
     fn parse_release_json_rejects_draft_prerelease_and_url_tricks() {
         let draft_json = r#"{
             "tag_name": "v0.2.0",
-            "html_url": "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "html_url": "https://github.com/grwna/apocra/releases/tag/v0.2.0",
             "draft": true,
             "prerelease": false,
             "assets": [
                 {
                     "name": "apocra-v0.2.0-windows-x86_64.exe",
-                    "browser_download_url": "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+                    "browser_download_url": "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
                     "size": 100
                 },
                 {
                     "name": "SHA256SUMS.txt",
-                    "browser_download_url": "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
                     "size": 64
                 }
             ]
@@ -978,41 +977,41 @@ mod tests {
 
         let traversal_bin = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/../v0.1.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/../v0.1.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(traversal_bin.as_bytes()).is_err());
 
         let traversal_html = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0/../v0.1.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0/../v0.1.0",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(traversal_html.as_bytes()).is_err());
 
         let query_bin = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe?x=1",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe?x=1",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(query_bin.as_bytes()).is_err());
 
         let fragment_sum = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt#frag",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt#frag",
         );
         assert!(parse_release_json(fragment_sum.as_bytes()).is_err());
 
         let query_html = sample_json(
             "v0.2.0",
-            "https://github.com/grwna/password-manager/releases/tag/v0.2.0?redirect=evil",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
-            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/grwna/apocra/releases/tag/v0.2.0?redirect=evil",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt",
         );
         assert!(parse_release_json(query_html.as_bytes()).is_err());
     }
@@ -1128,11 +1127,11 @@ mod tests {
         let rel = ReleaseInfo {
             version: v2,
             tag: "v0.2.0".to_owned(),
-            html_url: "https://github.com/grwna/password-manager/releases/tag/v0.2.0".to_owned(),
+            html_url: "https://github.com/grwna/apocra/releases/tag/v0.2.0".to_owned(),
             asset_name: "apocra-v0.2.0-windows-x86_64.exe".to_owned(),
-            asset_url: "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe".to_owned(),
+            asset_url: "https://github.com/grwna/apocra/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe".to_owned(),
             asset_size: 100,
-            checksums_url: "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt".to_owned(),
+            checksums_url: "https://github.com/grwna/apocra/releases/download/v0.2.0/SHA256SUMS.txt".to_owned(),
             checksums_size: 64,
         };
         let default = UpdateState::default();

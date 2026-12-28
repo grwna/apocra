@@ -572,13 +572,13 @@ mod tests {
 
     #[test]
     fn parse_url_rejects_spoofing_bad_ports_and_unlisted_hosts() {
-        assert!(parse_url("https://github.com/grwna/password-manager", false).is_ok());
-        assert!(parse_url("https://api.github.com/repos/grwna/password-manager", false).is_ok());
+        assert!(parse_url("https://github.com/grwna/apocra", false).is_ok());
+        assert!(parse_url("https://api.github.com/repos/grwna/apocra", false).is_ok());
         assert!(parse_url("https://objects.githubusercontent.com/file", false).is_ok());
         assert!(parse_url("https://release-assets.githubusercontent.com/file", false).is_ok());
 
         // Plaintext HTTP and loopback disallowed when loopback is false.
-        assert!(parse_url("http://github.com/grwna/password-manager", false).is_err());
+        assert!(parse_url("http://github.com/grwna/apocra", false).is_err());
         assert!(parse_url("http://127.0.0.1:8080/latest", false).is_err());
         assert!(parse_url("https://127.0.0.1/latest", false).is_err());
 
