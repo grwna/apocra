@@ -48,10 +48,12 @@ pub enum CloseAction {
 pub struct UiPrefs {
     pub theme: ThemeChoice,
     pub close_action: CloseAction,
+    /// One line for each row of the lists.
+    pub compact: bool,
 }
 
 impl UiPrefs {
-    pub(crate) fn encode(&self) -> [u8; 2] {
+    pub(crate) fn encode(&self) -> [u8; 3] {
         let theme = match self.theme {
             ThemeChoice::System => 0,
             ThemeChoice::Light => 1,
@@ -61,7 +63,7 @@ impl UiPrefs {
             CloseAction::Tray => 0,
             CloseAction::Quit => 1,
         };
-        [theme, close]
+        [theme, close, u8::from(self.compact)]
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -79,11 +81,25 @@ impl UiPrefs {
         Some(Self {
             theme,
             close_action,
+            // Added later: missing or unknown is off, and resets nothing else.
+            compact: bytes.get(2) == Some(&1),
         })
     }
 }
 
 const FORMAT: u8 = 1;
+/// "Lock when Windows locks or sleeps" is a record of its own: v0.1.0 throws
+/// away a longer [`Settings`] and with it every security setting.
+const OS_LOCK_FORMAT: u8 = 1;
+
+pub(crate) fn encode_os_lock(on: bool) -> [u8; 2] {
+    [OS_LOCK_FORMAT, u8::from(on)]
+}
+
+/// Only a well-formed "off" turns it off.
+pub(crate) fn decode_os_lock(bytes: &[u8]) -> bool {
+    bytes != [OS_LOCK_FORMAT, 0]
+}
 const ENCODED_LEN: usize = 13;
 
 impl Settings {
@@ -135,17 +151,66 @@ mod tests {
     fn ui_prefs_roundtrip_and_reject_unknown_values() {
         for theme in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
             for close_action in [CloseAction::Tray, CloseAction::Quit] {
-                let prefs = UiPrefs {
-                    theme,
-                    close_action,
-                };
-                assert_eq!(UiPrefs::decode(&prefs.encode()), Some(prefs));
+                for compact in [false, true] {
+                    let prefs = UiPrefs {
+                        theme,
+                        close_action,
+                        compact,
+                    };
+                    assert_eq!(UiPrefs::decode(&prefs.encode()), Some(prefs));
+                }
             }
         }
         assert_eq!(UiPrefs::decode(&[]), None);
         assert_eq!(UiPrefs::decode(&[0]), None);
         assert_eq!(UiPrefs::decode(&[9, 0]), None);
         assert_eq!(UiPrefs::decode(&[0, 9]), None);
+    }
+
+    #[test]
+    fn a_missing_or_unknown_compact_byte_is_off_and_resets_nothing_else() {
+        let kept = UiPrefs {
+            theme: ThemeChoice::Dark,
+            close_action: CloseAction::Quit,
+            compact: false,
+        };
+        for bytes in [
+            &[2, 1][..],
+            &[2, 1, 0],
+            &[2, 1, 2],
+            &[2, 1, 255],
+            &[2, 1, 7, 9],
+        ] {
+            assert_eq!(UiPrefs::decode(bytes), Some(kept), "{bytes:?}");
+        }
+        let on = UiPrefs {
+            compact: true,
+            ..kept
+        };
+        assert_eq!(UiPrefs::decode(&[2, 1, 1]), Some(on));
+        assert_eq!(
+            UiPrefs::decode(&[2, 1, 1, 5]),
+            Some(on),
+            "a later build's byte"
+        );
+    }
+
+    #[test]
+    fn only_a_well_formed_off_turns_os_lock_off() {
+        assert!(!decode_os_lock(&encode_os_lock(false)));
+        assert!(decode_os_lock(&encode_os_lock(true)));
+        for bytes in [
+            &[][..],
+            &[1],
+            &[0],
+            &[1, 2],
+            &[1, 255],
+            &[2, 0],
+            &[0, 0],
+            &[1, 0, 0],
+        ] {
+            assert!(decode_os_lock(bytes), "{bytes:?} must mean on");
+        }
     }
 
     #[test]

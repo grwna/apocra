@@ -25,6 +25,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Actor {
     User,
+    /// The operating system.
+    System,
     App,
     Screen,
     Vault,
@@ -189,6 +191,19 @@ pub enum Event {
         remaining: Duration,
     },
 
+    // The operating system.
+    OsLock {
+        cause: &'static str,
+        result: &'static str,
+    },
+    OsNotifications {
+        kind: &'static str,
+        state: &'static str,
+    },
+    StartupEntry {
+        state: &'static str,
+    },
+
     // Vault lifecycle.
     VaultCreated,
     VaultOpened {
@@ -212,6 +227,9 @@ pub enum Event {
     },
     PrefsChanged {
         prefs: UiPrefs,
+    },
+    OsLockChanged {
+        on: bool,
     },
     MasterPasswordChanged,
     ImportFinished {
@@ -311,7 +329,12 @@ impl Event {
     pub fn route(&self) -> (Actor, Actor) {
         use Actor::*;
         match self {
-            Event::AppStarted { .. } | Event::AppStopping | Event::Failed { .. } => (App, App),
+            Event::AppStarted { .. }
+            | Event::AppStopping
+            | Event::Failed { .. }
+            | Event::OsNotifications { .. }
+            | Event::StartupEntry { .. } => (App, App),
+            Event::OsLock { .. } => (System, App),
             Event::WindowShown { .. }
             | Event::WindowHidden { .. }
             | Event::PageShown { .. }
@@ -330,7 +353,9 @@ impl Event {
             | Event::MasterPasswordChanged
             | Event::ImportFinished { .. }
             | Event::ImportRejected { .. } => (Vault, App),
-            Event::SettingsChanged { .. } | Event::PrefsChanged { .. } => (App, Vault),
+            Event::SettingsChanged { .. }
+            | Event::PrefsChanged { .. }
+            | Event::OsLockChanged { .. } => (App, Vault),
             Event::ProfileSelected { .. } => (User, App),
             Event::ProfileCreated { .. }
             | Event::ProfileRenamed { .. }

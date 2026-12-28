@@ -12,8 +12,9 @@ use apocra_app::text::{
 };
 use apocra_app::{
     BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyKind, CopyOutcome, FEEDBACK_MS,
-    ListTab, Location, Options, Page, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
-    SettingChange, SettingsSection, Timer, TimerEffect, UiPrefChange, UnlockOutcome,
+    ListTab, Location, Options, OsLockEvent, OsLockOutcome, Page, Platform, REVEAL_MS,
+    SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange, SettingsSection, Timer, TimerEffect, UiPrefChange,
+    UnlockOutcome,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -473,6 +474,7 @@ fn form_validation_and_actions_match_expected_messages() {
     let prefs = UiPrefs {
         theme: ThemeChoice::Dark,
         close_action: CloseAction::Quit,
+        compact: true,
     };
     assert_eq!(ctrl.set_ui_prefs(prefs), Ok(true));
     assert_eq!(ctrl.ui_prefs(), prefs);
@@ -617,6 +619,7 @@ fn single_setting_and_ui_pref_updates_preserve_other_fields() {
         UiPrefs {
             theme: ThemeChoice::System,
             close_action: CloseAction::Quit,
+            compact: false,
         }
     );
 
@@ -629,6 +632,7 @@ fn single_setting_and_ui_pref_updates_preserve_other_fields() {
         UiPrefs {
             theme: ThemeChoice::Dark,
             close_action: CloseAction::Quit,
+            compact: false,
         }
     );
 }
@@ -965,4 +969,146 @@ fn a_dialog_answer_is_void_after_lock_and_unlock() {
         .derive(b"correct-horse");
     assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Unlocked);
     assert!(!ctrl.still_unlocked_since(opened));
+}
+
+const OS_LOCK_EVENTS: [OsLockEvent; 3] = [
+    OsLockEvent::SessionLock,
+    OsLockEvent::Suspend,
+    OsLockEvent::Resume,
+];
+
+/// An unlocked controller with a password on the clipboard.
+fn copied(dir: &TempDir, p: &FakePlatform) -> Controller {
+    let mut ctrl = make_controller(dir, p);
+    add(
+        &mut ctrl,
+        "GitHub",
+        "a@example.test",
+        "",
+        b"os-lock-pass",
+        &[],
+    );
+    let id = ctrl.accounts()[0].id;
+    assert!(matches!(
+        ctrl.copy_password(p, &id),
+        CopyOutcome::Copied { .. }
+    ));
+    assert!(ctrl.is_clip_pending());
+    ctrl
+}
+
+#[test]
+fn os_lock_on_locks_and_clears_the_clipboard_at_once() {
+    for event in OS_LOCK_EVENTS {
+        let dir = TempDir::new();
+        let p = FakePlatform::new(0);
+        let mut ctrl = copied(&dir, &p);
+        let before = ctrl.generation();
+        assert_eq!(ctrl.on_os_lock(&p, event), OsLockOutcome::Locked);
+        assert!(ctrl.is_locked(), "{event:?}");
+        assert!(!ctrl.is_clip_pending(), "{event:?}");
+        assert_ne!(ctrl.generation(), before, "open dialogs are outdated");
+        for timer in [Timer::AutoLock, Timer::Cache, Timer::Clipboard] {
+            assert_eq!(p.timer(timer), None, "{event:?} {timer:?}");
+        }
+    }
+}
+
+#[test]
+fn os_lock_off_does_nothing_while_unlocked() {
+    for event in OS_LOCK_EVENTS {
+        let dir = TempDir::new();
+        let p = FakePlatform::new(0);
+        let mut ctrl = copied(&dir, &p);
+        assert_eq!(ctrl.set_os_lock(false), Ok(true));
+        let before = ctrl.generation();
+        assert_eq!(ctrl.on_os_lock(&p, event), OsLockOutcome::Ignored);
+        assert!(!ctrl.is_locked(), "{event:?}");
+        assert!(
+            ctrl.still_unlocked_since(before),
+            "open dialogs still count"
+        );
+        assert!(ctrl.is_clip_pending());
+        assert_eq!(p.clear_calls.get(), 0);
+        assert!(p.timer(Timer::AutoLock).is_some());
+    }
+}
+
+#[test]
+fn os_lock_while_locked_cancels_a_pending_unlock_whatever_the_setting() {
+    for on in [true, false] {
+        for event in OS_LOCK_EVENTS {
+            let dir = TempDir::new();
+            let p = FakePlatform::new(0);
+            let mut ctrl = make_controller(&dir, &p);
+            ctrl.set_os_lock(on).unwrap();
+            ctrl.lock(&p);
+
+            let requested = ctrl.generation();
+            let key = ctrl.unlock_request().unwrap().derive(b"correct-horse");
+            assert_eq!(ctrl.on_os_lock(&p, event), OsLockOutcome::AlreadyLocked);
+            assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Stale);
+            assert!(ctrl.is_locked(), "{on} {event:?}");
+
+            let requested = ctrl.generation();
+            let key = ctrl.unlock_request().unwrap().derive(b"correct-horse");
+            assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Unlocked);
+        }
+    }
+}
+
+#[test]
+fn os_lock_while_locked_clears_what_a_busy_clipboard_kept() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = copied(&dir, &p);
+    p.clear_result.set(Cleared::Busy);
+    assert!(ctrl.lock(&p));
+    assert!(ctrl.is_clip_pending());
+    p.clear_result.set(Cleared::Done);
+    assert_eq!(
+        ctrl.on_os_lock(&p, OsLockEvent::SessionLock),
+        OsLockOutcome::AlreadyLocked
+    );
+    assert!(!ctrl.is_clip_pending());
+}
+
+#[test]
+fn os_lock_without_a_vault_still_ends_the_session() {
+    let p = FakePlatform::new(0);
+    let mut ctrl = Controller::new(None, 0);
+    let before = ctrl.generation();
+    assert_eq!(
+        ctrl.on_os_lock(&p, OsLockEvent::Resume),
+        OsLockOutcome::AlreadyLocked
+    );
+    assert_ne!(ctrl.generation(), before);
+    assert_eq!(ctrl.set_os_lock(false), Ok(false));
+}
+
+#[test]
+fn compact_rows_change_alone() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.update_ui_pref(UiPrefChange::Theme(ThemeChoice::Dark))
+        .unwrap();
+    ctrl.update_ui_pref(UiPrefChange::Compact(true)).unwrap();
+    assert!(ctrl.ui_prefs().compact);
+    assert_eq!(ctrl.ui_prefs().theme, ThemeChoice::Dark);
+    ctrl.update_ui_pref(UiPrefChange::CloseAction(CloseAction::Quit))
+        .unwrap();
+    assert!(ctrl.ui_prefs().compact);
+}
+
+#[test]
+fn options_record_whether_a_data_folder_was_given() {
+    let parse = |args: &[&str]| {
+        Options::parse(args.iter().map(OsString::from), || PathBuf::from("default"))
+            .unwrap()
+            .data_dir_given
+    };
+    assert!(!parse(&[]));
+    assert!(!parse(&["--tray"]));
+    assert!(parse(&["--tray", "--data-dir", "somewhere"]));
 }

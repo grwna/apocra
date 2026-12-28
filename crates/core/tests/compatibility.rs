@@ -4,6 +4,7 @@
 
 use apocra::{CloseAction, SecretLevel, Settings, ThemeChoice, Vault};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const MASTER: &[u8] = b"fixture master password";
 
@@ -12,8 +13,12 @@ struct Scratch(PathBuf);
 impl Scratch {
     /// A copy, since opening a vault may write to it.
     fn new(fixture: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("apocra-compat-{}-{fixture}", std::process::id()));
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "apocra-compat-{}-{}-{fixture}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let from = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
@@ -74,6 +79,24 @@ fn v010_settings_and_preferences_survive() {
     assert_eq!(settings.clipboard_clear_secs, 10);
     assert_eq!(vault.ui_prefs().theme, ThemeChoice::Dark);
     assert_eq!(vault.ui_prefs().close_action, CloseAction::Quit);
+    assert!(!vault.ui_prefs().compact, "a two-byte record");
+    assert!(vault.os_lock().unwrap(), "no record means on");
+}
+
+#[test]
+fn new_settings_leave_v010_settings_alone() {
+    let scratch = Scratch::new("v010-settings.vault");
+    let mut vault = scratch.unlocked(MASTER);
+    let (settings, mut prefs) = (vault.settings().unwrap(), vault.ui_prefs());
+    vault.set_os_lock(false).unwrap();
+    prefs.compact = true;
+    vault.set_ui_prefs(prefs).unwrap();
+    drop(vault);
+
+    let vault = scratch.unlocked(MASTER);
+    assert_eq!(vault.settings().unwrap(), settings);
+    assert_eq!(vault.ui_prefs(), prefs);
+    assert!(!vault.os_lock().unwrap());
 }
 
 #[test]

@@ -6,12 +6,13 @@ pub mod options;
 pub mod page;
 pub mod platform;
 pub mod presets;
+pub mod startup;
 pub mod text;
 
 pub use apocra;
 pub use controller::{
-    Controller, CopyKind, CopyOutcome, DeleteApproval, Generation, ProfileStatus, Replacing,
-    SettingChange, TimerEffect, UiPrefChange, UnlockOutcome,
+    Controller, CopyKind, CopyOutcome, DeleteApproval, Generation, OsLockEvent, OsLockOutcome,
+    ProfileStatus, Replacing, SettingChange, TimerEffect, UiPrefChange, UnlockOutcome,
 };
 pub use options::{Location, Options};
 pub use page::{BackAction, ListTab, Page, SettingsSection};

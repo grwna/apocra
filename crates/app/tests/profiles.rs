@@ -607,13 +607,19 @@ fn all_changed() -> UiPrefs {
     let prefs = UiPrefs {
         theme: ThemeChoice::Dark,
         close_action: CloseAction::Quit,
+        compact: true,
     };
     let UiPrefs {
         theme,
         close_action,
+        compact,
     } = prefs;
     let default = UiPrefs::default();
-    assert!(theme != default.theme && close_action != default.close_action);
+    assert!(
+        theme != default.theme
+            && close_action != default.close_action
+            && compact != default.compact
+    );
     prefs
 }
 
@@ -719,6 +725,14 @@ fn preferences_follow_only_the_last_unlocked_profile_whatever_happens() {
             theme: ThemeChoice::Dark,
             ..UiPrefs::default()
         },
+        UiPrefs {
+            compact: true,
+            ..UiPrefs::default()
+        },
+        UiPrefs {
+            compact: false,
+            ..all_changed()
+        },
     ];
     for seed in 1..=16u64 {
         let env = Env::new();
@@ -802,4 +816,25 @@ fn preferences_follow_only_the_last_unlocked_profile_whatever_happens() {
             );
         }
     }
+}
+
+#[test]
+fn the_os_lock_setting_belongs_to_each_profile() {
+    let env = Env::new();
+    let mut ctrl = env.with(&["Alice", "Bob"]);
+    assert_eq!(unlock(&mut ctrl, PW), UnlockOutcome::Unlocked);
+    ctrl.set_os_lock(false).unwrap();
+    ctrl.lock(&env.os);
+
+    let bob = id_of(&ctrl, "Bob");
+    ctrl.select_profile(bob);
+    assert_eq!(ctrl.os_lock(), None, "unreadable while locked");
+    assert_eq!(unlock(&mut ctrl, PW), UnlockOutcome::Unlocked);
+    assert_eq!(ctrl.os_lock(), Some(true), "Bob's own");
+    ctrl.lock(&env.os);
+
+    let alice = id_of(&ctrl, "Alice");
+    ctrl.select_profile(alice);
+    assert_eq!(unlock(&mut ctrl, PW), UnlockOutcome::Unlocked);
+    assert_eq!(ctrl.os_lock(), Some(false));
 }

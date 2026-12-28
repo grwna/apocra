@@ -15,6 +15,8 @@ pub enum Location {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub location: Location,
+    /// `--data-dir` was given, so starting at sign-in must give it too.
+    pub data_dir_given: bool,
     pub start_in_tray: bool,
     /// Open a terminal showing what the app is doing.
     pub debug: bool,
@@ -106,12 +108,14 @@ impl Options {
             }
         }
 
+        let data_dir_given = data_dir.is_some();
         let location = match vault {
             Some(vault) => Location::Vault(vault),
             None => Location::DataDir(data_dir.unwrap_or_else(default_data_dir)),
         };
         Ok(Self {
             location,
+            data_dir_given,
             start_in_tray,
             debug,
             log_file,

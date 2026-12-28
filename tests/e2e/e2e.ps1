@@ -1,10 +1,20 @@
-# End-to-end test of the real Windows app. See tests/e2e/run.sh.
+# End-to-end test of the real Windows app. See tests/e2e/run.sh (Windows) and
+# tests/e2e/run-wine.sh (Linux).
 #
 # Drives the app with window messages, not synthetic input, so it cannot type
 # into or click on whatever else is on the desktop. Uses a throwaway vault and
 # captures only the app's own windows. It must use the real clipboard: text on
 # it is saved first and put back afterwards.
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$OutDir)
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$OutDir,
+    # Comma-separated parts: main, import, profiles. Default: all.
+    # Each part stands alone. The sections inside a part share state.
+    [string]$Only = '',
+    # Under Wine PrintWindow gives blank images, so the screen is captured. Only
+    # on a private display: this sees whatever is on top.
+    [switch]$Wine
+)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -200,9 +210,14 @@ function Shot([IntPtr]$hwnd, [string]$name) {
     [void][W]::GetWindowRect($hwnd, [ref]$r)
     $bmp = New-Object Drawing.Bitmap ([Math]::Max(1, $r.R - $r.L)), ([Math]::Max(1, $r.B - $r.T))
     $g = [Drawing.Graphics]::FromImage($bmp)
-    $dc = $g.GetHdc()
-    [void][W]::PrintWindow($hwnd, $dc, 2)
-    $g.ReleaseHdc($dc); $g.Dispose()
+    if ($Wine) {
+        $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+    } else {
+        $dc = $g.GetHdc()
+        [void][W]::PrintWindow($hwnd, $dc, 2)
+        $g.ReleaseHdc($dc)
+    }
+    $g.Dispose()
     $bmp.Save((Join-Path $OutDir "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
 }
@@ -212,9 +227,14 @@ function Brightness([IntPtr]$hwnd) {
     [void][W]::GetWindowRect($hwnd, [ref]$r)
     $bmp = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
     $g = [Drawing.Graphics]::FromImage($bmp)
-    $dc = $g.GetHdc()
-    [void][W]::PrintWindow($hwnd, $dc, 2)
-    $g.ReleaseHdc($dc); $g.Dispose()
+    if ($Wine) {
+        $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+    } else {
+        $dc = $g.GetHdc()
+        [void][W]::PrintWindow($hwnd, $dc, 2)
+        $g.ReleaseHdc($dc)
+    }
+    $g.Dispose()
     # Near the bottom middle: plain background on every page.
     $px = $bmp.GetPixel([int]($bmp.Width / 2), $bmp.Height - 30)
     $bmp.Dispose()
@@ -260,6 +280,105 @@ function AllWindowText {
     $texts -join "`n"
 }
 
+# ---- Helpers for the parts that run in profiles mode. They use --data-dir in
+# the temporary folder ($DATA), never the real profiles.
+function LaunchData([string[]]$extra = @()) {
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList (@('--data-dir', "`"$DATA`"") + $extra) -PassThru
+    if (-not (WaitFor { (Windows).Count -ge 2 } 10000)) { throw 'profile windows did not appear' }
+    $tops = Windows
+    $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
+    $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
+    if ($extra -notcontains '--tray') { [void](WaitFor { [W]::IsWindowVisible($main) }) }
+    Sync $main
+}
+function QuitApp {
+    [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not $proc.WaitForExit(6000)) { throw 'the app did not quit' }
+}
+function DarkApplied { ([regex]::Matches((ReadShared $PLOG), 'theme applied: dark')).Count }
+function PickerItems([IntPtr]$surface) {
+    Sync $surface
+    $combo = Ctl $surface $ID_PROFILE_PICKER
+    $count = [int][W]::SendMessage($combo, 0x146, [IntPtr]::Zero, [IntPtr]::Zero)
+    $out = @()
+    for ($i = 0; $i -lt $count; $i++) {
+        $b = New-Object Text.StringBuilder 256
+        [void][W]::SendMessage($combo, 0x148 <#CB_GETLBTEXT#>, [IntPtr]$i, $b)
+        $out += $b.ToString()
+    }
+    ,$out
+}
+function Pick([IntPtr]$surface, [string]$name) {
+    $at = [array]::IndexOf((PickerItems $surface), $name)
+    if ($at -lt 0) { throw "no profile $name in the picker" }
+    $combo = Ctl $surface $ID_PROFILE_PICKER
+    # As choosing by keyboard does: open it, move, Enter. Merely closing it would be a cancel.
+    [void][W]::SendMessage($combo, 0x14F <#CB_SHOWDROPDOWN#>, [IntPtr]1, [IntPtr]::Zero)
+    [void][W]::SendMessage($combo, 0x14E, [IntPtr]$at, [IntPtr]::Zero)
+    PressKey $combo 0x0D <#VK_RETURN#>
+    Start-Sleep -Milliseconds 400; Sync $surface
+}
+function Picked([IntPtr]$surface) { Sync $surface; Txt $surface $ID_PROFILE_PICKER }
+function NewProfile([string]$name, [string]$pw) {
+    Type-Into $main $ID_PROFILE_NAME $name
+    Type-Into $main $ID_MASTER $pw; Type-Into $main $ID_CONFIRM $pw
+    Click $main $ID_OK
+    if (-not (WaitFor { Has $main $ID_SEARCH } 10000)) { throw "creating $name failed: $(Txt $main $ID_ERR)" }
+}
+function Unlock([IntPtr]$surface, [string]$pw) {
+    Type-Into $surface $ID_MASTER $pw
+    Click $surface $ID_OK
+    WaitFor { Has $surface $ID_SEARCH } 10000
+}
+function LockApp { Click $main $ID_LOCK; if (-not (WaitFor { Has $main $ID_PROFILE_PICKER })) { throw 'did not lock' } }
+function FolderOf([string]$name) {
+    Get-ChildItem (Join-Path $DATA 'profiles') -Directory | Where-Object {
+        (Test-Path (Join-Path $_.FullName 'vault.db')) -and (Get-Content -Raw -Encoding UTF8 (Join-Path $_.FullName 'name')).Trim() -eq $name
+    } | Select-Object -First 1
+}
+function FindModal {
+    [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+}
+function FindBox([int]$processId) {
+    [W]::TopLevel([uint32]$processId) | Where-Object { [W]::Cls($_) -eq '#32770' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+}
+function OpenPopup {
+    Start-Sleep -Milliseconds 300
+    [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
+    if (-not (WaitFor { [W]::IsWindowVisible($popup) })) { throw 'the popup did not open' }
+    Sync $popup
+}
+function OpenProfileSettings {
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_PROFILE })
+    Click $main $ID_NAV_PROFILE
+    if (-not (WaitFor { Has $main $ID_PROFILE_DELETE })) { throw 'Profile settings did not open' }
+}
+# The settings fit test: the control's whole box is inside the window.
+function Inside([IntPtr]$window, [int]$id) {
+    $outer = New-Object W+RECT; $inner = New-Object W+RECT
+    [void][W]::GetWindowRect($window, [ref]$outer)
+    [void][W]::GetWindowRect((Ctl $window $id), [ref]$inner)
+    ($inner.R -gt $inner.L) -and ($inner.L -ge $outer.L) -and ($inner.R -le $outer.R) -and ($inner.T -ge $outer.T) -and ($inner.B -le $outer.B)
+}
+# X on the main window: does it quit, or hide to the tray? A hidden one is brought back.
+function XQuits {
+    [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void](WaitFor { $proc.HasExited -or -not [W]::IsWindowVisible($main) } 5000)
+    if ($proc.WaitForExit(1500)) { return $true }
+    $again = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA`"") -PassThru
+    [void]$again.WaitForExit(6000)
+    [void](WaitFor { [W]::IsWindowVisible($main) })
+    Start-Sleep -Milliseconds 300
+    return $false
+}
+
+# ---- Which parts to run.
+$PARTS = @('main', 'import', 'profiles')
+$selected = if ($Only) { $Only -split ',' } else { $PARTS }
+foreach ($part in $selected) { if ($PARTS -notcontains $part) { throw "no part named $part" } }
+function Part([string]$name) { $selected -contains $name }
+
 $savedClipboard = $null
 $hadText = $false
 try { $hadText = [Windows.Forms.Clipboard]::ContainsText(); if ($hadText) { $savedClipboard = [Windows.Forms.Clipboard]::GetText() } } catch {}
@@ -271,6 +390,7 @@ $PW1 = 'Sw0rdf1sh!-e2e-only'
 $PW2 = "p@ss w$([char]0xF6)rd-$([char]0x65E5)$([char]0x672C)$([char]0x8A9E)-" + [char]::ConvertFromUtf32(0x1F511)
 
 try {
+    if (Part 'main') {
     Write-Output 'First run'
     Launch
     Check 'setup page shows when no vault exists' (Has $main $ID_CONFIRM)
@@ -876,7 +996,8 @@ if ($CloseWindow) {
         $script:peekOut = Join-Path $WORK ('peek-' + [guid]::NewGuid() + '.txt')
         $peekArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$peekScript`"", '-TargetPid', $target, '-Out', "`"$script:peekOut`"")
         if ($action) { $peekArgs += "-$action" }
-        Start-Process powershell.exe -ArgumentList $peekArgs -WindowStyle Hidden -Wait
+        # The shell running this script: powershell.exe, or pwsh.exe under Wine.
+        Start-Process ((Get-Process -Id $PID).Path) -ArgumentList $peekArgs -WindowStyle Hidden -Wait
         Get-Content -Raw -Encoding UTF8 -LiteralPath $script:peekOut
     }
     # The helper occasionally ends without confirming that it sent anything, and
@@ -944,10 +1065,10 @@ if ($CloseWindow) {
     Check 'the terminal shows no secrets either' (-not ($screen.Contains($NEW_MASTER) -or $screen.Contains($PW1) -or $screen.Contains('CANARY')))
     [IO.File]::WriteAllText((Join-Path $OutDir 'debug-terminal.txt'), $screen)
     [IO.File]::WriteAllText((Join-Path $OutDir 'debug-log.txt'), $log)
-    $rendered = [string]($screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1)
+    $rendered = '' + ($screen -split "`n" | Where-Object { $_ -match 'decrypted password' } | Select-Object -First 1)
     Check 'escape codes render instead of printing' (-not ($rendered -match '\[3\d?m'))
     Check 'the terminal shows arrows, not mis-decoded UTF-8' ($rendered.Contains([string][char]0x2192))
-    $header = [string]($screen -split "`n" | Where-Object { $_ -match 'time \(s\)' } | Select-Object -First 1)
+    $header = '' + ($screen -split "`n" | Where-Object { $_ -match 'time \(s\)' } | Select-Object -First 1)
     Check 'the column header lines up with the rows' ($rendered -and $header.IndexOf('what') -eq $rendered.IndexOf('decrypted'))
 
     # A password on the clipboard must not outlive the terminal being closed.
@@ -1087,6 +1208,9 @@ if ($CloseWindow) {
     [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
     [void]$proc.WaitForExit(6000)
 
+    } # main
+
+    if (Part 'import') {
     Write-Output 'Import by keyboard'
     $VAULT = Join-Path $WORK 'import.db'
     Launch @()
@@ -1117,6 +1241,9 @@ if ($CloseWindow) {
     [void][W]::PostMessage($main, 0x8004, [IntPtr]::Zero, [IntPtr]::Zero)
     [void]$proc.WaitForExit(6000)
 
+    } # import
+
+    if (Part 'profiles') {
     Write-Output 'Profiles'
     # Uses --data-dir inside the temporary folder, never the real profiles.
     $DATA = Join-Path $WORK 'data dir'
@@ -1124,86 +1251,6 @@ if ($CloseWindow) {
     $ALICE_PW = 'alice master password'
     $BOB_PW = 'bob master password'
     $PALICE = 'pw-only-alice-has'
-    function LaunchData([string[]]$extra = @()) {
-        $script:proc = Start-Process -FilePath $Exe -ArgumentList (@('--data-dir', "`"$DATA`"") + $extra) -PassThru
-        if (-not (WaitFor { (Windows).Count -ge 2 } 10000)) { throw 'profile windows did not appear' }
-        $tops = Windows
-        $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
-        $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
-        if ($extra -notcontains '--tray') { [void](WaitFor { [W]::IsWindowVisible($main) }) }
-        Sync $main
-    }
-    function QuitApp {
-        [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
-        if (-not $proc.WaitForExit(6000)) { throw 'the app did not quit' }
-    }
-    function DarkApplied { ([regex]::Matches((ReadShared $PLOG), 'theme applied: dark')).Count }
-    function PickerItems([IntPtr]$surface) {
-        Sync $surface
-        $combo = Ctl $surface $ID_PROFILE_PICKER
-        $count = [int][W]::SendMessage($combo, 0x146, [IntPtr]::Zero, [IntPtr]::Zero)
-        $out = @()
-        for ($i = 0; $i -lt $count; $i++) {
-            $b = New-Object Text.StringBuilder 256
-            [void][W]::SendMessage($combo, 0x148 <#CB_GETLBTEXT#>, [IntPtr]$i, $b)
-            $out += $b.ToString()
-        }
-        ,$out
-    }
-    function Pick([IntPtr]$surface, [string]$name) {
-        $at = [array]::IndexOf((PickerItems $surface), $name)
-        if ($at -lt 0) { throw "no profile $name in the picker" }
-        $combo = Ctl $surface $ID_PROFILE_PICKER
-        # As choosing by keyboard does: open it, move, Enter. Merely closing it would be a cancel.
-        [void][W]::SendMessage($combo, 0x14F <#CB_SHOWDROPDOWN#>, [IntPtr]1, [IntPtr]::Zero)
-        [void][W]::SendMessage($combo, 0x14E, [IntPtr]$at, [IntPtr]::Zero)
-        PressKey $combo 0x0D <#VK_RETURN#>
-        Start-Sleep -Milliseconds 400; Sync $surface
-    }
-    function Picked([IntPtr]$surface) { Sync $surface; Txt $surface $ID_PROFILE_PICKER }
-    function NewProfile([string]$name, [string]$pw) {
-        Type-Into $main $ID_PROFILE_NAME $name
-        Type-Into $main $ID_MASTER $pw; Type-Into $main $ID_CONFIRM $pw
-        Click $main $ID_OK
-        if (-not (WaitFor { Has $main $ID_SEARCH } 10000)) { throw "creating $name failed: $(Txt $main $ID_ERR)" }
-    }
-    function Unlock([IntPtr]$surface, [string]$pw) {
-        Type-Into $surface $ID_MASTER $pw
-        Click $surface $ID_OK
-        WaitFor { Has $surface $ID_SEARCH } 10000
-    }
-    function LockApp { Click $main $ID_LOCK; if (-not (WaitFor { Has $main $ID_PROFILE_PICKER })) { throw 'did not lock' } }
-    function FolderOf([string]$name) {
-        Get-ChildItem (Join-Path $DATA 'profiles') -Directory | Where-Object {
-            (Test-Path (Join-Path $_.FullName 'vault.db')) -and (Get-Content -Raw -Encoding UTF8 (Join-Path $_.FullName 'name')).Trim() -eq $name
-        } | Select-Object -First 1
-    }
-    function FindModal {
-        [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraModal' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
-    }
-    function FindBox([int]$processId) {
-        [W]::TopLevel([uint32]$processId) | Where-Object { [W]::Cls($_) -eq '#32770' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
-    }
-    function OpenPopup {
-        Start-Sleep -Milliseconds 300
-        [void][W]::PostMessage($main, $WM_TRAY, [IntPtr]::Zero, [IntPtr]$NIN_SELECT)
-        if (-not (WaitFor { [W]::IsWindowVisible($popup) })) { throw 'the popup did not open' }
-        Sync $popup
-    }
-    function OpenProfileSettings {
-        Click $main $ID_SETTINGS
-        [void](WaitFor { Has $main $ID_NAV_PROFILE })
-        Click $main $ID_NAV_PROFILE
-        if (-not (WaitFor { Has $main $ID_PROFILE_DELETE })) { throw 'Profile settings did not open' }
-    }
-    # The settings fit test: the control's whole box is inside the window.
-    function Inside([IntPtr]$window, [int]$id) {
-        $outer = New-Object W+RECT; $inner = New-Object W+RECT
-        [void][W]::GetWindowRect($window, [ref]$outer)
-        [void][W]::GetWindowRect((Ctl $window $id), [ref]$inner)
-        ($inner.R -gt $inner.L) -and ($inner.L -ge $outer.L) -and ($inner.R -le $outer.R) -and ($inner.T -ge $outer.T) -and ($inner.B -le $outer.B)
-    }
-
     LaunchData @('--log-file', "`"$PLOG`"", '--tray')
     Check 'profiles: first run shows the window even with --tray' (WaitFor { [W]::IsWindowVisible($main) })
     Check 'profiles: first run asks for a name' (Has $main $ID_PROFILE_NAME)
@@ -1625,17 +1672,6 @@ if ($CloseWindow) {
     $good = Join-Path (FolderOf 'Ben').FullName 'vault.db'
     QuitApp
 
-    # X on the main window: does it quit, or hide to the tray? A hidden one is brought back.
-    function XQuits {
-        [void][W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-        [void](WaitFor { $proc.HasExited -or -not [W]::IsWindowVisible($main) } 5000)
-        if ($proc.WaitForExit(1500)) { return $true }
-        $again = Start-Process -FilePath $Exe -ArgumentList @('--data-dir', "`"$DATA`"") -PassThru
-        [void]$again.WaitForExit(6000)
-        [void](WaitFor { [W]::IsWindowVisible($main) })
-        Start-Sleep -Milliseconds 300
-        return $false
-    }
     $DATA = Join-Path $WORK 'theme'
     LaunchData
     NewProfile 'Dora' $ALICE_PW
@@ -1742,6 +1778,7 @@ if ($CloseWindow) {
         }
         $proc.Kill(); [void]$proc.WaitForExit(3000)
     }
+    } # profiles
 }
 catch {
     $script:fail++

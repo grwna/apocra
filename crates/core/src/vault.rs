@@ -12,7 +12,7 @@ use crate::crypto::{self, KdfParams, SALT_LEN};
 use crate::import::ImportRow;
 use crate::observe::{self, AccountRef, Blob, Event};
 use crate::query::normalise;
-use crate::settings::{Settings, UiPrefs};
+use crate::settings::{self, Settings, UiPrefs};
 use crate::{DuplicateReason, Error, Result, SecretBuf};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -776,6 +776,7 @@ struct Unlocked {
     registry: TagRegistry,
     tags_sorted: Vec<Tag>,
     settings: Settings,
+    os_lock: bool,
     cache: Option<PlaintextCache>,
     decryptions: u64,
 }
@@ -1334,6 +1335,9 @@ impl Vault {
             .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
             .and_then(|plain| Settings::decode(plain.as_slice()))
             .unwrap_or_default();
+        let os_lock = get_meta(&self.conn, "os_lock")?
+            .and_then(|blob| open(&key, &self.os_lock_aad(), "os-lock", None, &blob).ok())
+            .is_none_or(|plain| settings::decode_os_lock(plain.as_slice()));
         let tags_sorted = registry.public_tags();
         observe::emit(|| Event::Unlocked {
             accounts: accounts.len(),
@@ -1346,6 +1350,7 @@ impl Vault {
             registry,
             tags_sorted,
             settings,
+            os_lock,
             cache: None,
             decryptions: 0,
         });
@@ -1373,6 +1378,10 @@ impl Vault {
 
     fn settings_aad(&self) -> Vec<u8> {
         aad(&self.header.vault_id, "settings", &[])
+    }
+
+    fn os_lock_aad(&self) -> Vec<u8> {
+        aad(&self.header.vault_id, "os-lock", &[])
     }
 
     fn tag_registry_aad(&self) -> Vec<u8> {
@@ -3060,6 +3069,26 @@ impl Vault {
         Ok(())
     }
 
+    /// Whether to lock when the operating system locks or sleeps. It is
+    /// encrypted, so it can't be known while locked.
+    pub fn os_lock(&self) -> Result<bool> {
+        Ok(self.state()?.os_lock)
+    }
+
+    pub fn set_os_lock(&mut self, on: bool) -> Result<()> {
+        let blob = seal(
+            &self.state()?.key,
+            &self.os_lock_aad(),
+            "os-lock",
+            None,
+            &settings::encode_os_lock(on),
+        )?;
+        put_meta(&self.conn, "os_lock", &blob)?;
+        self.state_mut()?.os_lock = on;
+        observe::emit(|| Event::OsLockChanged { on });
+        Ok(())
+    }
+
     /// Re-wraps the vault key under a new master password and updates `key_history`.
     pub fn change_master(&mut self, current: &[u8], new: &[u8]) -> Result<()> {
         self.state()?;
@@ -3985,6 +4014,7 @@ mod tests {
         let prefs = UiPrefs {
             theme: ThemeChoice::Light,
             close_action: CloseAction::Quit,
+            compact: true,
         };
         v.set_ui_prefs(prefs).unwrap();
         drop(v);
@@ -3992,6 +4022,63 @@ mod tests {
         let v = Vault::open(&t.path).unwrap();
         assert!(v.is_locked());
         assert_eq!(v.ui_prefs(), prefs);
+    }
+
+    #[test]
+    fn os_lock_is_on_unless_a_genuine_record_says_off() {
+        let t = TempVault::new();
+        let mut v = t.create();
+        assert!(v.os_lock().unwrap(), "no record");
+        v.set_os_lock(false).unwrap();
+        assert!(!v.os_lock().unwrap());
+        v.lock();
+        assert!(matches!(v.os_lock(), Err(Error::Locked)));
+        assert!(matches!(v.set_os_lock(true), Err(Error::Locked)));
+        v.unlock(MASTER).unwrap();
+        assert!(!v.os_lock().unwrap(), "kept across a lock");
+        v.change_master(MASTER, b"another master password").unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&t.path).unwrap();
+        v.unlock(b"another master password").unwrap();
+        assert!(!v.os_lock().unwrap(), "kept across a password change");
+        assert_eq!(v.settings().unwrap(), Settings::default());
+
+        let key = SecretBuf::from_slice(v.state().unwrap().key.as_slice());
+        let sealed = |field: &str, plain: &[u8]| {
+            let aad = aad(&v.header.vault_id, field, &[]);
+            crypto::seal(&key, &aad, plain).unwrap()
+        };
+        let other_key = SecretBuf::from_slice(&[7; 32]);
+        let forged = crypto::seal(
+            &other_key,
+            &aad(&v.header.vault_id, "os-lock", &[]),
+            &[1, 0],
+        );
+        let mut flipped = sealed("os-lock", &[1, 0]);
+        *flipped.last_mut().unwrap() ^= 1;
+        let cases = [
+            ("forged with another key", forged.unwrap()),
+            ("moved from another field", sealed("settings", &[1, 0])),
+            ("another format", sealed("os-lock", &[2, 0])),
+            ("an unknown value", sealed("os-lock", &[1, 9])),
+            ("too long", sealed("os-lock", &[1, 0, 0])),
+            ("a flipped bit", flipped),
+            ("empty", Vec::new()),
+            ("plaintext", vec![1, 0]),
+        ];
+        drop(v);
+        for (what, blob) in cases {
+            t.raw()
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'os_lock'",
+                    params![blob],
+                )
+                .unwrap();
+            let mut v = Vault::open(&t.path).unwrap();
+            v.unlock(b"another master password").unwrap();
+            assert!(v.os_lock().unwrap(), "{what}");
+        }
     }
 
     #[test]

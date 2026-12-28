@@ -135,6 +135,16 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     );
     vault.delete_secret(&sec_id).unwrap();
 
+    vault.set_os_lock(false).unwrap();
+    let mut prefs = vault.ui_prefs();
+    prefs.compact = true;
+    vault.set_ui_prefs(prefs).unwrap();
+    observe::emit(|| Event::OsLock {
+        cause: "session lock",
+        result: "locking",
+    });
+    observe::emit(|| Event::StartupEntry { state: "on" });
+
     drop(vault);
 
     // Every profile event: only random ids may appear.
@@ -216,6 +226,16 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
             ..
         }
     ));
+
+    for line in [
+        "setting saved: lock when the system locks or sleeps off",
+        "rows compact",
+        "session lock: locking",
+        "start with Windows: on",
+        "encrypted os-lock",
+    ] {
+        assert!(text.contains(line), "missing from the log: {line}");
+    }
 
     // The rest of the lifecycle is there too.
     assert_eq!(count(|e| matches!(e, Event::VaultCreated)), 2);

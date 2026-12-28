@@ -60,6 +60,48 @@ pub enum SettingChange {
 pub enum UiPrefChange {
     Theme(ThemeChoice),
     CloseAction(CloseAction),
+    Compact(bool),
+}
+
+/// What the operating system said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsLockEvent {
+    SessionLock,
+    Suspend,
+    /// In case the suspend wasn't delivered.
+    Resume,
+}
+
+impl OsLockEvent {
+    /// Fixed name for the observability log.
+    pub fn name(self) -> &'static str {
+        match self {
+            OsLockEvent::SessionLock => "session lock",
+            OsLockEvent::Suspend => "suspend",
+            OsLockEvent::Resume => "resume",
+        }
+    }
+}
+
+/// What [`Controller::on_os_lock`] did, for the UI to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsLockOutcome {
+    /// It was unlocked and is now locked: tear down what showed its data.
+    Locked,
+    /// Any pending unlock is cancelled: wipe master passwords typed but not sent.
+    AlreadyLocked,
+    /// Unlocked, with the setting off.
+    Ignored,
+}
+
+impl OsLockOutcome {
+    fn name(self) -> &'static str {
+        match self {
+            OsLockOutcome::Locked => "locking",
+            OsLockOutcome::AlreadyLocked => "already locked, cancelled any unlock",
+            OsLockOutcome::Ignored => "staying unlocked, the setting is off",
+        }
+    }
 }
 
 /// A point in the controller's history. Locking, switching profile and shutting
@@ -176,6 +218,11 @@ impl Controller {
     /// Puts the open vault's preferences into effect.
     fn adopt_prefs(&mut self) {
         self.prefs = self.vault.as_ref().map(Vault::ui_prefs).unwrap_or_default();
+    }
+
+    /// The lock setting, or `None` while locked: it is encrypted.
+    pub fn os_lock(&self) -> Option<bool> {
+        self.vault.as_ref().and_then(|v| v.os_lock().ok())
     }
 
     pub fn account(&self, id: &AccountId) -> Option<&Account> {
@@ -378,6 +425,32 @@ impl Controller {
             platform.cancel_timer(timer);
         }
         true
+    }
+
+    /// The operating system locked or slept. While locked the setting can't be
+    /// read, so it then always fails safe: a key still being derived must not
+    /// open the vault behind the system's lock screen.
+    pub fn on_os_lock(&mut self, platform: &dyn Platform, event: OsLockEvent) -> OsLockOutcome {
+        let outcome = match self.os_lock() {
+            Some(false) => OsLockOutcome::Ignored,
+            Some(true) => OsLockOutcome::Locked,
+            None => OsLockOutcome::AlreadyLocked,
+        };
+        observe::emit(|| Event::OsLock {
+            cause: event.name(),
+            result: outcome.name(),
+        });
+        match outcome {
+            OsLockOutcome::Ignored => {}
+            OsLockOutcome::Locked => {
+                self.lock(platform);
+            }
+            OsLockOutcome::AlreadyLocked => {
+                self.end_generation();
+                self.clear_clipboard(platform);
+            }
+        }
+        outcome
     }
 
     /// Decrypts (or hits cache) and copies the account's password, arming the
@@ -739,6 +812,19 @@ impl Controller {
         self.set_settings(settings, platform)
     }
 
+    pub fn set_os_lock(&mut self, on: bool) -> Result<bool, String> {
+        let Some(vault) = self.vault.as_mut() else {
+            return Ok(false);
+        };
+        match vault.set_os_lock(on) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                report_failure("saving the lock setting", &e);
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn set_ui_prefs(&mut self, prefs: UiPrefs) -> Result<bool, String> {
         let Some(vault) = self.vault.as_mut() else {
             return Ok(false);
@@ -760,6 +846,7 @@ impl Controller {
         match change {
             UiPrefChange::Theme(t) => prefs.theme = t,
             UiPrefChange::CloseAction(a) => prefs.close_action = a,
+            UiPrefChange::Compact(on) => prefs.compact = on,
         }
         self.set_ui_prefs(prefs)
     }
