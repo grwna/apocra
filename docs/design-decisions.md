@@ -105,6 +105,67 @@ The parser is written in `crates/core/src/import.rs` with no external CSV
 dependency so every copy of plaintext stays in `SecretBuf` / `Zeroizing` and
 errors never echo values from the file.
 
+### The lock setting is a record of its own
+
+`Settings::decode` in 0.1.0 throws away a record of another length, and with it
+every security setting. A separate sealed `meta` key is ignored and kept by
+0.1.0. Compact rows is instead a byte on the unencrypted preferences, as it
+reveals and protects nothing.
+
+### A system lock while locked always fails safe
+
+The setting is encrypted, so it is unknown during a key derivation. Treating it
+as on costs retyping a password. Treating it as off could open the vault behind
+the system's lock screen.
+
+### The registry is the only record of Start with Windows
+
+A stored copy could disagree with it. Windows' `StartupApproved` format is
+undocumented, so it is only read, and anything unrecognised counts as enabled.
+
+## Profiles
+
+### Pick a name, then type the password
+With the password alone, creating a profile would have to refuse passwords
+already in use (revealing that they open another vault), every guess would be
+tried against everyone, a forgotten profile could not be identified, and
+unlocking would cost one key derivation per profile. **Cost:** names are visible.
+
+### A folder per profile, named by a random id
+Renaming never moves files, and no path is built from typed text. The vault
+format does not change, so a profile is just a vault.
+
+### Preferences act only from the last unlocked profile
+Picking in the dropdown is not logging in, so it must not restyle the window or
+change what X does. Everything that acts before unlocking (all of `UiPrefs`)
+comes from the profile last unlocked. With no record it is the defaults, unless
+there is only one profile, such as a vault just adopted. Once that profile is
+deleted or removed it is the defaults, the same as after a restart.
+`Controller::ui_prefs` is the only accessor, so a new preference follows the rule
+without extra code. The invalid-vault screen's X always quits: that belongs to
+the screen and is no setting. **Cost:** the lock screen doesn't preview the
+picked profile's preferences.
+
+### The name outside the vault
+A profile with an invalid vault can still be listed and replaced.
+
+### An existing vault is moved, and stray ones adopted
+One storage layout. **Cost:** 0.1.0 then shows first-run setup, so the changelog
+says where the vault went, and a vault made there later is adopted as another
+profile. Adoption lets SQLite settle the journal and then makes one rename: a
+database parted from its hot journal looks healthy and holds half a transaction.
+
+### Start fresh moves nothing until Create
+Cancel must not make a profile vanish from the list.
+
+### The exact schema is required
+Comparing only table names is not enough: a foreign key with a cascade inside
+the five normal tables could make deleting an account delete a secret.
+**Cost:** any edit to a table definition needs a migration.
+
+### No recovery key
+Considered and declined. Remove profile moves a forgotten profile aside.
+
 ## UI construction
 
 ### Apocra visual restyle with native controls

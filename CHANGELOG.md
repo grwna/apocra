@@ -6,6 +6,74 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+*New features in this version have been tested under Wine and not yet fully tested on
+Windows.*
+
+### Added
+
+- **Profiles:** several people sharing one Windows login can each keep a private
+  vault. Pick a profile on the lock screen or in the tray popup. Add one, or
+  remove one by typing its name (moved aside, not erased), on the lock screen.
+  Rename or permanently delete your own under **Settings → Profile**.
+  The lock screen uses the theme and X button choice of the profile last
+  unlocked. Picking another changes neither until it is unlocked.
+- `--data-dir <path>` keeps the profiles somewhere other than `%APPDATA%\Apocra`.
+- **Lock when Windows locks or sleeps**, on by default, under **Settings →
+  Security**. Apocra locks at once and clears what it copied.
+- **Start with Windows**, off by default, under **Settings → General**: starts
+  hidden in the tray at sign-in.
+- **Compact rows**, off by default, under **Settings → Appearance**: one line for
+  each account and secret. Compact secrets show no value and no Show button.
+- The exe carries its name and version, which Windows shows in Task Manager and
+  Startup settings.
+
+### Changed
+
+- **Your existing vault moves.** At first start `%APPDATA%\Apocra\vault.db`
+  becomes a profile named "Default". The vault format is unchanged, but **Apocra
+  0.1.0 will no longer find it and will show first-run setup**. Nothing is lost:
+  the file is in a folder under `%APPDATA%\Apocra\profiles`. A vault created
+  there by 0.1.0 later becomes another profile.
+- **Apocra now locks when Windows locks, sleeps or wakes, also in existing
+  vaults.** Turn it off under Settings → Security to keep the old behaviour.
+- Quit any running older Apocra before upgrading. Until then the vault is not moved.
+- `--vault` means a single vault without profiles, as before. `--vault`,
+  `--data-dir` or `--log-file` without a path, or joined to it with `=`, is now
+  an error.
+- An unknown command-line option is now an error. Before, a misspelt one such as
+  `--data-dri` was ignored, and Apocra opened your real data.
+- With profiles, hiding the window or tray popup clears a master password typed
+  but not submitted, so the next person can't submit it.
+- A question or file dialog that is open when Apocra locks now closes and does
+  nothing.
+
+### Fixed
+
+- Apocra could crash if Windows sent it a message while it was copying, such as a
+  theme change, sign-out, close, or a click on the tray icon.
+- Locking while an unlock was in progress is no longer undone when it finishes.
+- Long confirmation messages are no longer cut off.
+- Settings labels no longer cover their controls in the smallest window. The
+  smallest window is now 600 wide instead of 560.
+- Pressing Enter on the CSV import page could crash Apocra.
+- A settings record of the wrong type in the file no longer stops the vault
+  opening: the defaults apply.
+
+### Security
+
+- Vault files whose internal structure was altered (added triggers, tables,
+  constraints) are refused with the invalid-vault screen. Such files could
+  silently discard saved entries or keep old keys across a password change. This
+  includes vaults whose structure was edited with a database tool.
+- A shown Hidden secret could stay, invisible but readable by other programs,
+  in the list after leaving or filtering it, even though it looked masked. It
+  is now removed at once. This affected 0.1.0.
+- The filter dropdown no longer keeps emails or platforms, invisible but
+  readable by other programs, after a lock. This affected 0.1.0.
+- A key can only ever unlock the vault it was derived for.
+- Profiles give privacy from casual access only: profile names are visible, and
+  anyone using the same Windows login can remove a profile or tamper with files.
+
 ## [0.1.0] - 2026-12-23
 
 Initial public release of Apocra.

@@ -78,7 +78,7 @@ Sentence case everywhere.
 
 - Spacing steps: 4, 8, 12, 16, 24, 32.
 - Panel padding 20; gap between panels 12; page margin 24 (16 in the popup).
-- Control height 36; list row 56; navigation item 48.
+- Control height 36; list row 56, compact 40; navigation item 48.
 - All values pass through DPI scaling.
 
 ## Components
@@ -122,6 +122,8 @@ borders. Active: `selected` fill, SemiBold `text`. Idle: `input` fill, `muted`.
 
 For on/off settings: a square track 40×20 with `border-strong`, holding a square
 thumb. On: `accent-fill` track, white thumb on the right. Always with a text label.
+In a setting row the label is the row's title and also the control's accessible
+name. Keyboard focus: an `accent` outline around the whole control.
 
 ### Panels and setting rows
 
@@ -140,6 +142,11 @@ uses a vertical list on the left with a back arrow above it.
 
 Rows in one bordered `panel`, separated by `divider`. Body title, secondary second
 line, actions on the right. Hover fills the row one step brighter.
+
+**Compact** (a preference): one line 40 high. Body title first, then email ·
+username in secondary with their copy icons. When space is short the title is
+favoured. A compact secret is name then key, with no value, separator or Show.
+The accent stays fixed in both densities.
 
 ### Menus, dialogs, status
 
@@ -171,10 +178,11 @@ are separate assets.
 
 | Page | Layout |
 |---|---|
-| Lock, setup | filled shield-key, `Apocra is locked` heading, then a centred panel no wider than 400, fields stacked, one primary button |
+| Profile pages | Add profile and Start fresh follow Lock, setup. Remove and Delete profile follow Edit, with a Danger main button |
+| Lock, setup | with profiles, a Profile dropdown above the password, and Add profile (outline) and Remove profile (danger) on their own row; filled shield-key, `Apocra is locked` heading, then a centred panel no wider than 400, fields stacked, one primary button |
 | Account list | `bar` with search and icon buttons; list panel below; `Copy` action; status at the foot |
 | Edit | title, then one panel of labelled fields; Save (primary) and Cancel (outline) |
-| Settings | side navigation (General, Security, Appearance) and grouped panels |
+| Settings | side navigation (General, Security, Appearance, and Profile with profiles) and grouped panels |
 | Popup | list layout at 16 margin, no side navigation |
 
 Use a custom flat title bar: a small shield-key mark and `Apocra` on the left;

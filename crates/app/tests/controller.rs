@@ -12,8 +12,9 @@ use apocra_app::text::{
 };
 use apocra_app::{
     BackAction, CLIPBOARD_RETRY_MS, Cleared, Controller, CopyKind, CopyOutcome, FEEDBACK_MS,
-    ListTab, Options, Page, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange,
-    SettingsSection, Timer, TimerEffect, UiPrefChange,
+    ListTab, Location, Options, OsLockEvent, OsLockOutcome, Page, Platform, REVEAL_MS,
+    SHUTDOWN_CLIPBOARD_ATTEMPTS, SettingChange, SettingsSection, Timer, TimerEffect, UiPrefChange,
+    UnlockOutcome,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -473,6 +474,7 @@ fn form_validation_and_actions_match_expected_messages() {
     let prefs = UiPrefs {
         theme: ThemeChoice::Dark,
         close_action: CloseAction::Quit,
+        compact: true,
     };
     assert_eq!(ctrl.set_ui_prefs(prefs), Ok(true));
     assert_eq!(ctrl.ui_prefs(), prefs);
@@ -617,6 +619,7 @@ fn single_setting_and_ui_pref_updates_preserve_other_fields() {
         UiPrefs {
             theme: ThemeChoice::System,
             close_action: CloseAction::Quit,
+            compact: false,
         }
     );
 
@@ -629,34 +632,113 @@ fn single_setting_and_ui_pref_updates_preserve_other_fields() {
         UiPrefs {
             theme: ThemeChoice::Dark,
             close_action: CloseAction::Quit,
+            compact: false,
         }
     );
 }
 
 #[test]
 fn options_parsing_handles_flags_and_defaults() {
-    let default = || PathBuf::from("/default/vault.db");
+    let default = || PathBuf::from("/default");
+    let parse = |args: &[&str]| Options::parse(args.iter().map(OsString::from), default);
 
-    let empty = Options::parse(Vec::<OsString>::new(), default);
-    assert_eq!(empty.vault, PathBuf::from("/default/vault.db"));
+    let empty = parse(&[]).unwrap();
+    assert_eq!(empty.location, Location::DataDir(PathBuf::from("/default")));
     assert!(!empty.start_in_tray);
     assert!(!empty.debug);
     assert_eq!(empty.log_file, None);
 
-    let args = vec![
-        OsString::from("--tray"),
-        OsString::from("--vault"),
-        OsString::from("my.db"),
-        OsString::from("--log-file"),
-        OsString::from("out.log"),
-    ];
-    let parsed = Options::parse(args, default);
+    let parsed = parse(&["--tray", "--vault", "my.db", "--log-file", "out.log"]).unwrap();
     assert!(parsed.start_in_tray);
     assert!(parsed.debug);
-    assert!(parsed.vault.ends_with("my.db"));
-    assert!(parsed.vault.is_absolute());
+    let Location::Vault(vault) = parsed.location else {
+        panic!("--vault means single-vault mode");
+    };
+    assert!(vault.ends_with("my.db") && vault.is_absolute());
     assert!(parsed.log_file.as_ref().unwrap().ends_with("out.log"));
     assert!(parsed.log_file.as_ref().unwrap().is_absolute());
+
+    let Location::DataDir(dir) = parse(&["--data-dir", "some dir"]).unwrap().location else {
+        panic!("--data-dir means profiles mode");
+    };
+    assert!(dir.ends_with("some dir") && dir.is_absolute());
+    // A trailing separator would otherwise name a second instance.
+    let spelled = |d: &str| match parse(&["--data-dir", d]).unwrap().location {
+        Location::DataDir(dir) => dir.into_os_string(),
+        Location::Vault(_) => panic!("not single-vault mode"),
+    };
+    assert_eq!(spelled("data/"), spelled("data"));
+}
+
+#[test]
+fn unknown_options_never_open_the_default() {
+    for args in [
+        &["--data-dri", "d"][..],
+        &["--valut", "v.db"],
+        &["--TRAY"],
+        &["-debug"],
+        &["/tray"],
+        &["--help"],
+        &[""],
+        &["--tray", "stray"],
+        // An unquoted path with a space: the second half must not be dropped.
+        &["--data-dir", "my", "data"],
+        &["--vault", "v.db", "--nope"],
+    ] {
+        let parsed = Options::parse(args.iter().map(OsString::from), || {
+            panic!("the default must not be used")
+        });
+        assert!(parsed.is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn an_unknown_option_is_named_but_not_at_any_length() {
+    let refuse = |arg: &str| {
+        Options::parse([OsString::from(arg)], PathBuf::new)
+            .unwrap_err()
+            .to_string()
+    };
+    let message = refuse("--data-dri");
+    assert!(message.contains("--data-dri"));
+    for valid in ["--vault", "--data-dir", "--tray", "--debug", "--log-file"] {
+        assert!(message.contains(valid), "{valid} should be suggested");
+    }
+    assert!(refuse(&"x".repeat(5000)).chars().count() < 300);
+}
+
+#[test]
+fn vault_wins_over_data_dir_in_either_order() {
+    for args in [
+        ["--vault", "v.db", "--data-dir", "d"],
+        ["--data-dir", "d", "--vault", "v.db"],
+    ] {
+        let parsed = Options::parse(args.map(OsString::from), PathBuf::new).unwrap();
+        assert!(matches!(parsed.location, Location::Vault(_)));
+    }
+}
+
+#[test]
+fn a_path_option_without_a_value_never_opens_the_default() {
+    for args in [
+        &["--vault"][..],
+        &["--data-dir"],
+        &["--vault", ""],
+        &["--data-dir", ""],
+        &["--data-dir", "--debug"],
+        &["--vault", "--tray"],
+        &["--vault", "v.db", "--data-dir"],
+        &["--log-file"],
+        &["--log-file", "--data-dir", "d"],
+        &["--data-dir=d"],
+        &["--vault=v.db"],
+        &["--log-file=out.log"],
+    ] {
+        let parsed = Options::parse(args.iter().map(OsString::from), || {
+            panic!("the default must not be used")
+        });
+        assert!(parsed.is_err(), "{args:?}");
+    }
 }
 
 #[test]
@@ -827,4 +909,206 @@ fn secrets_controller_save_copy_reveal_filter_and_delete() {
     assert_eq!(ctrl.delete_secret(&hidden_id), Ok(true));
     assert!(ctrl.secret(&hidden_id).is_none());
     assert_eq!(ctrl.secrets().len(), 1);
+}
+
+#[test]
+fn a_lock_during_key_derivation_is_not_undone() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    assert!(ctrl.lock(&p));
+
+    let requested = ctrl.generation();
+    let key = ctrl
+        .unlock_request()
+        .expect("request")
+        .derive(b"correct-horse");
+    // Already locked, so nothing to tear down, but the pending unlock must die.
+    assert!(!ctrl.lock(&p));
+    assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Stale);
+    assert!(ctrl.is_locked());
+
+    let requested = ctrl.generation();
+    let key = ctrl
+        .unlock_request()
+        .expect("request")
+        .derive(b"correct-horse");
+    assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Unlocked);
+    assert!(!ctrl.is_locked());
+}
+
+#[test]
+fn shutdown_during_key_derivation_leaves_the_vault_locked() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.lock(&p);
+    let requested = ctrl.generation();
+    let key = ctrl
+        .unlock_request()
+        .expect("request")
+        .derive(b"correct-horse");
+    ctrl.shutdown(&p);
+    assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Stale);
+    assert!(ctrl.is_locked());
+}
+
+#[test]
+fn a_dialog_answer_is_void_after_lock_and_unlock() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    let opened = ctrl.generation();
+    assert!(ctrl.still_unlocked_since(opened));
+    ctrl.lock(&p);
+    assert!(!ctrl.still_unlocked_since(opened));
+    let requested = ctrl.generation();
+    let key = ctrl
+        .unlock_request()
+        .expect("request")
+        .derive(b"correct-horse");
+    assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Unlocked);
+    assert!(!ctrl.still_unlocked_since(opened));
+}
+
+const OS_LOCK_EVENTS: [OsLockEvent; 3] = [
+    OsLockEvent::SessionLock,
+    OsLockEvent::Suspend,
+    OsLockEvent::Resume,
+];
+
+/// An unlocked controller with a password on the clipboard.
+fn copied(dir: &TempDir, p: &FakePlatform) -> Controller {
+    let mut ctrl = make_controller(dir, p);
+    add(
+        &mut ctrl,
+        "GitHub",
+        "a@example.test",
+        "",
+        b"os-lock-pass",
+        &[],
+    );
+    let id = ctrl.accounts()[0].id;
+    assert!(matches!(
+        ctrl.copy_password(p, &id),
+        CopyOutcome::Copied { .. }
+    ));
+    assert!(ctrl.is_clip_pending());
+    ctrl
+}
+
+#[test]
+fn os_lock_on_locks_and_clears_the_clipboard_at_once() {
+    for event in OS_LOCK_EVENTS {
+        let dir = TempDir::new();
+        let p = FakePlatform::new(0);
+        let mut ctrl = copied(&dir, &p);
+        let before = ctrl.generation();
+        assert_eq!(ctrl.on_os_lock(&p, event), OsLockOutcome::Locked);
+        assert!(ctrl.is_locked(), "{event:?}");
+        assert!(!ctrl.is_clip_pending(), "{event:?}");
+        assert_ne!(ctrl.generation(), before, "open dialogs are outdated");
+        for timer in [Timer::AutoLock, Timer::Cache, Timer::Clipboard] {
+            assert_eq!(p.timer(timer), None, "{event:?} {timer:?}");
+        }
+    }
+}
+
+#[test]
+fn os_lock_off_does_nothing_while_unlocked() {
+    for event in OS_LOCK_EVENTS {
+        let dir = TempDir::new();
+        let p = FakePlatform::new(0);
+        let mut ctrl = copied(&dir, &p);
+        assert_eq!(ctrl.set_os_lock(false), Ok(true));
+        let before = ctrl.generation();
+        assert_eq!(ctrl.on_os_lock(&p, event), OsLockOutcome::Ignored);
+        assert!(!ctrl.is_locked(), "{event:?}");
+        assert!(
+            ctrl.still_unlocked_since(before),
+            "open dialogs still count"
+        );
+        assert!(ctrl.is_clip_pending());
+        assert_eq!(p.clear_calls.get(), 0);
+        assert!(p.timer(Timer::AutoLock).is_some());
+    }
+}
+
+#[test]
+fn os_lock_while_locked_cancels_a_pending_unlock_whatever_the_setting() {
+    for on in [true, false] {
+        for event in OS_LOCK_EVENTS {
+            let dir = TempDir::new();
+            let p = FakePlatform::new(0);
+            let mut ctrl = make_controller(&dir, &p);
+            ctrl.set_os_lock(on).unwrap();
+            ctrl.lock(&p);
+
+            let requested = ctrl.generation();
+            let key = ctrl.unlock_request().unwrap().derive(b"correct-horse");
+            assert_eq!(ctrl.on_os_lock(&p, event), OsLockOutcome::AlreadyLocked);
+            assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Stale);
+            assert!(ctrl.is_locked(), "{on} {event:?}");
+
+            let requested = ctrl.generation();
+            let key = ctrl.unlock_request().unwrap().derive(b"correct-horse");
+            assert_eq!(ctrl.finish_unlock(requested, key), UnlockOutcome::Unlocked);
+        }
+    }
+}
+
+#[test]
+fn os_lock_while_locked_clears_what_a_busy_clipboard_kept() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = copied(&dir, &p);
+    p.clear_result.set(Cleared::Busy);
+    assert!(ctrl.lock(&p));
+    assert!(ctrl.is_clip_pending());
+    p.clear_result.set(Cleared::Done);
+    assert_eq!(
+        ctrl.on_os_lock(&p, OsLockEvent::SessionLock),
+        OsLockOutcome::AlreadyLocked
+    );
+    assert!(!ctrl.is_clip_pending());
+}
+
+#[test]
+fn os_lock_without_a_vault_still_ends_the_session() {
+    let p = FakePlatform::new(0);
+    let mut ctrl = Controller::new(None, 0);
+    let before = ctrl.generation();
+    assert_eq!(
+        ctrl.on_os_lock(&p, OsLockEvent::Resume),
+        OsLockOutcome::AlreadyLocked
+    );
+    assert_ne!(ctrl.generation(), before);
+    assert_eq!(ctrl.set_os_lock(false), Ok(false));
+}
+
+#[test]
+fn compact_rows_change_alone() {
+    let dir = TempDir::new();
+    let p = FakePlatform::new(0);
+    let mut ctrl = make_controller(&dir, &p);
+    ctrl.update_ui_pref(UiPrefChange::Theme(ThemeChoice::Dark))
+        .unwrap();
+    ctrl.update_ui_pref(UiPrefChange::Compact(true)).unwrap();
+    assert!(ctrl.ui_prefs().compact);
+    assert_eq!(ctrl.ui_prefs().theme, ThemeChoice::Dark);
+    ctrl.update_ui_pref(UiPrefChange::CloseAction(CloseAction::Quit))
+        .unwrap();
+    assert!(ctrl.ui_prefs().compact);
+}
+
+#[test]
+fn options_record_whether_a_data_folder_was_given() {
+    let parse = |args: &[&str]| {
+        Options::parse(args.iter().map(OsString::from), || PathBuf::from("default"))
+            .unwrap()
+            .data_dir_given
+    };
+    assert!(!parse(&[]));
+    assert!(!parse(&["--tray"]));
+    assert!(parse(&["--tray", "--data-dir", "somewhere"]));
 }

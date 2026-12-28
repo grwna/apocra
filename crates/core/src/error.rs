@@ -18,6 +18,8 @@ pub enum DuplicateReason {
 pub enum Error {
     /// The master password did not open the vault.
     WrongPassword,
+    /// A derived key was offered to a vault other than the one it came from.
+    KeyMismatch,
     /// An operation that needs the vault key ran while locked.
     Locked,
     /// Ciphertext failed authentication: damaged or tampered with.
@@ -44,6 +46,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::WrongPassword => f.write_str("Wrong master password."),
+            Error::KeyMismatch => f.write_str("The vault changed while unlocking. Try again."),
             Error::Locked => f.write_str("The vault is locked."),
             Error::Corrupt => f.write_str("This entry is damaged or has been tampered with."),
             Error::UnsupportedFormat => f.write_str("This file is not a supported vault."),
@@ -77,6 +80,7 @@ impl Error {
     pub fn kind(&self) -> &'static str {
         match self {
             Error::WrongPassword => "wrong password",
+            Error::KeyMismatch => "key from another vault",
             Error::Locked => "locked",
             Error::Corrupt => "failed authentication",
             Error::UnsupportedFormat => "unsupported format",

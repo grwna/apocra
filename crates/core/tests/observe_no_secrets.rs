@@ -8,6 +8,8 @@ use apocra::observe::{self, Event, Sink};
 use apocra::{AccountDraft, Rename, SecretDraft, SecretLevel, Settings, Vault};
 use std::sync::{Arc, Mutex};
 
+const PROFILE_NAME: &str = "CANARY-profile-name";
+const PROFILE_RENAMED: &str = "CANARY-profile-renamed";
 const MASTER: &str = "CANARY-master-password";
 const NEW_MASTER: &str = "CANARY-second-master";
 const PLATFORM: &str = "CANARY-platform";
@@ -133,7 +135,29 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
     );
     vault.delete_secret(&sec_id).unwrap();
 
+    vault.set_os_lock(false).unwrap();
+    let mut prefs = vault.ui_prefs();
+    prefs.compact = true;
+    vault.set_ui_prefs(prefs).unwrap();
+    observe::emit(|| Event::OsLock {
+        cause: "session lock",
+        result: "locking",
+    });
+    observe::emit(|| Event::StartupEntry { state: "on" });
+
     drop(vault);
+
+    // Every profile event: only random ids may appear.
+    let store = apocra::Profiles::new(dir.join("data"));
+    let (first, unlocked) = store.create(PROFILE_NAME, MASTER.as_bytes(), None).unwrap();
+    drop(unlocked);
+    store.report_selected(first.id);
+    store.rename(first.id, PROFILE_RENAMED).unwrap();
+    store.remove_aside(first.id, "20260101-000000").unwrap();
+    let stray = dir.join("data").join("vault.db");
+    std::fs::copy(&path, &stray).unwrap();
+    let adopted = store.adopt_single_vault().unwrap().unwrap();
+    store.delete(adopted.id).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     let events = capture.0.lock().unwrap().clone();
@@ -141,6 +165,8 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
 
     // No secret, in the clear or as hex, in either rendering of any event.
     for secret in [
+        PROFILE_NAME,
+        PROFILE_RENAMED,
         MASTER,
         NEW_MASTER,
         PLATFORM,
@@ -201,8 +227,28 @@ fn a_full_session_is_observable_and_leaks_no_secrets() {
         }
     ));
 
+    for line in [
+        "setting saved: lock when the system locks or sleeps off",
+        "rows compact",
+        "session lock: locking",
+        "start with Windows: on",
+        "encrypted os-lock",
+    ] {
+        assert!(text.contains(line), "missing from the log: {line}");
+    }
+
     // The rest of the lifecycle is there too.
-    assert_eq!(count(|e| matches!(e, Event::VaultCreated)), 1);
+    assert_eq!(count(|e| matches!(e, Event::VaultCreated)), 2);
+    for happened in [
+        count(|e| matches!(e, Event::ProfileSelected { .. })),
+        count(|e| matches!(e, Event::ProfileCreated { .. })),
+        count(|e| matches!(e, Event::ProfileRenamed { .. })),
+        count(|e| matches!(e, Event::ProfileRemoved { .. })),
+        count(|e| matches!(e, Event::ProfileAdopted { .. })),
+        count(|e| matches!(e, Event::ProfileDeleted { .. })),
+    ] {
+        assert_eq!(happened, 1);
+    }
     assert_eq!(count(|e| matches!(e, Event::UnlockRejected)), 1);
     assert_eq!(count(|e| matches!(e, Event::Locked { .. })), 1);
     assert_eq!(count(|e| matches!(e, Event::MasterPasswordChanged)), 1);

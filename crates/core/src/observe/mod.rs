@@ -15,7 +15,7 @@ pub mod event;
 mod format;
 mod writer;
 
-pub use event::{AccountRef, Actor, Blob, Event, Window};
+pub use event::{AccountRef, Actor, Blob, Event, ProfileRef, Window};
 pub use writer::{BackgroundWriter, Output};
 
 use std::sync::OnceLock;

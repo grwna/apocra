@@ -39,14 +39,82 @@ Bank,,alice01,"has,comma and ""quotes"""
 > passwords or changing separators/encoding), so editing CSV files in a plain
 > text editor is safer.
 
+## Profiles
+
+The lock screen, in both the window and the tray popup, has a **Profile** list.
+It starts on the last profile unlocked. Choosing another clears what was typed
+and nothing else: **settings that act before unlocking (theme and X button) stay
+those of the profile last unlocked** until another is unlocked. If that profile
+is deleted or removed, they go back to the defaults (System, tray). The X on the
+invalid-vault screen always quits.
+
+| To | Do this |
+|---|---|
+| Add | Lock screen → **Add profile**: name, master password, confirmation |
+| Switch | **Lock**, then choose another name |
+| Rename | **Settings → Profile** → change the name → **Rename** |
+| Delete for good | **Settings → Profile → Delete profile** → master password → confirm |
+| Start over after forgetting the password | Lock screen → **Remove profile** → type its name. The folder is moved to `removed\`, not erased |
+
+A master password typed but not submitted is cleared when the window or popup
+is hidden.
+
+Names are 1–32 characters and unique, ignoring case. They can be seen without
+unlocking. Each profile has its own accounts, secrets, tags, settings, theme
+and row style.
+Profile management is not shown with `--vault`.
+
+To restore a removed profile, quit Apocra, move its folder from `removed\` back
+into `profiles\`, and rename it to the 16 characters before the first `-`.
+
+## Lock when Windows locks or sleeps
+
+**Settings → Security**, on by default, for each profile. When Windows locks,
+sleeps or wakes, Apocra locks at once and empties the clipboard if it holds
+something Apocra copied.
+
+Turned off, an unlocked profile stays unlocked. While Apocra is *locked* the
+setting can't be read (it is encrypted), so a Windows lock then always cancels
+an unlock in progress and clears a typed master password: type it again.
+
+## Start with Windows
+
+**Settings → General**, off by default. It is one setting for the whole app,
+not per profile, and not shown with `--vault`. Apocra then starts hidden in the
+tray at sign-in, with the data folder that was in use when you turned it on.
+
+- Windows lists it as "Apocra" under Settings → Apps → Startup. If it is turned
+  off there, Apocra shows it off and can only open that page for you: turn it on
+  again there.
+- If you move the exe, start it once from its new place and the entry follows,
+  if the old place was on an internal drive. From a USB or network drive, turn
+  the setting off and on instead.
+  A second copy doesn't take the entry over while the first still exists: turn
+  the setting off and on in the copy you want.
+- Windows limits the entry to 260 characters. With longer paths Apocra says so
+  and leaves it off.
+
+## Compact rows
+
+**Settings → Appearance**, off by default, for each profile. Accounts and
+secrets take one line each in the window and the tray popup. Compact secrets
+show only name and key: **no value, and no Show button**. Copy and search work
+as before. To view a Hidden value, turn compact rows off.
+
 ## Command-line options
 
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the system tray |
-| `--vault <path>` | Use a different vault file (default `%APPDATA%\Apocra\vault.db`) |
+| `--vault <path>` | Use one vault file, without profiles |
+| `--data-dir <path>` | Keep profiles in this folder (default `%APPDATA%\Apocra`). `--vault` wins if both are given |
 | `--debug` | Open a terminal alongside the app showing what it does |
 | `--log-file <path>` | Also save that log to a file (implies `--debug`) |
+
+`--vault`, `--data-dir` and `--log-file` each need a path after a space (not
+`=`). Put quotes around a path with spaces. A missing path, an unknown option or
+a stray word is an error: Apocra says so and opens nothing, rather than opening
+your real data.
 
 Minimise sends the window to the taskbar. Closing with **X** sends it to the
 tray or quits, whichever you choose in **Settings → General** (tray by default).
@@ -63,6 +131,11 @@ deleting the old data, or **Leave** quits.
 If the vault was made by a newer version, the screen says "Made by a newer
 version. Update Apocra." and offers only **Leave**. Update Apocra instead of
 starting fresh.
+
+With profiles, this screen is for the selected profile. **Start fresh** opens the
+new-profile form with the old name filled in and moves nothing until **Create
+profile**; Cancel changes nothing. **Leave** selects another profile, and quits
+only if there is no other. The window's X quits.
 
 ## Debug mode
 

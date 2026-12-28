@@ -3,6 +3,7 @@
 use super::kit::wide;
 use apocra::observe::{self, Event};
 use apocra_app::Cleared;
+use std::cell::Cell;
 use std::ptr::copy_nonoverlapping;
 use std::thread::sleep;
 use std::time::Duration;
@@ -14,6 +15,44 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use zeroize::Zeroizing;
+
+thread_local! {
+    static BUSY: Cell<u32> = const { Cell::new(0) };
+    static ENDING: Cell<bool> = const { Cell::new(false) };
+    static CANCELLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A lock or quit arrived during a copy: that copy must write nothing.
+pub fn cancel_write() {
+    CANCELLED.set(true);
+}
+
+/// True during a clipboard call. `EmptyClipboard` waits for the previous owner
+/// and other threads' sent messages are delivered meanwhile, in the middle of
+/// whatever called it. Handlers must not touch the controller then.
+pub fn is_busy() -> bool {
+    BUSY.get() > 0
+}
+
+/// Windows is ending the session: nothing more may be written.
+pub fn stop_writing() {
+    ENDING.set(true);
+}
+
+struct BusyGuard;
+
+impl BusyGuard {
+    fn new() -> Self {
+        BUSY.set(BUSY.get() + 1);
+        Self
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.set(BUSY.get() - 1);
+    }
+}
 
 /// Another program may hold the clipboard briefly, so wait a little for it.
 fn open(owner: HWND) -> bool {
@@ -74,6 +113,8 @@ pub fn copy_value(owner: HWND, what: &'static str, utf8: &[u8]) -> Result<(), &'
     utf16.extend(text.encode_utf16());
     utf16.push(0);
 
+    let _busy = BusyGuard::new();
+    CANCELLED.set(false);
     if !open(owner) {
         return Err("The clipboard is in use by another program. Try again.");
     }
@@ -81,11 +122,15 @@ pub fn copy_value(owner: HWND, what: &'static str, utf8: &[u8]) -> Result<(), &'
     // pointer passed to put() is valid for the given length.
     let written = unsafe {
         EmptyClipboard();
-        let ok = put(
-            u32::from(CF_UNICODETEXT),
-            utf16.as_ptr().cast(),
-            utf16.len() * 2,
-        );
+        // Read only now: the session can end, or a lock arrive, while
+        // EmptyClipboard waits.
+        let ok = !ENDING.get()
+            && !CANCELLED.get()
+            && put(
+                u32::from(CF_UNICODETEXT),
+                utf16.as_ptr().cast(),
+                utf16.len() * 2,
+            );
         if ok {
             let no: u32 = 0;
             let no_ptr = (&raw const no).cast::<u8>();
@@ -125,6 +170,7 @@ pub fn copy_value(owner: HWND, what: &'static str, utf8: &[u8]) -> Result<(), &'
 /// Returns `Cleared::Busy` if the clipboard was too busy to clear, so the
 /// caller can retry.
 pub fn clear_if_ours(owner: HWND) -> Cleared {
+    let _busy = BusyGuard::new();
     // SAFETY: no preconditions.
     if unsafe { GetClipboardOwner() } != owner {
         observe::emit(|| Event::ClipboardLeftAlone);

@@ -24,6 +24,8 @@ with no installer, webview, separate runtime, or network access.
 - Store accounts with a platform, optional email, optional username, write-only
   password (copyable, never shown after saving), and optional tags. Inline
   suggestions and duplicate protection per platform help keep entries clean.
+- Give each person sharing a Windows login a **profile**: their own vault,
+  master password, settings and theme, picked by name on the lock screen.
 - Keep single-line development credentials and key–value pairs in the **Secrets**
   tab (available in both the main window and tray popup). Each secret uses one
   of three visibility levels: **Visible**, **Hidden** (30-second auto-mask), or
@@ -38,6 +40,8 @@ with no installer, webview, separate runtime, or network access.
 - Configure activity-based auto-lock, plaintext cache expiry, close-button
   behaviour, and Light / Dark / System themes (with Windows High Contrast
   support).
+- Lock when Windows locks or sleeps (on by default), optionally start in the
+  tray when you sign in, and optionally show one-line compact rows.
 - Invalid-vault handling at startup: corrupt, older, or newer vault files show
   an invalid-vault screen instead of exiting or overwriting data.
 
@@ -54,7 +58,34 @@ with no installer, webview, separate runtime, or network access.
 3. Run the executable directly; no installation is needed. *(The binary is
    currently unsigned, so Windows SmartScreen may warn on first launch.)*
 
-Your vault is stored at `%APPDATA%\Apocra\vault.db` by default.
+Profiles are stored under `%APPDATA%\Apocra` by default, each vault at
+`profiles\<id>\vault.db`.
+
+## Profiles
+
+Several people sharing one Windows login can each keep a private vault. Pick a
+name on the lock screen and type that profile's master password. **Add profile**
+is on the lock screen; **Settings → Profile** renames or permanently deletes the
+open one.
+
+**Profiles give privacy from casual access only.** They do not protect against
+someone who copies, deletes or tampers with files, or installs a keylogger, on
+the shared login. Profile names, and how many there are, are visible without a
+password, and anyone at the lock screen can remove any profile.
+
+Upgrading from 0.1.0 turns the existing vault into a profile named "Default".
+Quit the old version first. 0.1.0 cannot see profiles and shows first-run setup.
+
+## Forgotten master password
+
+- A forgotten master password **cannot be recovered or reset** by anyone. There
+  is no recovery key.
+- **Remove profile** on the lock screen does not recover anything. It moves the
+  profile aside so you can start again with an empty one.
+- The moved folder is in `removed\` under the data directory. If the password is
+  remembered later, moving the folder back into `profiles\` and renaming it to
+  just its id (dropping the date at the end) restores it.
+- **Delete** from a profile's own Settings is permanent.
 
 ## Lightweight footprint & benchmarks
 
@@ -107,7 +138,8 @@ Copy the resulting `.exe` to the Windows side before running. Common options:
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the system tray |
-| `--vault <path>` | Use a custom vault path |
+| `--vault <path>` | Use one vault file, without profiles |
+| `--data-dir <path>` | Keep profiles in another folder (`--vault` wins if both are given) |
 | `--debug` | Open a live event terminal alongside the app |
 | `--log-file <path>` | Save debug events to a file (implies `--debug`) |
 
@@ -149,8 +181,8 @@ Accounts (passwords, platforms, emails, usernames), secrets (names, keys,
 values), tags, change history, and security settings are encrypted and bound to
 their vault, row, and field with AAD. Without the password, the file still
 exposes entry and deleted-account counts, ciphertext lengths, total tag-registry
-size, random IDs, KDF costs and salt, and the theme and close-button
-preferences.
+size, random IDs, KDF costs and salt, and the theme, close-button and
+compact-row preferences. Beside the vaults, profile names and their number are visible.
 
 Copied passwords, secret values, emails, and usernames are marked to stay out of
 Windows clipboard history and cloud sync, and cleared on a timer, lock, or quit
@@ -170,7 +202,11 @@ No local password manager fully defends against these:
   buffers, but native edit controls and UI strings cannot be guaranteed wiped.
 - Tampering with ciphertexts is detected, but someone with write access can
   still roll back the vault file or a row to an older valid copy.
-- A forgotten master password cannot be reset or recovered. Back up `vault.db`.
+- A forgotten master password cannot be reset or recovered. Back up the whole
+  data folder.
+- Profiles on a shared login do not protect against that login's other users
+  copying, deleting or tampering with files. Permanent deletion does not
+  guarantee erasure from the disk.
 
 ## License
 

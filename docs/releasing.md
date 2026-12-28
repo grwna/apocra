@@ -25,8 +25,10 @@ Only Windows is built today. Once there is a Linux build:
 ## Release notes
 
 [CHANGELOG.md](../CHANGELOG.md) is the record of what changed, written as the work
-is done. GitHub also generates notes from the history. After publishing, paste
-the version's changelog section above them.
+is done. When publishing, `.github/workflows/release.yml` automatically extracts
+the matching `## [<version>]` section from `CHANGELOG.md` via
+`tools/release_notes.py` and combines it with GitHub's generated PR list,
+compare link, and checksums.
 
 ## Steps
 
@@ -38,14 +40,17 @@ the version's changelog section above them.
 4. Commit, then tag and push:
 
    ```sh
-   git tag v0.1.0 && git push origin v0.1.0
+   git tag vX.Y.Z && git push origin vX.Y.Z
    ```
 
 The workflow runs CI (formatting, both `clippy` commands, native tests, the
-Windows build and the Windows UI tests) first, then builds and publishes
-`apocra-<tag>-windows-x86_64.exe` with `OFL.txt`, `SHA256SUMS` and `SHA512SUMS`. A version
-that differs from the workspace version in the root `Cargo.toml` only warns. An
-existing release is never overwritten: publish a new tag instead.
+Windows build and the Windows UI tests) first, then runs
+`tools/package_release.sh` (which builds, packages, generates checksums, and
+checks the workspace version in the root `Cargo.toml`) to produce
+`apocra-<tag>-windows-x86_64.exe` with `OFL.txt`, `SHA256SUMS` and `SHA512SUMS`,
+and publishes the release with notes assembled by `tools/release_notes.py`. A
+version that differs from the workspace version in the root `Cargo.toml` only
+warns. An existing release is never overwritten: publish a new tag instead.
 
 The toolchain is pinned by `RUST_VERSION` in `release.yml`; keep it in step with
 what you develop on.
@@ -53,7 +58,7 @@ what you develop on.
 ## Verifying a download
 
 ```powershell
-(Get-FileHash .\apocra-v0.1.0-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\apocra-vX.Y.Z-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 The binary is unsigned, so SmartScreen may warn.
