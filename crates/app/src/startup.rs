@@ -92,6 +92,14 @@ pub fn state(value: Option<&str>, approval: Option<&[u8]>) -> StartupState {
     }
 }
 
+/// Whether a stored exe's path can be judged at all: a plain absolute path on a
+/// drive. Not one with variables, which Windows would expand first, nor a share,
+/// which may only be out of reach.
+fn can_be_judged(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    matches!(bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) && !path.contains('%')
+}
+
 /// The command to store at launch in place of one whose exe is gone. An entry
 /// whose exe still exists is never taken over. The stored arguments are kept, so
 /// a copy run on another data folder can't redirect the entry.
@@ -105,7 +113,7 @@ pub fn repair(
         return None;
     }
     let (stored, rest) = split(value?)?;
-    if stored == exe || !is_missing(stored) {
+    if stored == exe || !can_be_judged(stored) || !is_missing(stored) {
         return None;
     }
     limited(format!("{}{rest}", quote(exe).ok()?)).ok()

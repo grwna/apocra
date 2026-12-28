@@ -9,8 +9,10 @@ mod inflate;
 mod kit;
 mod list;
 mod options;
+mod os_events;
 mod pages;
 mod profiles;
+mod startup;
 mod suggest;
 mod tray;
 

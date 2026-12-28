@@ -235,3 +235,25 @@ fn repair_never_writes_a_command_windows_would_cut_short() {
     let long = format!(r"D:\{}\apocra.exe", "x".repeat(260));
     assert_eq!(repair(Some(&old), None, &long, |_| true), None);
 }
+
+#[test]
+fn only_a_plain_drive_path_can_be_repaired() {
+    let new = r"D:\moved\apocra.exe";
+    for stored in [
+        r"%LOCALAPPDATA%\Apocra\apocra.exe",
+        r"C:\%DIR%\apocra.exe",
+        r"\\server\share\apocra.exe",
+        r"\\?\C:\apocra.exe",
+        r"apocra.exe",
+        r"..\apocra.exe",
+        r"C:apocra.exe",
+        r"\apocra.exe",
+        "\u{e9}:\\apocra.exe",
+    ] {
+        let entry = format!("\"{stored}\" --tray");
+        let fixed = repair(Some(&entry), None, new, |path| {
+            panic!("{path} must not even be looked up")
+        });
+        assert_eq!(fixed, None, "{stored}");
+    }
+}

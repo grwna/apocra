@@ -8,6 +8,7 @@ use super::filter_popup::{self, FilterKind};
 use super::kit::*;
 use super::list;
 use super::profiles;
+use super::startup;
 use super::suggest;
 use apocra::observe::{self, AccountRef, Event};
 use apocra::query::normalise;
@@ -27,7 +28,9 @@ use apocra_app::filter::{
 use apocra_app::filter::{
     BTN_ADD_PROFILE, BTN_DELETE_PROFILE, BTN_PROFILE, BTN_REMOVE_PROFILE, BTN_RENAME_PROFILE,
 };
+use apocra_app::filter::{BTN_COMPACT_ROWS, BTN_OS_LOCK, BTN_STARTUP, BTN_STARTUP_SETTINGS};
 use apocra_app::presets::{CACHE_PRESETS, CLIP_PRESETS, LOCK_PRESETS, custom_seconds_label};
+use apocra_app::startup::StartupState;
 use apocra_app::text::{
     MSG_MASTER_CHANGED, break_long_words, delete_confirm_message, delete_secret_confirm_message,
 };
@@ -36,7 +39,9 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::Graphics::Gdi::{
+    HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow,
+};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -110,6 +115,12 @@ pub const ID_THEME_DARK: i32 = 165;
 pub const ID_CLOSE_TRAY: i32 = 166;
 pub const ID_CLOSE_QUIT: i32 = 167;
 
+// New settings plan owns control IDs 176-190.
+pub const ID_OS_LOCK: i32 = 176;
+pub const ID_STARTUP: i32 = 177;
+pub const ID_COMPACT: i32 = 178;
+pub const ID_STARTUP_LINK: i32 = 179;
+
 // CSV import plan owns control IDs 206-212.
 pub const ID_IMPORT_CSV: i32 = 206;
 pub const ID_IMPORT_CHOOSE: i32 = 207;
@@ -144,6 +155,11 @@ const FIELD_HEIGHT: i32 = 34;
 const BUTTON_HEIGHT: i32 = 34;
 const NAV_WIDTH: i32 = 176;
 const NAV_ITEM_HEIGHT: i32 = 48;
+const TOGGLE_WIDTH: i32 = 48;
+const TOGGLE_HEIGHT: i32 = 28;
+
+const HINT_STARTUP: &str = "Opens hidden in the tray at sign-in.";
+const HINT_STARTUP_DISABLED: &str = "Turned off in Windows Settings.";
 const FILTER_PANEL_H: i32 = 52;
 /// A little more than the core's limit, which then explains itself.
 const PROFILE_NAME_LIMIT: usize = 64;
@@ -225,6 +241,35 @@ impl Surface {
             );
         }
         h
+    }
+
+    /// A switch, drawn through NM_CUSTOMDRAW. It is a real checkbox because
+    /// owner-drawn buttons don't keep a check state. `name` isn't drawn: it is
+    /// what a screen reader calls it.
+    fn toggle(&self, id: i32, name: &str, on: bool) -> HWND {
+        let flags = BS_CHECKBOX as u32
+            | BS_PUSHLIKE as u32
+            | WS_TABSTOP
+            // Ends a radio group before it, for the arrow keys.
+            | WS_GROUP
+            | WS_CLIPSIBLINGS;
+        let h = make(self.page_hwnd(), "BUTTON", name, flags, 0, id);
+        Style::Toggle.apply(h);
+        set_font(h, self.font(Style::Toggle));
+        set_checked(h, on);
+        h
+    }
+
+    fn place_toggle(&self, id: i32, x: i32, row_y: i32, row_h: i32) {
+        let d = |v| scale(v, self.dpi.get());
+        let h = d(TOGGLE_HEIGHT);
+        place(
+            self.child(id),
+            x,
+            row_y + (row_h - h) / 2,
+            d(TOGGLE_WIDTH),
+            h,
+        );
     }
 
     fn field(&self, id: i32, cue: &str, secret: bool) -> HWND {
@@ -972,6 +1017,20 @@ impl Surface {
                             prefs.close_action == CloseAction::Quit,
                             false,
                         );
+                        if app().startup.is_some() {
+                            let state = startup::state();
+                            let disabled = state == StartupState::DisabledInWindows;
+                            self.label(ID_LABEL_BASE + 6, BTN_STARTUP, Style::PanelLabel);
+                            self.label(
+                                ID_LABEL_BASE + 7,
+                                startup_hint(disabled),
+                                Style::PanelMuted,
+                            );
+                            self.toggle(ID_STARTUP, BTN_STARTUP, state == StartupState::On);
+                            let link =
+                                self.button(ID_STARTUP_LINK, BTN_STARTUP_SETTINGS, Style::Outline);
+                            show_if_changed(link, disabled);
+                        }
                         self.label(ID_LABEL_BASE + 2, "Import from CSV", Style::PanelLabel);
                         self.label(
                             ID_LABEL_BASE + 3,
@@ -997,6 +1056,15 @@ impl Surface {
                             Style::PanelMuted,
                         );
                         self.combo(ID_AUTOLOCK, LOCK_PRESETS, settings.auto_lock_secs);
+
+                        self.label(ID_LABEL_BASE + 8, BTN_OS_LOCK, Style::PanelLabel);
+                        self.label(
+                            ID_LABEL_BASE + 9,
+                            "Locks at once, clears the clipboard.",
+                            Style::PanelMuted,
+                        );
+                        let os_lock = app().ctrl.borrow().os_lock().unwrap_or(true);
+                        self.toggle(ID_OS_LOCK, BTN_OS_LOCK, os_lock);
 
                         self.label(ID_LABEL_BASE + 2, "Password cache", Style::PanelLabel);
                         self.label(
@@ -1048,6 +1116,13 @@ impl Surface {
                             prefs.theme == ThemeChoice::Dark,
                             false,
                         );
+                        self.label(ID_LABEL_BASE + 2, BTN_COMPACT_ROWS, Style::PanelLabel);
+                        self.label(
+                            ID_LABEL_BASE + 3,
+                            "Fits more entries, one line each.",
+                            Style::PanelMuted,
+                        );
+                        self.toggle(ID_COMPACT, BTN_COMPACT_ROWS, prefs.compact);
                     }
                 }
                 self.label(ID_ERROR, "", Style::Error);
@@ -1990,10 +2065,15 @@ impl Surface {
         let panel_y = heading_y + heading_h + d(12);
         let row_h = d(72);
 
+        let has_startup = !self.child(ID_STARTUP).is_null();
+        let link = self.child(ID_STARTUP_LINK);
+        // The link to Windows Settings has a row, joined to the toggle's.
+        let has_link = !link.is_null() && shown(link);
+        let after_startup = 1 + usize::from(has_startup) + usize::from(has_link);
         let rows: usize = match section {
-            SettingsSection::General => 3,
-            SettingsSection::Security => 4,
-            SettingsSection::Appearance => 1,
+            SettingsSection::General => after_startup + 2,
+            SettingsSection::Security => 5,
+            SettingsSection::Appearance => 2,
             SettingsSection::Profile => 3,
         };
         let panel_h = row_h * rows as i32;
@@ -2007,6 +2087,9 @@ impl Surface {
         for i in 1..rows {
             // The name's field belongs to the row of its label.
             if section == SettingsSection::Profile && i == 1 {
+                continue;
+            }
+            if section == SettingsSection::General && has_link && i == 2 {
                 continue;
             }
             let dy = panel_y + i as i32 * row_h;
@@ -2075,9 +2158,25 @@ impl Surface {
                     d(BUTTON_HEIGHT),
                 );
 
+                if has_startup {
+                    let (ry, rx) =
+                        place_row_text(1, ID_LABEL_BASE + 6, ID_LABEL_BASE + 7, d(TOGGLE_WIDTH));
+                    self.place_toggle(ID_STARTUP, rx, ry, row_h);
+                }
+                if has_link {
+                    place(
+                        link,
+                        content_x + panel_pad,
+                        panel_y + 2 * row_h + d(6),
+                        self.button_width(link),
+                        d(BUTTON_HEIGHT),
+                    );
+                }
+
                 let import_btn = self.child(ID_IMPORT_CSV);
                 let iw = self.button_width(import_btn).max(d(120));
-                let (ry, rx) = place_row_text(1, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, iw);
+                let (ry, rx) =
+                    place_row_text(after_startup, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, iw);
                 place(
                     import_btn,
                     rx,
@@ -2088,7 +2187,8 @@ impl Surface {
 
                 let quit = self.child(ID_QUIT);
                 let qw = self.button_width(quit).max(d(120));
-                let (ry, rx) = place_row_text(2, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
+                let (ry, rx) =
+                    place_row_text(after_startup + 1, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
                 place(
                     quit,
                     rx,
@@ -2101,8 +2201,8 @@ impl Surface {
                 let combo_w = d(196);
                 let combos = [
                     (0, ID_LABEL_BASE, ID_LABEL_BASE + 1, ID_AUTOLOCK),
-                    (1, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, ID_CACHE),
-                    (2, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, ID_CLIPCLEAR),
+                    (2, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, ID_CACHE),
+                    (3, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, ID_CLIPCLEAR),
                 ];
                 for (row, lid, did, cid) in combos {
                     let (ry, rx) = place_row_text(row, lid, did, combo_w);
@@ -2118,9 +2218,25 @@ impl Surface {
                         );
                     }
                 }
+                let (ry, rx) =
+                    place_row_text(1, ID_LABEL_BASE + 8, ID_LABEL_BASE + 9, d(TOGGLE_WIDTH));
+                self.place_toggle(ID_OS_LOCK, rx, ry, row_h);
+                // The one title too long for a line in the narrowest window.
+                let title = self.child(ID_LABEL_BASE + 8);
+                let font = self.font(Style::PanelLabel);
+                let text_x = content_x + panel_pad;
+                let text_w = rx - d(16) - text_x;
+                let title_h = text_height(title, text_w, font);
+                if title_h > text_height(title, i32::from(i16::MAX), font) {
+                    let y = ry + (row_h - title_h - d(20)) / 2;
+                    place(title, text_x, y, text_w, title_h);
+                    let hint = self.child(ID_LABEL_BASE + 9);
+                    place(hint, text_x, y + title_h + d(2), text_w, d(18));
+                }
+
                 let chg = self.child(ID_CHANGE_MASTER);
                 let bw = self.button_width(chg);
-                let (ry, rx) = place_row_text(3, ID_LABEL_BASE + 6, ID_LABEL_BASE + 7, bw);
+                let (ry, rx) = place_row_text(4, ID_LABEL_BASE + 6, ID_LABEL_BASE + 7, bw);
                 place(
                     chg,
                     rx,
@@ -2149,6 +2265,9 @@ impl Surface {
                     seg_w - cw * 2 + 1,
                     d(BUTTON_HEIGHT),
                 );
+                let (ry, rx) =
+                    place_row_text(1, ID_LABEL_BASE + 2, ID_LABEL_BASE + 3, d(TOGGLE_WIDTH));
+                self.place_toggle(ID_COMPACT, rx, ry, row_h);
             }
         }
 
@@ -2519,6 +2638,10 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_THEME_SYSTEM => update_theme(s, ThemeChoice::System),
         ID_THEME_LIGHT => update_theme(s, ThemeChoice::Light),
         ID_THEME_DARK => update_theme(s, ThemeChoice::Dark),
+        ID_OS_LOCK => toggle_os_lock(s),
+        ID_STARTUP => toggle_startup(s),
+        ID_STARTUP_LINK => open_startup_settings(s),
+        ID_COMPACT => toggle_compact(s),
         ID_LOCK => app().lock(),
         ID_OPEN => {
             app().hide_popup();
@@ -2596,6 +2719,10 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_THEME_SYSTEM => "Theme: System",
         ID_THEME_LIGHT => "Theme: Light",
         ID_THEME_DARK => "Theme: Dark",
+        ID_OS_LOCK => BTN_OS_LOCK,
+        ID_STARTUP => BTN_STARTUP,
+        ID_STARTUP_LINK => BTN_STARTUP_SETTINGS,
+        ID_COMPACT => BTN_COMPACT_ROWS,
         ID_IMPORT_CSV => BTN_IMPORT_CSV,
         ID_IMPORT_CHOOSE => BTN_CHOOSE_FILE,
         ID_IMPORT_CONFIRM => BTN_IMPORT,
@@ -2722,7 +2849,8 @@ fn on_row_click(s: &'static Surface, id: i32) {
                 report_press(s, RowButton::Copy.label(), Some(&secret));
                 app().copy_secret_value(s, secret);
             }
-            list::SLOT_SHOW => {
+            // Compact rows have no Show (R2).
+            list::SLOT_SHOW if !s.list.compact.get() => {
                 let already = s
                     .revealed
                     .borrow()
@@ -2734,7 +2862,9 @@ fn on_row_click(s: &'static Surface, id: i32) {
                 } else {
                     report_press(s, BTN_SHOW, Some(&secret));
                     let p = app().platform();
-                    match app().ctrl.borrow().reveal_secret(&p, &secret) {
+                    // The borrow must end before the list is bound.
+                    let revealed = app().ctrl.borrow().reveal_secret(&p, &secret);
+                    match revealed {
                         Ok(buf) => {
                             *s.revealed.borrow_mut() = Some((secret, buf));
                             list::bind(s);
@@ -3395,6 +3525,108 @@ fn update_theme(s: &Surface, choice: ThemeChoice) {
         }
         Ok(false) => {}
         Err(message) => s.set_message(&message, true),
+    }
+}
+
+fn set_checked(toggle: HWND, on: bool) {
+    let state = if on { BST_CHECKED } else { BST_UNCHECKED };
+    unsafe { SendMessageW(toggle, BM_SETCHECK, state as usize, 0) };
+    invalidate(toggle);
+}
+
+fn toggle_os_lock(s: &Surface) {
+    let Some(on) = app().ctrl.borrow().os_lock() else {
+        return;
+    };
+    let result = app().ctrl.borrow_mut().set_os_lock(!on);
+    match result {
+        Ok(true) => {
+            s.set_message("", false);
+            set_checked(s.child(ID_OS_LOCK), !on);
+        }
+        Ok(false) => {}
+        Err(message) => s.set_message(&message, true),
+    }
+}
+
+fn toggle_compact(s: &Surface) {
+    let on = !app().ctrl.borrow().ui_prefs().compact;
+    let result = app()
+        .ctrl
+        .borrow_mut()
+        .update_ui_pref(UiPrefChange::Compact(on));
+    match result {
+        Ok(true) => {
+            s.set_message("", false);
+            set_checked(s.child(ID_COMPACT), on);
+            app().sync_compact();
+        }
+        Ok(false) => {}
+        Err(message) => s.set_message(&message, true),
+    }
+}
+
+fn startup_hint(disabled: bool) -> &'static str {
+    if disabled {
+        HINT_STARTUP_DISABLED
+    } else {
+        HINT_STARTUP
+    }
+}
+
+fn toggle_startup(s: &Surface) {
+    let Some(entry) = &app().startup else {
+        return;
+    };
+    let result = match startup::state() {
+        StartupState::On => entry.turn_off(),
+        StartupState::Off => entry.turn_on(),
+        // Only Windows can undo that, so show where.
+        StartupState::DisabledInWindows => return open_startup_settings(s),
+    };
+    s.set_message(result.err().unwrap_or_default(), result.is_err());
+    refresh_startup(s);
+}
+
+fn open_startup_settings(s: &Surface) {
+    let opened = app().ctrl.borrow().generation();
+    let result = startup::open_windows_settings(s.hwnd());
+    if let Err(message) = result
+        && app().ctrl.borrow().still_unlocked_since(opened)
+    {
+        s.set_message(message, true);
+    }
+}
+
+/// Shows what the registry says now: it can change outside Apocra.
+pub fn refresh_startup(s: &Surface) {
+    if s.page.get() != Page::Settings(SettingsSection::General) {
+        return;
+    }
+    let toggle = s.child(ID_STARTUP);
+    if toggle.is_null() {
+        return;
+    }
+    let state = startup::state();
+    set_checked(toggle, state == StartupState::On);
+    let disabled = state == StartupState::DisabledInWindows;
+    let link = s.child(ID_STARTUP_LINK);
+    if shown(link) == disabled {
+        return;
+    }
+    if !disabled && unsafe { GetFocus() } == link {
+        focus(toggle);
+    }
+    set_text(s.child(ID_LABEL_BASE + 7), startup_hint(disabled));
+    show(link, disabled);
+    s.layout();
+    unsafe {
+        RedrawWindow(
+            s.page_hwnd(),
+            std::ptr::null(),
+            null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
     }
 }
 

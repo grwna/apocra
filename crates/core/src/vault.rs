@@ -1032,6 +1032,15 @@ fn get_meta_logged(
     Ok(value)
 }
 
+/// For records that have a default. Of the wrong type is damaged, so the
+/// default applies: it must not stop the vault opening.
+fn get_optional_meta(conn: &Connection, key: &'static str) -> Result<Option<Vec<u8>>> {
+    match get_meta(conn, key) {
+        Err(Error::Db(rusqlite::Error::InvalidColumnType(..))) => Ok(None),
+        other => other,
+    }
+}
+
 fn require_meta<const N: usize>(conn: &Connection, key: &'static str) -> Result<[u8; N]> {
     get_meta(conn, key)?
         .and_then(|v| v.try_into().ok())
@@ -1294,7 +1303,7 @@ impl Vault {
                 .ok_or_else(|| reject_vault("missing wrapped key", Error::UnsupportedFormat))?,
         };
         // Vaults made before these preferences existed have no row: defaults apply.
-        let ui_prefs = get_meta(&conn, "ui_prefs")?
+        let ui_prefs = get_optional_meta(&conn, "ui_prefs")?
             .and_then(|bytes| UiPrefs::decode(&bytes))
             .unwrap_or_default();
         observe::emit(|| Event::VaultOpened { prefs: ui_prefs });
@@ -1331,11 +1340,11 @@ impl Vault {
         let accounts = self.load_accounts(&key, &known_ids)?;
         let secrets = self.load_secrets(&key, &known_ids)?;
         // Damaged settings fall back to the defaults, which are the safe ones.
-        let settings = get_meta(&self.conn, "settings")?
+        let settings = get_optional_meta(&self.conn, "settings")?
             .and_then(|blob| open(&key, &self.settings_aad(), "settings", None, &blob).ok())
             .and_then(|plain| Settings::decode(plain.as_slice()))
             .unwrap_or_default();
-        let os_lock = get_meta(&self.conn, "os_lock")?
+        let os_lock = get_optional_meta(&self.conn, "os_lock")?
             .and_then(|blob| open(&key, &self.os_lock_aad(), "os-lock", None, &blob).ok())
             .is_none_or(|plain| settings::decode_os_lock(plain.as_slice()));
         let tags_sorted = registry.public_tags();
@@ -4078,6 +4087,30 @@ mod tests {
             let mut v = Vault::open(&t.path).unwrap();
             v.unlock(b"another master password").unwrap();
             assert!(v.os_lock().unwrap(), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_optional_record_of_the_wrong_type_means_its_default() {
+        for (key, value) in [
+            ("os_lock", "'text'"),
+            ("os_lock", "7"),
+            ("settings", "'text'"),
+            ("ui_prefs", "1.5"),
+        ] {
+            let t = TempVault::new();
+            drop(t.create());
+            t.raw()
+                .execute(
+                    &format!("INSERT OR REPLACE INTO meta (key, value) VALUES ('{key}', {value})"),
+                    [],
+                )
+                .unwrap();
+            let mut v = Vault::open(&t.path).unwrap();
+            v.unlock(MASTER).unwrap();
+            assert!(v.os_lock().unwrap(), "{key} {value}");
+            assert_eq!(v.settings().unwrap(), Settings::default(), "{key} {value}");
+            assert_eq!(v.ui_prefs(), UiPrefs::default(), "{key} {value}");
         }
     }
 

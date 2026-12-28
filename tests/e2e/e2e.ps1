@@ -8,7 +8,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$OutDir,
-    # Comma-separated parts: main, import, profiles. Default: all.
+    # Comma-separated parts: main, import, profiles, settings. Default: all.
     # Each part stands alone. The sections inside a part share state.
     [string]$Only = '',
     # Under Wine PrintWindow gives blank images, so the screen is captured. Only
@@ -64,6 +64,9 @@ public static class W {
     [StructLayout(LayoutKind.Sequential)] public struct GuiInfo { public int Size, Flags; public IntPtr Active, Focus, Capture, Menu, Move, Caret; public RECT Caret2; }
     [DllImport("user32")] public static extern bool GetGUIThreadInfo(uint t, ref GuiInfo i);
     [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(IntPtr cls, string title);
     public static string FocusInfo(IntPtr main) {
         var i = new GuiInfo(); i.Size = Marshal.SizeOf(i); uint p;
         GetGUIThreadInfo(GetWindowThreadProcessId(main, out p), ref i);
@@ -77,6 +80,11 @@ public static class W {
     public static List<IntPtr> TopLevel(uint pid) {
         var o = new List<IntPtr>();
         EnumWindows((h, _) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) o.Add(h); return true; }, IntPtr.Zero);
+        return o;
+    }
+    public static List<IntPtr> AllOfClass(string cls) {
+        var o = new List<IntPtr>();
+        EnumWindows((h, _) => { if (Cls(h) == cls) o.Add(h); return true; }, IntPtr.Zero);
         return o;
     }
     public static List<IntPtr> Children(IntPtr parent) {
@@ -104,6 +112,8 @@ public static class W {
     }
 }
 '@
+# Otherwise window rectangles are virtualised above 100% and don't match the DPI.
+[void][W]::SetProcessDPIAware()
 
 # Control ids, from crates/win/src/ui/pages.rs and crates/win/src/ui/list.rs.
 # Prefixed because PowerShell variable names ignore case.
@@ -122,12 +132,14 @@ $ID_NAV_PROFILE = 124; $ID_PROFILE_RENAME = 125; $ID_PROFILE_DELETE = 126
 $ID_NAV_GENERAL = 160; $ID_NAV_SECURITY = 161; $ID_NAV_APPEARANCE = 162
 $ID_THEME_SYSTEM = 163; $ID_THEME_LIGHT = 164; $ID_THEME_DARK = 165
 $ID_CLOSE_TRAY = 166; $ID_CLOSE_QUIT = 167
+$ID_LABEL_BASE = 70; $ID_OS_LOCK = 176; $ID_STARTUP = 177; $ID_COMPACT = 178; $ID_STARTUP_LINK = 179
+$ID_IMPORT_CSV = 206; $ID_IMPORT_CHOOSE = 207
 $ID_TAB_ACCOUNTS = 217; $ID_TAB_SECRETS = 218
 $ID_SECRET_NAME = 219; $ID_SECRET_KEY = 220; $ID_SECRET_VALUE = 221
 $ID_SECRET_VISIBLE = 222; $ID_SECRET_HIDDEN = 223; $ID_SECRET_SECRET = 224
 $ID_REQUIRED_NOTE = 230; $ID_FILTER_POPUP_SEARCH = 231; $ID_FILTER_POPUP_LIST = 232; $ID_TAGS_SEARCH = 233
 $ROW_BASE = 1000; $S_PLATFORM = 0; $S_EMAIL = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
-$S_COPY_EMAIL = 5; $S_COPY_USER = 6; $S_SEP = 7; $S_USER = 8
+$S_COPY_EMAIL = 5; $S_COPY_USER = 6; $S_SEP = 7; $S_USER = 8; $S_SHOW = 9
 $WM_TRAY = 0x8001; $NIN_SELECT = 0x400
 
 $script:pass = 0; $script:fail = 0
@@ -373,13 +385,213 @@ function XQuits {
     return $false
 }
 
+function FindSurfaces {
+    $tops = Windows
+    $script:popup = $tops | Where-Object { ([W]::GetWindowLong($_, -20) -band 0x80) -ne 0 } | Select-Object -First 1
+    $script:main = $tops | Where-Object { $_ -ne $script:popup } | Select-Object -First 1
+}
+$OS_EVENTS = @(@('session lock', 0x2B1, 7), @('suspend', 0x218, 4), @('resume', 0x218, 18))
+# Sent, as from Windows, so it can land inside a modal or menu loop.
+function SendOs($event) { [int64][W]::SendMessage($main, [uint32]$event[1], [IntPtr]$event[2], [IntPtr]::Zero) }
+function FieldLength([IntPtr]$surface, [int]$id) { [int][W]::SendMessage((Ctl $surface $id), 0x000E <#WM_GETTEXTLENGTH#>, [IntPtr]::Zero, [IntPtr]::Zero) }
+function MenuOpen {
+    $null -ne ([W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq '#32768' -and [W]::IsWindowVisible($_) } | Select-Object -First 1)
+}
+function OpenSection([int]$nav, [int]$expect) {
+    if (-not (Has $main $ID_NAV_GENERAL)) {
+        Click $main $ID_SETTINGS
+        if (-not (WaitFor { Has $main $ID_NAV_GENERAL })) { throw 'Settings did not open' }
+    }
+    Click $main $nav
+    if (-not (WaitFor { Has $main $expect })) { throw "settings section $nav did not open" }
+}
+function TabTo([int]$id) {
+    $g = New-Object W+GuiInfo
+    $g.Size = [Runtime.InteropServices.Marshal]::SizeOf($g)
+    for ($i = 0; $i -lt 20; $i++) {
+        if ([W]::FocusInfo($main) -match "control=$id/") { return $true }
+        $p = [uint32]0
+        $thread = [W]::GetWindowThreadProcessId($main, [ref]$p)
+        [void][W]::GetGUIThreadInfo($thread, [ref]$g)
+        if ($g.Focus -eq [IntPtr]::Zero) { return $false }
+        PressKey $g.Focus 0x09 <#VK_TAB#>
+        Start-Sleep -Milliseconds 150
+    }
+    return $false
+}
+# The tray click toggles, so a popup still open from before is closed first.
+function ReopenPopup {
+    if ([W]::IsWindowVisible($popup)) {
+        [void][W]::SendMessage($popup, 0x0010 <#WM_CLOSE#>, [IntPtr]::Zero, [IntPtr]::Zero)
+        if (-not (WaitFor { -not [W]::IsWindowVisible($popup) })) { throw 'the popup did not close' }
+    }
+    OpenPopup
+    if (-not [W]::IsWindowVisible($popup)) { throw 'the popup did not stay open' }
+}
+# Only the app may put itself in front, so this uses its own Open window.
+function BringForward {
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        MinimiseLogWindow
+        ReopenPopup
+        if ($Wine) { HideWineTray }
+        Click $popup $ID_OPEN
+        [void](WaitFor { [W]::GetForegroundWindow() -eq $main } 3000)
+        # The window manager can hand it straight back to the window before.
+        Start-Sleep -Milliseconds 500
+        if ([W]::GetForegroundWindow() -eq $main) { return }
+    }
+    throw 'the window would not come to the front'
+}
+# With no tray to dock in, Wine floats a small window of its own for the icons,
+# which can take the focus when the popup hides. Only ever called under Wine: on
+# Windows this class is the real taskbar.
+function HideWineTray {
+    foreach ($tray in [W]::AllOfClass('Shell_TrayWnd')) { [void][W]::ShowWindow($tray, 0 <#SW_HIDE#>) }
+}
+# It would otherwise take the focus back, and cover what is captured.
+function MinimiseLogWindow {
+    [void](WaitFor { [W]::FindWindow([IntPtr]::Zero, 'Apocra debug log') -ne [IntPtr]::Zero } 3000)
+    $window = [W]::FindWindow([IntPtr]::Zero, 'Apocra debug log')
+    if ($window -ne [IntPtr]::Zero) { [void][W]::ShowWindow($window, 6 <#SW_MINIMIZE#>) }
+}
+function MouseClick([IntPtr]$control) {
+    $at = [IntPtr](12 * 65536 + 12)
+    [void][W]::PostMessage($control, 0x0201 <#WM_LBUTTONDOWN#>, [IntPtr]1, $at)
+    [void][W]::PostMessage($control, 0x0202 <#WM_LBUTTONUP#>, [IntPtr]::Zero, $at)
+}
+function AddSecret([string]$name, [string]$key, [string]$value, [int]$level) {
+    Click $main $ID_ADD
+    if (-not (WaitFor { Has $main $ID_SECRET_VALUE })) { throw 'secret page did not open' }
+    Click $main $level
+    Start-Sleep -Milliseconds 150
+    Type-Into $main $ID_SECRET_NAME $name
+    Type-Into $main $ID_SECRET_KEY $key
+    Type-Into $main $ID_SECRET_VALUE $value
+    Click $main $ID_OK
+    if (-not (WaitFor { Has $main $ID_SEARCH })) { throw "saving $name failed: $(Txt $main $ID_ERR)" }
+}
+function Rect([IntPtr]$hwnd) {
+    $r = New-Object W+RECT
+    [void][W]::GetWindowRect($hwnd, [ref]$r)
+    $r
+}
+function Scaled([int]$v) { [int][math]::Floor($v * [W]::GetDpiForWindow($main) / 96 + 0.5) }
+# The distance between two rows' Copy buttons.
+function RowPitch([IntPtr]$surface) {
+    Sync $surface
+    (Rect (RowCtl $surface 1 $S_COPY)).T - (Rect (RowCtl $surface 0 $S_COPY)).T
+}
+# The platform and these slots are visible, in this order, on one line, without
+# overlapping, and left of Copy.
+function OneLine([IntPtr]$surface, [int]$row, [int[]]$slots) {
+    Sync $surface
+    $before = Rect (RowCtl $surface $row $S_PLATFORM)
+    $middle = ($before.T + $before.B) / 2
+    foreach ($slot in $slots) {
+        $control = RowCtl $surface $row $slot
+        if (-not [W]::IsWindowVisible($control)) { return $false }
+        $now = Rect $control
+        if (($now.L -lt $before.R) -or ($now.R -le $now.L)) { return $false }
+        if ([math]::Abs(($now.T + $now.B) / 2 - $middle) -gt (Scaled 3)) { return $false }
+        $before = $now
+    }
+    $before.R -le (Rect (RowCtl $surface $row $S_COPY)).L
+}
+# A setting's title and description end before its control begins.
+function ClearOf([IntPtr]$surface, [int]$label, [int]$control) {
+    Sync $surface
+    $edge = (Rect (Ctl $surface $control)).L
+    foreach ($text in @($label, ($label + 1))) {
+        if ((Rect (Ctl $surface $text)).R -gt $edge) { return $false }
+    }
+    return $true
+}
+function PoolCovers([IntPtr]$surface, [int]$height) {
+    Sync $surface
+    $client = New-Object W+RECT
+    [void][W]::GetClientRect((Ctl $surface $ID_LIST), [ref]$client)
+    $last = [int][math]::Floor($client.B / (Scaled $height))
+    $control = RowCtl $surface $last $S_PLATFORM
+    ($control -ne [IntPtr]::Zero) -and [W]::IsWindowVisible($control)
+}
+function RevealCount { ([regex]::Matches((ReadShared $SLOG), 'secret reveal expiry in')).Count }
+function ScrollEnd([IntPtr]$surface) {
+    [void][W]::SendMessage((Ctl $surface $ID_LIST), 0x0115 <#WM_VSCROLL#>, [IntPtr]7 <#SB_BOTTOM#>, [IntPtr]::Zero)
+}
+function StartAndQuit([string]$path, [string]$arguments) {
+    $script:proc = Start-Process -FilePath $path -ArgumentList $arguments -PassThru
+    if (-not (WaitFor { (Windows).Count -ge 2 } 10000)) { throw "$path did not start" }
+    FindSurfaces
+    Start-Sleep -Milliseconds 300
+    QuitApp
+}
+
+# ---- The startup entry. Any launch with --data-dir may repair it and the
+# settings part writes it, so both values are saved first and put back at the end.
+$RUN_KEY = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$APPROVED_KEY = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+function RegSave([string]$key) {
+    $item = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+    if ($null -eq $item -or ($item.GetValueNames() -notcontains 'Apocra')) { return @{ Key = $key; Present = $false } }
+    return @{
+        Key = $key; Present = $true
+        Kind = $item.GetValueKind('Apocra')
+        Value = $item.GetValue('Apocra', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    }
+}
+function RegPut([string]$key, $value, [string]$kind) {
+    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $key -Name 'Apocra' -Value $value -Type $kind
+}
+function RegDrop([string]$key) { Remove-ItemProperty -LiteralPath $key -Name 'Apocra' -ErrorAction SilentlyContinue }
+# Also on disk, so a run that was killed is undone by the next one.
+$REG_BACKUP = Join-Path $env:TEMP 'apocra-e2e-startup-backup.xml'
+function RegBackup {
+    if (Test-Path -LiteralPath $REG_BACKUP) { return Import-Clixml -LiteralPath $REG_BACKUP }
+    $saved = @{}
+    foreach ($name in @('Run', 'Approved')) {
+        $one = RegSave $(if ($name -eq 'Run') { $RUN_KEY } else { $APPROVED_KEY })
+        if ($one.Present) { $one.Kind = [string]$one.Kind }
+        $saved[$name] = $one
+    }
+    Export-Clixml -LiteralPath $REG_BACKUP -InputObject $saved
+    return $saved
+}
+function RegUndo($saved) {
+    $undone = $true
+    foreach ($name in @('Run', 'Approved')) {
+        try { RegRestore $saved[$name] } catch {
+            $undone = $false
+            Write-Output "  could not restore the startup $name value: $_ (backup: $REG_BACKUP)"
+        }
+    }
+    if ($undone) { Remove-Item -LiteralPath $REG_BACKUP -Force }
+}
+function RegRestore($saved) {
+    if ($saved.Present) { RegPut $saved.Key $(if ([string]$saved.Kind -eq 'Binary') { [byte[]]$saved.Value } else { $saved.Value }) $saved.Kind } else { RegDrop $saved.Key }
+}
+function RegRun {
+    $saved = RegSave $RUN_KEY
+    if ($saved.Present) { [string]$saved.Value } else { $null }
+}
+function RegApproved {
+    $saved = RegSave $APPROVED_KEY
+    if ($saved.Present) { $saved.Value }
+}
+function RegSetRun([string]$value) { RegPut $RUN_KEY $value 'String' }
+function RegSetApproved($bytes) {
+    if ($null -eq $bytes) { RegDrop $APPROVED_KEY } else { RegPut $APPROVED_KEY ([byte[]]$bytes) 'Binary' }
+}
+function RegClear { RegDrop $RUN_KEY; RegDrop $APPROVED_KEY }
+
 # ---- Which parts to run.
-$PARTS = @('main', 'import', 'profiles')
+$PARTS = @('main', 'import', 'profiles', 'settings')
 $selected = if ($Only) { $Only -split ',' } else { $PARTS }
 foreach ($part in $selected) { if ($PARTS -notcontains $part) { throw "no part named $part" } }
 function Part([string]$name) { $selected -contains $name }
 
 $savedClipboard = $null
+$savedStartup = RegBackup
 $hadText = $false
 try { $hadText = [Windows.Forms.Clipboard]::ContainsText(); if ($hadText) { $savedClipboard = [Windows.Forms.Clipboard]::GetText() } } catch {}
 
@@ -1779,6 +1991,471 @@ if ($CloseWindow) {
         $proc.Kill(); [void]$proc.WaitForExit(3000)
     }
     } # profiles
+
+    if (Part 'settings') {
+    Write-Output 'New settings: lock with Windows'
+    $DATA = Join-Path $WORK 'settings data'
+    $SLOG = Join-Path $WORK 'settings.log'
+    $SET_PW = 'settings master password'
+    $SET_PW2 = 'second settings password'
+    $COPY_PW = 'settings-copy-pass'
+    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
+    Check 'settings: the exe names itself Apocra' (($version.FileDescription -eq 'Apocra') -and ($version.ProductName -eq 'Apocra'))
+    Check "settings: and its version ($($version.ProductVersion))" (($version.ProductVersion -match '^\d+\.\d+\.\d+') -and ($version.FileVersion -eq $version.ProductVersion))
+    LaunchData @('--log-file', "`"$SLOG`"")
+    MinimiseLogWindow
+    NewProfile 'Sol' $SET_PW
+    AddAccount 'Alpha' 'alpha-user' $COPY_PW 'alpha@example.test'
+    Click $main $ID_TAGS
+    [void](WaitFor { Has $main $ID_TAG_NAME })
+    Type-Into $main $ID_TAG_NAME 'work'
+    Click $main $ID_TAG_SAVE
+    Start-Sleep -Milliseconds 300
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    OpenSection $ID_NAV_SECURITY $ID_OS_LOCK
+    Check 'settings: lock with Windows is on by default' (IsChecked $main $ID_OS_LOCK)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    foreach ($event in $OS_EVENTS) {
+        SetClip 'before'
+        ClickRow $main 0 $S_COPY
+        [void](WaitFor { (Clip) -eq $COPY_PW })
+        $answer = SendOs $event
+        Check "settings: $($event[0]) locks" (WaitFor { Has $main $ID_PROFILE_PICKER })
+        Check "settings: $($event[0]) empties the clipboard" (WaitFor { (Clip) -eq '' })
+        Check "settings: $($event[0]) locks the popup and shows no data" ((Has $popup $ID_PROFILE_PICKER) -and -not (AllWindowText).Contains('alpha@example.test'))
+        if ($event[1] -eq 0x218) { Check "settings: $($event[0]) is answered TRUE" ($answer -eq 1) }
+        if (-not (Unlock $main $SET_PW)) { throw 'unlock failed' }
+    }
+    [void][W]::SendMessage($main, 0x2B1, [IntPtr]8, [IntPtr]1)
+    [void][W]::SendMessage($main, 0x218, [IntPtr]10, [IntPtr]::Zero)
+    [void][W]::SendMessage($popup, 0x218, [IntPtr]4, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    Check 'settings: other session and power messages, and the popup copy of one, do nothing' (Has $main $ID_LOCK)
+
+    # Every page that can be showing while unlocked.
+    $pages = @(
+        @('list', { }, $ID_SEARCH),
+        @('new account', { Click $main $ID_ADD; [void](WaitFor { Has $main $ID_PASS }); Type-Into $main $ID_PASS 'half-typed' }, $ID_PASS),
+        @('edit account', { ClickRow $main 0 $S_EDIT; [void](WaitFor { Has $main $ID_PASS }) }, $ID_PASS),
+        @('new secret', { Click $main $ID_TAB_SECRETS; Start-Sleep -Milliseconds 200; Click $main $ID_ADD; [void](WaitFor { Has $main $ID_SECRET_VALUE }) }, $ID_SECRET_VALUE),
+        @('tags', { Click $main $ID_TAGS; [void](WaitFor { Has $main $ID_TAG_NAME }) }, $ID_TAG_NAME),
+        @('general', { OpenSection $ID_NAV_GENERAL $ID_STARTUP }, $ID_STARTUP),
+        @('security', { OpenSection $ID_NAV_SECURITY $ID_OS_LOCK }, $ID_OS_LOCK),
+        @('appearance', { OpenSection $ID_NAV_APPEARANCE $ID_COMPACT }, $ID_COMPACT),
+        @('profile', { OpenSection $ID_NAV_PROFILE $ID_PROFILE_DELETE }, $ID_PROFILE_DELETE),
+        @('delete profile', { OpenSection $ID_NAV_PROFILE $ID_PROFILE_DELETE; Click $main $ID_PROFILE_DELETE; [void](WaitFor { Has $main $ID_CURRENT }) }, $ID_CURRENT),
+        @('change password', { OpenSection $ID_NAV_SECURITY $ID_CHANGE; Click $main $ID_CHANGE; [void](WaitFor { Has $main $ID_CURRENT }) }, $ID_CURRENT),
+        @('import', { OpenSection $ID_NAV_GENERAL $ID_IMPORT_CSV; Click $main $ID_IMPORT_CSV; [void](WaitFor { Has $main $ID_IMPORT_CHOOSE }) }, $ID_IMPORT_CHOOSE),
+        @('popup', { ReopenPopup }, $ID_SEARCH)
+    )
+    foreach ($case in $pages) {
+        & $case[1]
+        $where = if ($case[0] -eq 'popup') { $popup } else { $main }
+        $reached = WaitFor { (Has $where $case[2]) -and [W]::IsWindowVisible((Ctl $where $case[2])) }
+        [void](SendOs $OS_EVENTS[0])
+        Check "settings: reached the $($case[0]) page" $reached
+        Check "settings: locks from the $($case[0]) page" ((WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Has $where $ID_MASTER) -and -not (Has $where $case[2]) }) -and -not $proc.HasExited)
+        if (-not (Unlock $main $SET_PW)) { throw "unlock after $($case[0]) failed" }
+        Click $main $ID_TAB_ACCOUNTS
+        Start-Sleep -Milliseconds 200
+    }
+
+    # The lock arrives as a sent message, which alone doesn't end a modal loop.
+    PostClick $main (RowCtl $main 0 $S_DELETE)
+    Check 'settings: delete asks' (WaitFor { $null -ne (FindModal) })
+    [void](SendOs $OS_EVENTS[0])
+    Check 'settings: a question closes at once on lock' ((WaitFor { $null -eq (FindModal) } 2000) -and (Has $main $ID_PROFILE_PICKER))
+    Check 'settings: and the window is usable again' ([W]::IsWindowEnabled($main))
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock after the question failed' }
+    Check 'settings: and it deleted nothing' ((VisibleRows $main) -contains 'Alpha')
+
+    Click $main $ID_ADD
+    [void](WaitFor { Has $main $ID_TAG_PICK })
+    PostClick $main (Ctl $main $ID_TAG_PICK)
+    Check 'settings: tag menu opens' (WaitFor { MenuOpen })
+    [void](SendOs $OS_EVENTS[1])
+    Check 'settings: a menu closes on lock' ((WaitFor { -not (MenuOpen) } 3000) -and (WaitFor { Has $main $ID_PROFILE_PICKER }))
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock after the menu failed' }
+
+    OpenSection $ID_NAV_GENERAL $ID_IMPORT_CSV
+    Click $main $ID_IMPORT_CSV
+    [void](WaitFor { Has $main $ID_IMPORT_CHOOSE })
+    PostClick $main (Ctl $main $ID_IMPORT_CHOOSE)
+    Check 'settings: file dialog opens' (WaitFor { $null -ne (FindBox $proc.Id) } 10000)
+    [void](SendOs $OS_EVENTS[2])
+    Check 'settings: a file dialog closes on lock' ((WaitFor { $null -eq (FindBox $proc.Id) } 5000) -and (WaitFor { Has $main $ID_PROFILE_PICKER }))
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock after the file dialog failed' }
+
+    Write-Output 'New settings: option off'
+    OpenSection $ID_NAV_SECURITY $ID_OS_LOCK
+    Click $main $ID_OS_LOCK
+    Check 'settings: the lock toggle turns off' (WaitFor { -not (IsChecked $main $ID_OS_LOCK) })
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    SetClip 'before'
+    ClickRow $main 0 $S_COPY
+    [void](WaitFor { (Clip) -eq $COPY_PW })
+    PostClick $main (RowCtl $main 0 $S_DELETE)
+    [void](WaitFor { $null -ne (FindModal) })
+    foreach ($event in $OS_EVENTS) { [void](SendOs $event) }
+    Start-Sleep -Milliseconds 500
+    Check 'settings: off, stays unlocked' (Has $main $ID_LOCK)
+    Check 'settings: off, an open question stays open' ($null -ne (FindModal))
+    Check 'settings: off, the clipboard is left alone' ((Clip) -eq $COPY_PW)
+    $modal = FindModal
+    [void][W]::PostMessage($modal, 0x0010 <#WM_CLOSE#>, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void](WaitFor { $null -eq (FindModal) })
+
+    Write-Output 'New settings: lock during unlock'
+    # The option is off now, and can't be read while locked: it must not matter.
+    foreach ($event in $OS_EVENTS) {
+        LockApp
+        Type-Into $main $ID_MASTER $SET_PW
+        Click $main $ID_OK
+        $pending = WaitFor { -not [W]::IsWindowEnabled((Ctl $main $ID_OK)) } 2000
+        [void](SendOs $event)
+        Check "settings: $($event[0]) arrived during derivation" $pending
+        Check "settings: $($event[0]) during unlock gives Unlock back" (WaitFor { [W]::IsWindowEnabled((Ctl $main $ID_OK)) } 10000)
+        Check "settings: $($event[0]) during unlock stays locked, without a message" ((Has $main $ID_PROFILE_PICKER) -and -not (Has $main $ID_SEARCH) -and (Txt $main $ID_ERR) -eq '')
+        if (-not (Unlock $main $SET_PW)) { throw 'unlock after a cancelled one failed' }
+    }
+    LockApp
+    ReopenPopup
+    Type-Into $popup $ID_MASTER $SET_PW
+    Click $popup $ID_OK
+    $pending = WaitFor { -not [W]::IsWindowEnabled((Ctl $popup $ID_OK)) } 2000
+    [void](SendOs $OS_EVENTS[0])
+    Check 'settings: and it arrived during that derivation' $pending
+    Check 'settings: lock during an unlock from the popup stays locked' ((WaitFor { [W]::IsWindowEnabled((Ctl $popup $ID_OK)) } 10000) -and -not (Has $popup $ID_SEARCH))
+
+    Type-Into $main $ID_MASTER 'typed but not sent'
+    Type-Into $popup $ID_MASTER 'typed but not sent'
+    Check 'settings: master passwords are typed in both windows' (((FieldLength $main $ID_MASTER) -gt 0) -and ((FieldLength $popup $ID_MASTER) -gt 0))
+    [void](SendOs $OS_EVENTS[0])
+    Check 'settings: typed master passwords are wiped in both windows' (((FieldLength $main $ID_MASTER) -eq 0) -and ((FieldLength $popup $ID_MASTER) -eq 0))
+    Click $main $ID_PROFILE_ADD
+    [void](WaitFor { Has $main $ID_CONFIRM })
+    Type-Into $main $ID_MASTER 'a new one'; Type-Into $main $ID_CONFIRM 'a new one'
+    Check 'settings: passwords are typed on Add profile' (((FieldLength $main $ID_MASTER) -gt 0) -and ((FieldLength $main $ID_CONFIRM) -gt 0))
+    [void](SendOs $OS_EVENTS[1])
+    Check 'settings: and on the Add profile page' (((FieldLength $main $ID_MASTER) -eq 0) -and ((FieldLength $main $ID_CONFIRM) -eq 0))
+    NewProfile 'Luna' $SET_PW2
+    OpenSection $ID_NAV_SECURITY $ID_OS_LOCK
+    Check 'settings: another profile has its own lock setting' (IsChecked $main $ID_OS_LOCK)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    LockApp
+    Pick $main 'Sol'
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock Sol failed' }
+
+    Write-Output 'New settings: toggles'
+    OpenSection $ID_NAV_SECURITY $ID_OS_LOCK
+    Check 'settings: the lock setting was kept' (-not (IsChecked $main $ID_OS_LOCK))
+    BringForward
+    Check 'settings: Tab reaches the lock toggle' (TabTo $ID_OS_LOCK)
+    PressKey (Ctl $main $ID_OS_LOCK) 0x20 <#VK_SPACE#>
+    Check 'settings: Space turns it on' (WaitFor { IsChecked $main $ID_OS_LOCK } 3000)
+    Start-Sleep -Milliseconds 300
+    Shot $main 's00-toggle-focused'
+    PressKey (Ctl $main $ID_OS_LOCK) 0x0D <#VK_RETURN#>
+    Check 'settings: Enter turns it off' (WaitFor { -not (IsChecked $main $ID_OS_LOCK) } 3000)
+    MouseClick (Ctl $main $ID_OS_LOCK)
+    Check 'settings: a mouse click turns it on' (WaitFor { IsChecked $main $ID_OS_LOCK } 3000)
+    Check 'settings: a toggle has a name for screen readers' ((Txt $main $ID_OS_LOCK) -eq 'Lock when Windows locks or sleeps')
+    Click $main $ID_NAV_APPEARANCE
+    [void](WaitFor { Has $main $ID_COMPACT })
+    Check 'settings: compact is off by default' (-not (IsChecked $main $ID_COMPACT))
+    Check 'settings: Tab reaches the compact toggle' (TabTo $ID_COMPACT)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    Write-Output 'New settings: compact rows'
+    foreach ($n in 1..22) { AddAccount ('Site {0:d2}' -f $n) "user$n" 'filler-pass' $(if ($n % 3) { "u$n@example.test" } else { '' }) }
+    AddAccount 'An extraordinarily long platform name that cannot fit' 'an-extraordinarily-long-username-that-cannot-fit' 'filler-pass' 'an.extraordinarily.long.address@example-domain.test'
+    Click $main $ID_TAB_SECRETS
+    Start-Sleep -Milliseconds 200
+    AddSecret 'A visible keyed' 'KEY_A' 'value-visible-keyed' $ID_SECRET_VISIBLE
+    AddSecret 'B visible bare' '' 'value-visible-bare' $ID_SECRET_VISIBLE
+    AddSecret 'C hidden keyed' 'KEY_C' 'value-hidden-keyed' $ID_SECRET_HIDDEN
+    AddSecret 'D hidden bare' '' 'value-hidden-bare' $ID_SECRET_HIDDEN
+    AddSecret 'E secret keyed' 'KEY_E' 'value-secret-keyed' $ID_SECRET_SECRET
+    Check 'settings: normal rows are 56' ((RowPitch $main) -eq (Scaled 56))
+    Check 'settings: normal rows show a visible value' ((AllWindowText).Contains('value-visible-bare'))
+    Shot $main 's01-secrets-normal'
+
+    ClickRow $main 3 $S_SHOW
+    Check 'settings: Show reveals' (WaitFor { (AllWindowText).Contains('value-hidden-bare') })
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_NAV_APPEARANCE })
+    Check 'settings: leaving the list takes a revealed value out of every control' (-not (AllWindowText).Contains('value-hidden-bare'))
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    ClickRow $main 3 $S_SHOW
+    [void](WaitFor { (AllWindowText).Contains('value-hidden-bare') })
+    Type-Into $main $ID_SEARCH 'A visible'
+    Check 'settings: filtering out a revealed value takes it out of every control' (WaitFor { -not (AllWindowText).Contains('value-hidden-bare') })
+    Type-Into $main $ID_SEARCH ''
+    [void](WaitFor { (VisibleRows $main).Count -eq 5 })
+    ClickRow $main 3 $S_SHOW
+    [void](WaitFor { (AllWindowText).Contains('value-hidden-bare') })
+
+    OpenSection $ID_NAV_APPEARANCE $ID_COMPACT
+    Click $main $ID_COMPACT
+    Check 'settings: compact turns on' (WaitFor { IsChecked $main $ID_COMPACT })
+    $values = '(value-(visible|hidden|secret)-(keyed|bare))'
+    Check 'settings: compact takes every value out of every control at once, even of the hidden list' (-not ((AllWindowText) -match $values))
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    Check 'settings: compact secrets are 40 high' ((RowPitch $main) -eq (Scaled 40))
+    $all = AllWindowText
+    Check 'settings: compact secrets hold no value and no mask' (-not ($all -match $values) -and -not $all.Contains([string][char]0x2022 * 8))
+    Check 'settings: compact secrets show name and key' (((VisibleRows $main) -contains 'C hidden keyed') -and [W]::IsWindowVisible((RowCtl $main 2 $S_EMAIL)) -and [W]::Text((RowCtl $main 2 $S_EMAIL)) -eq 'KEY_C')
+    Check 'settings: name and key are one line' (OneLine $main 2 @($S_EMAIL))
+    $extras = 0
+    foreach ($r in 0..4) { foreach ($slot in @($S_SHOW, $S_SEP, $S_USER)) { if ([W]::IsWindowVisible((RowCtl $main $r $slot))) { $extras++ } } }
+    Check 'settings: compact secrets have no Show, value or separator' ($extras -eq 0)
+    $reveals = RevealCount
+    [void][W]::SendMessage($main, 0x0111, [IntPtr]($ROW_BASE + 30 + $S_SHOW), (RowCtl $main 3 $S_SHOW))
+    Start-Sleep -Milliseconds 700
+    Check 'settings: a click sent to the hidden Show decrypts nothing for display' (($reveals -gt 0) -and ((RevealCount) -eq $reveals))
+    Check 'settings: a click sent to the hidden Show reveals nothing' (-not ((AllWindowText) -match $values))
+    SetClip 'before'
+    ClickRow $main 3 $S_COPY
+    Check 'settings: Copy works in compact rows' (WaitFor { (Clip) -eq 'value-hidden-bare' })
+    Type-Into $main $ID_SEARCH 'value-visible-bare'
+    Check 'settings: search still finds a visible value' (WaitFor { ((VisibleRows $main) -join '|') -eq 'B visible bare' })
+    Check 'settings: and the rows still hold no value' (-not ([W]::Text((RowCtl $main 0 $S_EMAIL)) -match $values))
+    Type-Into $main $ID_SEARCH ''
+    Start-Sleep -Milliseconds 300
+    Shot $main 's02-secrets-compact'
+
+    Click $main $ID_TAB_ACCOUNTS
+    Start-Sleep -Milliseconds 300
+    Check 'settings: compact accounts are 40 high' ((RowPitch $main) -eq (Scaled 40))
+    $site = [array]::IndexOf((VisibleRows $main), 'Site 01')
+    Check 'settings: an account is one line, with both icons' (OneLine $main $site @($S_EMAIL, $S_COPY_EMAIL, $S_SEP, $S_USER, $S_COPY_USER))
+    Check 'settings: long values still fit with both icons' (OneLine $main 1 @($S_EMAIL, $S_COPY_EMAIL, $S_SEP, $S_USER, $S_COPY_USER))
+    SetClip 'before'
+    ClickRow $main $site $S_COPY_USER
+    Check 'settings: compact copy icon works' (WaitFor { (Clip) -eq 'user1' })
+    Check 'settings: the pool covers the taller count of rows' (PoolCovers $main 40)
+    ScrollEnd $main
+    Check 'settings: compact scrolls to the last entry' (WaitFor { (VisibleRows $main) -contains 'Site 22' })
+    Shot $main 's03-accounts-compact-end'
+    [void][W]::SendMessage((Ctl $main $ID_LIST), 0x0115, [IntPtr]6 <#SB_TOP#>, [IntPtr]::Zero)
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 1, 1, 0x16)
+    Start-Sleep -Milliseconds 400
+    Check 'settings: compact fits the minimum window' (OneLine $main 1 @($S_EMAIL, $S_COPY_EMAIL, $S_SEP, $S_USER, $S_COPY_USER))
+    Shot $main 's04-accounts-compact-min'
+
+    ReopenPopup
+    Check 'settings: compact rows in the popup' ((RowPitch $popup) -eq (Scaled 40))
+    Check 'settings: both icons fit in the popup' (OneLine $popup 1 @($S_EMAIL, $S_COPY_EMAIL, $S_SEP, $S_USER, $S_COPY_USER))
+    Check 'settings: the popup pool covers it' (PoolCovers $popup 40)
+    Start-Sleep -Milliseconds 700
+    Shot $popup 's05-popup-compact'
+    ScrollEnd $popup
+    Check 'settings: the compact popup scrolls to the last entry' (WaitFor { (VisibleRows $popup) -contains 'Site 22' })
+    [void][W]::PostMessage($popup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
+
+    Write-Output 'New settings: layout at the minimum size'
+    BringForward
+    foreach ($look in @(@('light', $ID_THEME_LIGHT), @('dark', $ID_THEME_DARK))) {
+        OpenSection $ID_NAV_APPEARANCE $ID_COMPACT
+        Click $main $look[1]
+        [void](WaitFor { (Brightness $main) -eq $look[0] })
+        Check "settings: appearance fits ($($look[0]))" ((Inside $main $ID_COMPACT) -and (Inside $main ($ID_LABEL_BASE + 3)))
+        Check "settings: no label covers the theme choice ($($look[0]))" (ClearOf $main $ID_LABEL_BASE $ID_THEME_SYSTEM)
+        Shot $main "s06-appearance-$($look[0])"
+        Click $main $ID_NAV_SECURITY
+        [void](WaitFor { Has $main $ID_OS_LOCK })
+        Start-Sleep -Milliseconds 300
+        Check "settings: security fits ($($look[0]))" ((Inside $main $ID_OS_LOCK) -and (Inside $main $ID_CHANGE) -and (Inside $main ($ID_LABEL_BASE + 9)))
+        $title = Rect (Ctl $main ($ID_LABEL_BASE + 8))
+        # On one line, or wrapped onto two where that is too narrow.
+        Check "settings: the lock title is whole ($($look[0]))" ((($title.R - $title.L) -ge (Scaled 245)) -or (($title.B - $title.T) -ge (Scaled 34)))
+        Check "settings: no label covers a Security control ($($look[0]))" ((ClearOf $main $ID_LABEL_BASE $ID_AUTOLOCK) -and (ClearOf $main ($ID_LABEL_BASE + 2) $ID_CACHE) -and (ClearOf $main ($ID_LABEL_BASE + 4) $ID_CLIPCLEAR) -and (ClearOf $main ($ID_LABEL_BASE + 6) $ID_CHANGE))
+        Shot $main "s07-security-$($look[0])"
+        Click $main $ID_NAV_GENERAL
+        [void](WaitFor { Has $main $ID_STARTUP })
+        Start-Sleep -Milliseconds 300
+        Check "settings: general fits ($($look[0]))" ((Inside $main $ID_STARTUP) -and (Inside $main $ID_QUIT))
+        Check "settings: no label covers a General control ($($look[0]))" ((ClearOf $main $ID_LABEL_BASE $ID_CLOSE_TRAY) -and (ClearOf $main ($ID_LABEL_BASE + 2) $ID_IMPORT_CSV) -and (ClearOf $main ($ID_LABEL_BASE + 4) $ID_QUIT))
+        Shot $main "s08-general-$($look[0])"
+        Click $main $ID_BACK
+        [void](WaitFor { Has $main $ID_SEARCH })
+        Start-Sleep -Milliseconds 300
+        Shot $main "s09-compact-$($look[0])"
+    }
+    OpenSection $ID_NAV_APPEARANCE $ID_COMPACT
+    Click $main $ID_THEME_LIGHT
+
+    Write-Output 'New settings: start with Windows'
+    RegClear
+    Click $main $ID_NAV_GENERAL
+    [void](WaitFor { Has $main $ID_STARTUP })
+    Check 'settings: startup is off without an entry' (-not (IsChecked $main $ID_STARTUP))
+    Check 'settings: no link unless disabled in Windows' (-not [W]::IsWindowVisible((Ctl $main $ID_STARTUP_LINK)))
+    Click $main $ID_STARTUP
+    Check 'settings: startup turns on' (WaitFor { IsChecked $main $ID_STARTUP })
+    $entry = RegRun
+    $expected = "`"$Exe`" --tray --data-dir `"$DATA`""
+    Check 'settings: the entry is the quoted exe, tray and data folder' ($entry -eq $expected)
+    # It is started below: anything else could open the real profiles.
+    if ($entry -ne $expected) { throw 'not going on with an unexpected startup entry' }
+    Click $main $ID_STARTUP
+    Check 'settings: turning off removes the entry' ((WaitFor { -not (IsChecked $main $ID_STARTUP) }) -and $null -eq (RegRun))
+    Click $main $ID_STARTUP
+    [void](WaitFor { IsChecked $main $ID_STARTUP })
+
+    # As turning it off in Windows Settings does.
+    $disabled = [byte[]](3, 0, 0, 0, 90, 91, 92, 93, 94, 95, 96, 97)
+    RegSetApproved $disabled
+    [void][W]::SendMessage($main, 0x0006 <#WM_ACTIVATE#>, [IntPtr]1, [IntPtr]::Zero)
+    Check 'settings: disabled in Windows shows off' (WaitFor { -not (IsChecked $main $ID_STARTUP) })
+    Check 'settings: with the note' ((Txt $main ($ID_LABEL_BASE + 7)) -eq 'Turned off in Windows Settings.')
+    Check 'settings: and the link, inside the minimum window' ([W]::IsWindowVisible((Ctl $main $ID_STARTUP_LINK)) -and (Inside $main $ID_STARTUP_LINK) -and (Inside $main $ID_QUIT))
+    Start-Sleep -Milliseconds 300
+    Shot $main 's10-startup-disabled'
+    PostClick $main (Ctl $main $ID_STARTUP_LINK)
+    Start-Sleep -Milliseconds 1500
+    Check 'settings: the link leaves the app running' (-not $proc.HasExited)
+    Check 'settings: the link is logged' ((ReadShared $SLOG).Contains('pressed Open Windows Settings'))
+    PostClick $main (Ctl $main $ID_STARTUP)
+    Start-Sleep -Milliseconds 1500
+    Check 'settings: the toggle does not enable what Windows disabled' (-not (IsChecked $main $ID_STARTUP))
+    Check 'settings: StartupApproved is never written' (((RegApproved) -join ',') -eq ($disabled -join ','))
+    Check 'settings: and the entry is left as it was' ((RegRun) -eq $entry)
+    RegSetApproved ([byte[]](2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    [void][W]::SendMessage($main, 0x0006, [IntPtr]1, [IntPtr]::Zero)
+    Check 'settings: enabled again in Windows shows on' ((WaitFor { IsChecked $main $ID_STARTUP }) -and -not [W]::IsWindowVisible((Ctl $main $ID_STARTUP_LINK)))
+    # Off is not the default, so finding it after a restart shows it was saved.
+    OpenSection $ID_NAV_SECURITY $ID_OS_LOCK
+    Click $main $ID_OS_LOCK
+    if (-not (WaitFor { -not (IsChecked $main $ID_OS_LOCK) })) { throw 'could not turn the lock setting off' }
+    QuitApp
+    $log = ReadShared $SLOG
+    Check 'settings: both notifications are registered' ($log.Contains('sleep notifications: registered') -and $log.Contains('session lock notifications: registered'))
+    Check 'settings: sleep notifications are released on exit' ($log.Contains('sleep notifications: released'))
+    Check 'settings: session notifications are unregistered on exit' ($log.Contains('session lock notifications: release'))
+    Check 'settings: Windows accepts unregistering them' ($log.Contains('session lock notifications: released'))
+    Check 'settings: the log names the lock causes' ($log.Contains('session lock: locking') -and $log.Contains('suspend: locking') -and $log.Contains('resume: locking'))
+    $never = @($SET_PW, $SET_PW2, $COPY_PW, 'filler-pass', 'half-typed', 'typed but not sent', 'a new one', 'value-visible', 'value-hidden', 'value-secret',
+        'example.test', 'alpha-user', 'user12', 'KEY_A', 'KEY_C', 'A visible keyed', 'Site 0', 'Luna')
+    $found = @($never | Where-Object { $log.Contains($_) })
+    Check "settings: the log has no values, names or passwords (found: $($found -join ', '))" ($found.Count -eq 0)
+
+    # What Windows runs at sign-in, as it was stored.
+    $script:proc = Start-Process -FilePath $Exe -ArgumentList ($entry.Substring($Exe.Length + 3)) -PassThru
+    [void](WaitFor { (Windows).Count -ge 2 } 10000)
+    FindSurfaces
+    Start-Sleep -Milliseconds 1200
+    Check 'settings: the stored command starts hidden in the tray' (-not [W]::IsWindowVisible($main) -and -not $proc.HasExited)
+    Check 'settings: on the right data' ((Picked $main) -eq 'Sol')
+    QuitApp
+
+    LaunchData
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock after restart failed' }
+    Check 'settings: compact survives a restart' ((RowPitch $main) -eq (Scaled 40))
+    OpenSection $ID_NAV_SECURITY $ID_OS_LOCK
+    Check 'settings: the lock setting survives a restart' (-not (IsChecked $main $ID_OS_LOCK))
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    LockApp
+    Pick $main 'Luna'
+    if (-not (Unlock $main $SET_PW2)) { throw 'unlock Luna failed' }
+    AddAccount 'Luna one' 'u' 'filler-pass'
+    AddAccount 'Luna two' 'u' 'filler-pass'
+    Check 'settings: another profile has normal rows' ((RowPitch $main) -eq (Scaled 56))
+    LockApp
+    Pick $main 'Sol'
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock Sol again failed' }
+    Check 'settings: and unlocking the first brings compact back' ((RowPitch $main) -eq (Scaled 40))
+    OpenSection $ID_NAV_APPEARANCE $ID_COMPACT
+    Click $main $ID_COMPACT
+    [void](WaitFor { -not (IsChecked $main $ID_COMPACT) })
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    Check 'settings: turning compact off gives 56 again' ((RowPitch $main) -eq (Scaled 56))
+    Check 'settings: and in the popup' ((RowPitch $popup) -eq (Scaled 56))
+    Click $main $ID_TAB_ACCOUNTS
+    [void][W]::SetWindowPos($main, [IntPtr]::Zero, 0, 0, 760, 640, 0x16)
+    Start-Sleep -Milliseconds 400
+    Check 'settings: the normal pool covers the window' (PoolCovers $main 56)
+    ScrollEnd $main
+    Check 'settings: normal rows scroll to the last entry' (WaitFor { (VisibleRows $main) -contains 'Site 22' })
+    ReopenPopup
+    Check 'settings: the normal pool covers the popup' (PoolCovers $popup 56)
+    ScrollEnd $popup
+    Check 'settings: the normal popup scrolls to the last entry' (WaitFor { (VisibleRows $popup) -contains 'Site 22' })
+    QuitApp
+
+    Write-Output 'New settings: moved exe'
+    $realExe = $Exe
+    $movedDir = Join-Path $WORK 'moved app'
+    New-Item -ItemType Directory -Force $movedDir | Out-Null
+    $moved = Join-Path $movedDir 'apocra.exe'
+    Copy-Item $realExe $moved
+    RegSetRun $entry
+    $otherData = Join-Path $WORK 'other data'
+    StartAndQuit $moved "--data-dir `"$otherData`""
+    Check 'settings: an entry whose exe exists is not taken over' ((RegRun) -eq $entry)
+    $gone = "`"$WORK\gone\apocra.exe`" --tray --data-dir `"$DATA`""
+    RegSetRun $gone
+    StartAndQuit $moved "--vault `"$WORK\startup.db`""
+    Check 'settings: --vault repairs nothing' ((RegRun) -eq $gone)
+    RegSetApproved $disabled
+    StartAndQuit $moved "--data-dir `"$otherData`""
+    Check 'settings: an entry disabled in Windows is not repaired' ((RegRun) -eq $gone)
+    RegSetApproved $null
+    foreach ($unknown in @('%LOCALAPPDATA%\Apocra\apocra.exe', '\\nowhere.invalid\share\apocra.exe', 'Q:\unmounted\apocra.exe', 'apocra.exe')) {
+        $theirs = "`"$unknown`" --tray"
+        RegSetRun $theirs
+        StartAndQuit $moved "--data-dir `"$otherData`""
+        Check "settings: not repaired, as it may well exist: $unknown" ((RegRun) -eq $theirs)
+    }
+    RegSetRun $gone
+    StartAndQuit $moved "--data-dir `"$otherData`""
+    Check 'settings: a missing exe is repaired, keeping the stored data folder' ((RegRun) -eq "`"$moved`" --tray --data-dir `"$DATA`"")
+
+    $longDir = Join-Path $WORK ('long-' + ('x' * 110))
+    New-Item -ItemType Directory -Force $longDir | Out-Null
+    $longExe = Join-Path $longDir 'apocra.exe'
+    Copy-Item $realExe $longExe
+    RegClear
+    $script:Exe = $longExe
+    LaunchData
+    if (-not (Unlock $main $SET_PW)) { throw 'unlock from the long path failed' }
+    OpenSection $ID_NAV_GENERAL $ID_STARTUP
+    Click $main $ID_STARTUP
+    Check 'settings: too long a command is refused with a message' ((WaitFor { (Txt $main $ID_ERR) -match 'too long' }) -and $null -eq (RegRun) -and -not (IsChecked $main $ID_STARTUP))
+    QuitApp
+    $script:Exe = $realExe
+
+    Write-Output 'New settings: --vault'
+    $VAULT = Join-Path $WORK 'settings-vault.db'
+    Launch
+    [void](WaitFor { Has $main $ID_CONFIRM })
+    Type-Into $main $ID_MASTER $SET_PW; Type-Into $main $ID_CONFIRM $SET_PW; Click $main $ID_OK
+    [void](WaitFor { Has $main $ID_SEARCH } 10000)
+    Click $main $ID_SETTINGS
+    [void](WaitFor { Has $main $ID_QUIT })
+    Check 'settings: --vault has no startup row' (-not (Has $main $ID_STARTUP) -and -not (Has $main $ID_STARTUP_LINK))
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    [void](SendOs $OS_EVENTS[0])
+    Check 'settings: --vault locks with Windows' (WaitFor { (Has $main $ID_MASTER) -and -not (Has $main $ID_SEARCH) })
+    Type-Into $main $ID_MASTER 'typed but not sent'
+    Check 'settings: a password is typed under --vault' ((FieldLength $main $ID_MASTER) -gt 0)
+    [void](SendOs $OS_EVENTS[0])
+    Check 'settings: --vault wipes a typed password too' ((FieldLength $main $ID_MASTER) -eq 0)
+    QuitApp
+    } # settings
 }
 catch {
     $script:fail++
@@ -1796,6 +2473,7 @@ finally {
         [void]$script:proc.WaitForExit(3000)
     }
     if ($hadText) { SetClip $savedClipboard } else { try { [Windows.Forms.Clipboard]::Clear() } catch {} }
+    RegUndo $savedStartup
     Remove-Item -Recurse -Force $WORK -ErrorAction SilentlyContinue
 }
 

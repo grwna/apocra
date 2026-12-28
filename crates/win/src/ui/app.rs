@@ -7,12 +7,14 @@ use super::filter_popup::{self, FilterPopupState};
 use super::kit::*;
 use super::list::{self, ListState};
 use super::options;
+use super::os_events::{self, Notifications};
 use super::pages::{
     self, ID_CONFIRM, ID_CURRENT, ID_EMAIL, ID_LOCK, ID_MASTER, ID_OK, ID_PLATFORM, ID_PROFILE_ADD,
     ID_PROFILE_PICKER, ID_PROFILE_REMOVE, ID_SEARCH, ID_STATUS, ID_SUGGEST, ID_TAGS_LIST,
     ID_TAGS_SEARCH,
 };
 use super::profiles;
+use super::startup;
 use super::suggest::{self, SuggestState};
 use super::tray;
 use apocra::observe::{self, Event, Window};
@@ -23,8 +25,8 @@ use apocra::{
 };
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
 use apocra_app::{
-    Cleared, Controller, CopyKind, CopyOutcome, Generation, Location, Platform, ProfileStatus,
-    Timer, TimerEffect, UnlockOutcome,
+    Cleared, Controller, CopyKind, CopyOutcome, Generation, Location, OsLockEvent, OsLockOutcome,
+    Platform, ProfileStatus, Timer, TimerEffect, UnlockOutcome,
 };
 pub use apocra_app::{ListTab, Page, SettingsSection};
 use std::cell::{Cell, RefCell};
@@ -52,6 +54,8 @@ const WM_APP_PROFILE: u32 = WM_APP + 5;
 const WM_APP_THEME: u32 = WM_APP + 6;
 const WM_APP_DPI: u32 = WM_APP + 7;
 const WM_APP_ACTIVATION: u32 = WM_APP + 8;
+const WM_APP_OS_LOCK: u32 = WM_APP + 9;
+const WM_APP_AFTER_LOCK: u32 = WM_APP + 10;
 
 // Not defined by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -61,6 +65,8 @@ const TIMER_CACHE: usize = 2;
 const TIMER_CLIPBOARD: usize = 3;
 const TIMER_FEEDBACK: usize = 4;
 const TIMER_REVEAL: usize = 5;
+/// Not the controller's: retries registering for session changes.
+const TIMER_NOTIFICATIONS: usize = 6;
 
 const MENU_OPEN: u32 = 1;
 const MENU_LOCK: u32 = 2;
@@ -452,6 +458,8 @@ impl Surface {
         if self.revealed.borrow_mut().take().is_some() {
             let p = app().platform();
             app().ctrl.borrow().cancel_reveal(&p);
+            // The cached list lives on, hidden: its control must not keep the value.
+            list::bind(self);
         }
         self.saved_focus.set(null_mut());
         self.suggest.clear();
@@ -890,6 +898,14 @@ pub struct App {
     pub main: Surface,
     pub popup: Surface,
     pub filter_popup: FilterPopupState,
+    /// `None` under `--vault`, which has no "Start with Windows".
+    pub startup: Option<startup::Entry>,
+    notifications: Notifications,
+    /// The lock setting as read just before the copy in progress, for
+    /// `defer_reentered`, which can't read the controller.
+    os_lock_cancels_copy: Cell<bool>,
+    /// A system lock put off by `defer_reentered`.
+    pending_os_lock: Cell<Option<OsLockEvent>>,
     unlocking: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     hover: Cell<HWND>,
@@ -956,6 +972,10 @@ impl App {
         if self.single_vault.is_some() {
             return;
         }
+        self.wipe_master_fields(s);
+    }
+
+    fn wipe_master_fields(&self, s: &Surface) {
         for id in [ID_MASTER, ID_CONFIRM, ID_CURRENT] {
             let field = s.child(id);
             if !field.is_null() {
@@ -1036,6 +1056,49 @@ impl App {
             s.list.reset_filter();
             s.suggest.clear();
             s.goto(Page::Unlock);
+        }
+        // A dialog or menu still being opened was missed above: look again once
+        // its loop runs. This also wakes a modal loop, like `wake_modal`.
+        unsafe { PostMessageW(self.main.hwnd(), WM_APP_AFTER_LOCK, 0, 0) };
+    }
+
+    /// A lock can arrive as a sent message, which is handled inside
+    /// `GetMessageW` without it returning. `confirm_modal` then needs a posted
+    /// one to notice the new generation.
+    fn wake_modal(&self) {
+        unsafe { PostMessageW(self.main.hwnd(), WM_NULL, 0, 0) };
+    }
+
+    /// Windows locked, is going to sleep, or woke.
+    fn on_os_lock(&self, event: OsLockEvent) {
+        let p = self.platform();
+        let outcome = self.ctrl.borrow_mut().on_os_lock(&p, event);
+        match outcome {
+            OsLockOutcome::Locked => self.show_locked(),
+            OsLockOutcome::AlreadyLocked => {
+                for s in [&self.main, &self.popup] {
+                    self.wipe_master_fields(s);
+                }
+                self.wake_modal();
+            }
+            OsLockOutcome::Ignored => {}
+        }
+    }
+
+    fn handle_pending_os_lock(&self) {
+        if let Some(event) = self.pending_os_lock.take() {
+            self.on_os_lock(event);
+        }
+    }
+
+    /// Puts the compact preference into effect in both windows' lists.
+    pub fn sync_compact(&self) {
+        let compact = self.ui_prefs().compact;
+        for s in [&self.main, &self.popup] {
+            if compact {
+                s.mask_revealed();
+            }
+            list::set_compact(s, compact);
         }
     }
 
@@ -1276,6 +1339,8 @@ impl App {
 
     fn on_unlock_done(&self, done: UnlockDone) {
         self.unlocking.set(false);
+        // One put off behind this in the queue must still cancel it (R3).
+        self.handle_pending_os_lock();
         let s = if done.surface_is_popup {
             &self.popup
         } else {
@@ -1315,7 +1380,14 @@ impl App {
         self.sync_theme();
         let p = self.platform();
         self.ctrl.borrow_mut().on_unlocked(&p);
+        let unlocked = self.ctrl.borrow().generation();
         tray::set_locked(self.main.hwnd(), false);
+        // Updating the icon waits for Explorer, and Windows can lock meanwhile.
+        let still_unlocked = self.ctrl.borrow().still_unlocked_since(unlocked);
+        if !still_unlocked {
+            tray::set_locked(self.main.hwnd(), true);
+            return;
+        }
         self.main.goto(Page::List);
         self.popup.goto(Page::List);
     }
@@ -1332,6 +1404,8 @@ impl App {
 
     pub fn copy_field(&self, s: &Surface, account: AccountId, kind: CopyKind) {
         let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
         let outcome = self.ctrl.borrow_mut().copy_field(&p, &account, kind);
         match outcome {
             CopyOutcome::NoVault => {}
@@ -1350,6 +1424,8 @@ impl App {
 
     pub fn copy_secret_value(&self, s: &Surface, secret: SecretId) {
         let p = self.platform();
+        let os_lock = self.ctrl.borrow().os_lock();
+        self.os_lock_cancels_copy.set(os_lock.unwrap_or(true));
         let outcome = self.ctrl.borrow_mut().copy_secret_value(&p, &secret);
         match outcome {
             CopyOutcome::NoVault => {}
@@ -1458,6 +1534,7 @@ impl App {
         self.main.destroy_list_container();
         self.popup.destroy_list_container();
         tray::remove(self.main.hwnd());
+        self.notifications.stop(self.main.hwnd());
         observe::emit(|| Event::AppStopping);
         observe::flush();
     }
@@ -1859,19 +1936,31 @@ unsafe fn defer_reentered(
     l: LPARAM,
 ) -> Option<LRESULT> {
     unsafe {
+        let os_lock = if s.is_main() {
+            os_events::event_of(msg, w)
+        } else {
+            None
+        };
         let cancels_copy = match msg {
             WM_COMMAND => loword(w) as i32 == ID_LOCK,
             WM_APP_QUIT => true,
-            _ => false,
+            _ => os_lock.is_some() && app.os_lock_cancels_copy.get(),
         };
         if cancels_copy {
             clipboard::cancel_write();
+        }
+        if let Some(event) = os_lock {
+            app.pending_os_lock.set(Some(event));
+            // Not the same message: some values of these carry pointers.
+            PostMessageW(hwnd, WM_APP_OS_LOCK, 0, 0);
+            return Some(os_events::result_of(msg));
         }
         match msg {
             // These carry only values, so the same message can simply be posted.
             WM_COMMAND | WM_CLOSE | WM_TIMER | WM_SIZE | WM_SETFOCUS | WM_VSCROLL
             | WM_MOUSEWHEEL | WM_APP_TRAY | WM_APP_UNLOCKED | WM_APP_CLICK | WM_APP_QUIT
-            | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION => {
+            | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION | WM_APP_OS_LOCK
+            | WM_APP_AFTER_LOCK => {
                 PostMessageW(hwnd, msg, w, l);
                 Some(0)
             }
@@ -1932,6 +2021,8 @@ fn on_activation(app: &App, s: &Surface, w: WPARAM) {
         }
     } else if s.is_main() {
         filter_popup::on_main_activated();
+        // It may have been changed in Windows Settings meanwhile.
+        pages::refresh_startup(s);
     }
 }
 
@@ -1967,6 +2058,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 
         if msg == app.msg_taskbar_created && s.is_main() {
             tray::add(hwnd, WM_APP_TRAY, app.is_locked());
+            // Windows can lock while that waits for Explorer.
+            tray::set_locked(hwnd, app.is_locked());
             return 0;
         }
         if msg == app.msg_activate && s.is_main() {
@@ -2205,6 +2298,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app.on_unlock_done(*done);
                 0
             }
+            WM_WTSSESSION_CHANGE | WM_POWERBROADCAST if s.is_main() => {
+                match os_events::event_of(msg, w) {
+                    Some(event) => {
+                        app.on_os_lock(event);
+                        os_events::result_of(msg)
+                    }
+                    None => DefWindowProcW(hwnd, msg, w, l),
+                }
+            }
+            WM_APP_OS_LOCK if s.is_main() => {
+                app.handle_pending_os_lock();
+                0
+            }
+            WM_APP_AFTER_LOCK if s.is_main() => {
+                if app.is_locked() {
+                    EndMenu();
+                    close_dialogs();
+                }
+                0
+            }
+            WM_TIMER if w == TIMER_NOTIFICATIONS && s.is_main() => {
+                app.notifications.retry(hwnd, TIMER_NOTIFICATIONS);
+                0
+            }
             WM_TIMER => {
                 app.on_timer(w);
                 0
@@ -2214,7 +2331,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if hdr.code == NM_CUSTOMDRAW {
                     let cd = &*(l as *const NMCUSTOMDRAW);
                     let style = Style::of(cd.hdr.hwndFrom);
-                    if matches!(style, Style::Segment | Style::SegmentActive)
+                    if matches!(style, Style::Segment | Style::SegmentActive | Style::Toggle)
                         && cd.dwDrawStage == CDDS_PREPAINT
                     {
                         let mut state = 0u32;
@@ -2227,7 +2344,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         if cd.uItemState & CDIS_DISABLED != 0 {
                             state |= ODS_DISABLED;
                         }
-                        if cd.uItemState & CDIS_SHOWKEYBOARDCUES == 0 {
+                        // Not every checkbox is told of keyboard cues in its item
+                        // state, so a toggle asks its window.
+                        let cues = if style == Style::Toggle {
+                            let ui = SendMessageW(cd.hdr.hwndFrom, WM_QUERYUISTATE, 0, 0);
+                            ui as u32 & UISF_HIDEFOCUS == 0
+                        } else {
+                            cd.uItemState & CDIS_SHOWKEYBOARDCUES != 0
+                        };
+                        if !cues {
                             state |= ODS_NOFOCUSRECT;
                         }
                         let item = DRAWITEMSTRUCT {
@@ -2362,7 +2487,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let info = &mut *(l as *mut MINMAXINFO);
                 let dpi = dpi_of(hwnd);
                 info.ptMinTrackSize = POINT {
-                    x: scale(560, dpi),
+                    x: scale(600, dpi),
                     y: scale(600, dpi),
                 };
                 0
@@ -2672,6 +2797,15 @@ pub fn run() {
             );
         }
     }
+    let startup = match &options.location {
+        Location::Vault(_) => None,
+        Location::DataDir(root) => Some(startup::Entry::new(
+            options.data_dir_given.then(|| root.clone()),
+        )),
+    };
+    if let Some(entry) = &startup {
+        entry.repair();
+    }
     let (ctrl, single_vault, initial_page) = match options.location {
         Location::Vault(path) => {
             observe::emit(|| Event::AppStarted {
@@ -2732,6 +2866,10 @@ pub fn run() {
         main: Surface::new(Kind::Main),
         popup: Surface::new(Kind::Popup),
         filter_popup: FilterPopupState::new(),
+        startup,
+        notifications: Notifications::new(),
+        os_lock_cancels_copy: Cell::new(true),
+        pending_os_lock: Cell::new(None),
         unlocking: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
@@ -2775,6 +2913,9 @@ pub fn run() {
     state.popup.goto(Page::Unlock);
     tray::add(state.main.hwnd(), WM_APP_TRAY, true);
     MAIN_WINDOW.store(state.main.hwnd() as isize, Ordering::Release);
+    state
+        .notifications
+        .start(state.main.hwnd(), TIMER_NOTIFICATIONS);
 
     if !start_in_tray || !ready_for_tray {
         state.show_main();
