@@ -14,8 +14,9 @@ from a `\\wsl$` path is not recommended.
 
 | Option | Effect |
 |---|---|
-| `--tray` | Start hidden in the tray (ignored if no vault exists yet) |
-| `--vault <path>` | Use another vault file (default `%APPDATA%\Apocra\vault.db`) |
+| `--tray` | Start hidden in the tray (ignored on first run, or if the selected vault can't open) |
+| `--vault <path>` | Use one vault file, without profiles |
+| `--data-dir <path>` | Keep profiles here (default `%APPDATA%\Apocra`). `--vault` wins if both are given |
 | `--debug` | Show a live log in a terminal |
 | `--log-file <path>` | Also write the log to a file; implies `--debug` |
 
@@ -25,7 +26,7 @@ For development, use a throwaway vault so your real one is never at risk:
 .\apocra.exe --vault $env:TEMP\dev-vault.db --debug
 ```
 
-One process runs per vault path. Launching again just brings the first forward, so
+One process runs per data directory, or per path under `--vault`. Launching again just brings the first forward, so
 quit it (tray menu → Quit) before testing a new build or enabling `--debug`.
 
 ## Release
@@ -57,24 +58,49 @@ contains the Windows user name) and data sizes.
 | An account shows "(damaged entry)" | Its name or username failed authentication. Edit, retype them and save; a blank password keeps the stored one. |
 | "This entry is damaged…" on Copy | The password failed authentication. Edit and enter it again. |
 | "The clipboard is in use by another program." | Another program holds it. Retry; clipboard managers are a common cause. |
+| First-run setup after going back to 0.1.0 | That version can't see profiles. The vault is in `%APPDATA%\Apocra\profiles\<id>\vault.db`: use the newer version, or open it with `--vault`. |
+| "found a vault at … but could not move it into a profile" | An older Apocra or a `--vault` one has it open, it is a link, or a journal can't be settled. Quit the other and start again. Nothing was moved. |
+| "Could not open this profile." | Another program has that file, or access is denied. Free it and press Unlock, or pick another profile. The debug log has the kind of error. |
+| A profile is called "Unnamed" | Its `name` file is missing, unreadable or too long. Unlock it and rename it. |
+| "Unknown option …" at startup | A misspelt option, or a path with spaces and no quotes. Nothing was opened. Fix the shortcut or command. |
+| "--data-dir needs a folder path after it." | The option had no value. Nothing was opened. |
 | Nothing happens on launch | An instance for this vault is already running, or check the tray overflow area. |
+| Apocra doesn't start at sign-in | See `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Apocra`, and whether Settings → Apps → Startup has it off. Start the exe once to repair a path that no longer exists on a fixed drive. A path on a share or removable drive, or with `%variables%`, is never repaired: turn the setting off and on. |
+| It starts another copy or other data at sign-in | The entry keeps the exe and data folder it was made with. In the copy wanted, turn Start with Windows off and on. |
+| It locks by itself on waking | Lock when Windows locks or sleeps is on. Resume counts, in case the suspend was missed. |
+| It didn't lock on Win+L | The setting is off for that profile, or the debug log says `session lock notifications: FAILED`. |
 | Settings reverted to defaults | The stored settings failed authentication or decoding. |
 | Build fails in SQLite's C code | Check mingw-w64 is installed and that `.cargo/config.toml` is being picked up (run from the repository). |
 | Debug terminal does not open | A message explains why; the app continues without it. |
 
 ## Back up, restore, reset
 
-The vault is one file. There is no recovery for a forgotten master password, and
-no built-in export.
+There is no recovery for a forgotten master password, and no built-in export.
+Everything is in the data directory (`%APPDATA%\Apocra` unless `--data-dir`):
 
-- **Back up:** quit Apocra, then copy `%APPDATA%\Apocra\vault.db`.
-- **Restore:** quit Apocra, put the copy back. It opens with the master password
-  in use when the copy was made.
-- **Move to another PC:** copy the file; it is not tied to the machine.
-- **Restore a set-aside file:** quit Apocra, rename `<file>.invalid-YYYYMMDD-HHMMSS`
-  (and any matching `*-journal`) back to `vault.db`.
-- **Start over:** quit, then rename or delete the file. The next launch shows
-  setup.
+| Path | What |
+|---|---|
+| `last-profile` | The id preselected at start |
+| `profiles\<id>\name` | The profile's name, plain text |
+| `profiles\<id>\vault.db` | Its vault |
+| `removed\<id>-YYYYMMDD-HHMMSS\` | Removed profiles, whole |
+| `deleting\` | Deletions still to finish; emptied at the next start |
+
+- **Back up all profiles:** quit Apocra, then copy the whole data directory.
+- **Back up one:** quit Apocra, then copy its `profiles\<id>` folder.
+- **Restore:** quit Apocra, put the folder back. It opens with the master
+  password in use when the copy was made.
+- **Restore a removed profile:** quit Apocra, move the folder from `removed\`
+  into `profiles\` and rename it to its 16-character id, without the date. Two
+  profiles may then share a name; both are listed and open.
+- **Move to another PC:** copy the folders; they are not tied to the machine.
+- **Restore a set-aside file:** quit Apocra, rename
+  `<file>.invalid-YYYYMMDD-HHMMSS` (and any matching `*-journal`) back to
+  `vault.db`. After Start fresh it is in the old profile's folder, which is
+  listed again once it holds a `vault.db`.
+- **Start over:** use Remove profile, or quit and rename the data directory.
+- **Uninstall:** turn off Start with Windows first, or delete the `Apocra` value
+  under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
 While writing, SQLite may create `vault.db-journal`. Do not delete it: after a
 crash it is needed to recover. A leftover `vault.db.creating` comes from an

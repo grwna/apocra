@@ -29,6 +29,17 @@ Windows builds; the build still succeeds. See
 A native `cargo test` or `cargo clippy` does **not** compile `crates/win/src/ui`.
 Always build or lint the Windows target after UI changes.
 
+## Running a development build
+
+Never let a development build near real profiles:
+
+```sh
+apocra.exe --data-dir %TEMP%\apocra-dev --debug   # profiles
+apocra.exe --vault %TEMP%\dev-vault.db --debug    # one vault, no profiles
+```
+
+On Linux, run it under Wine as described in [testing.md](testing.md#on-linux-with-wine).
+
 ## Hooks
 
 Enable the tracked git hooks once per clone:
@@ -60,6 +71,11 @@ the checks.
   job.
 - **Dependencies** are few, with default features off where possible. Justify new
   ones, especially any that touch secrets.
+- **Sent messages.** A new `window_proc` arm that can reach the controller must
+  be added to `defer_reentered` in `app.rs`. A child window procedure that does
+  must check `App::must_defer`.
+- **Dialogs.** Take `Controller::generation` before a dialog or menu and check
+  `still_unlocked_since` after it: another profile may have been unlocked.
 - **Borrowing.** `App` uses `RefCell`/`Cell`. Release a `ctrl` borrow before
   anything that can re-enter the window procedure (message boxes, `goto`, focus or
   text changes), or it will panic. `Platform` methods must never call back into
@@ -105,6 +121,9 @@ Only for things that reveal nothing and are harmless if tampered with.
 2. Handle it in `Controller::update_ui_pref`, the Settings section controls, and
    `crates/win/src/ui/pages.rs`.
 3. Update the `VaultOpened` and `PrefsChanged` log lines.
+4. Read it only through `Controller::ui_prefs`, and add it to `all_changed` in
+   `crates/app/tests/profiles.rs` (which won't compile until you do): picking a
+   profile must not apply it.
 
 ### Add a page
 
@@ -131,6 +150,8 @@ There is no migration mechanism, so this is a design task first.
 
 - A new `meta` key needs no version change if a missing row has a sensible
   default (as `ui_prefs` and `settings` do).
+- `Vault::open` requires exactly the definitions in `SCHEMA`, so even adding an
+  index or rewording a table is a schema change.
 - Changing the `accounts` table needs `SCHEMA_VERSION` raised, migration code in
   `Vault::open` (which currently rejects every other version), a transaction, and
   a test that opens a version 1 vault. Data needing encryption can only be
@@ -149,7 +170,8 @@ Agree the design with the owner before writing this kind of change.
 
 Add it in `crates/app/src/options.rs`, use it in `crates/win/src/ui/app.rs`
 (`run`), and add it to the option tables in `README.md`, `manual.md` and
-`runbook.md`. Unknown arguments are currently ignored.
+`runbook.md`, and to the list in `options.rs` `not_an_option`. Any other
+argument is an error.
 
 ### Use a new Win32 API
 
@@ -159,6 +181,6 @@ Add the matching `Win32_*` feature to `windows-sys` in `crates/win/Cargo.toml`.
 
 - [ ] `tools/check.sh all`
 - [ ] Windows-only unit tests, if `crates/win/src/ui` logic changed ([testing.md](testing.md))
-- [ ] `tests/e2e/run.sh`, if behaviour changed
+- [ ] `tests/e2e/run.sh` on Windows or `bash tests/e2e/run-wine.sh` on Linux, if behaviour changed
 - [ ] Docs updated alongside the code, following the repository instructions in
       [AGENTS.md](../AGENTS.md).
