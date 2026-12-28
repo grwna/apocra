@@ -35,6 +35,14 @@ Windows.*
   before replacing the old one.
 - The exe carries its name and version, which Windows shows in Task Manager and
   Startup settings.
+- **Update checker:** checks GitHub Releases on app launch (on by default,
+  toggleable under **Settings → General**, with a manual **Check now** button)
+  and silently skips when offline. When a newer release is available, prompts
+  with **Update** (downloads the binary, verifies its SHA-256 hash against the
+  `SHA256SUMS.txt` release asset, replaces `apocra.exe`, and relaunches),
+  **Skip this version**, or **Remind me later** (until next launch).
+- Release checksums are now published as `SHA256SUMS.txt` and `SHA512SUMS.txt`
+  release assets rather than embedded in the release notes message.
 
 ### Changed
 

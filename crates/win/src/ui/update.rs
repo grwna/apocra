@@ -264,8 +264,8 @@ fn parse_url(url: &str, loopback: bool) -> Result<ParsedUrl, &'static str> {
         .unwrap_or(&rest[authority_end..]);
     let path_and_query = match after_authority.as_bytes().first() {
         Some(b'/') => after_authority.to_owned(),
-        Some(b'?') => format!("/{after_authority}"),
-        _ => "/".to_owned(),
+        None => "/".to_owned(),
+        _ => return Err("Invalid URL path."),
     };
 
     if authority.is_empty()
