@@ -8,7 +8,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$OutDir,
-    # Comma-separated parts: main, import, profiles, settings. Default: all.
+    # Comma-separated parts: main, import, profiles, settings, generator. Default: all.
     # Each part stands alone. The sections inside a part share state.
     [string]$Only = '',
     # Under Wine PrintWindow gives blank images, so the screen is captured. Only
@@ -133,11 +133,16 @@ $ID_NAV_GENERAL = 160; $ID_NAV_SECURITY = 161; $ID_NAV_APPEARANCE = 162
 $ID_THEME_SYSTEM = 163; $ID_THEME_LIGHT = 164; $ID_THEME_DARK = 165
 $ID_CLOSE_TRAY = 166; $ID_CLOSE_QUIT = 167
 $ID_LABEL_BASE = 70; $ID_OS_LOCK = 176; $ID_STARTUP = 177; $ID_COMPACT = 178; $ID_STARTUP_LINK = 179
+$ID_GEN = 191; $ID_GEN_OPTS = 192; $ID_GEN_LEN = 193; $ID_GEN_LOWER = 194; $ID_GEN_UPPER = 195
+$ID_GEN_DIGITS = 196; $ID_GEN_SYMBOLS = 197; $ID_GEN_LOOKALIKES = 198; $ID_COPY_NEW = 199
 $ID_IMPORT_CSV = 206; $ID_IMPORT_CHOOSE = 207
+$ID_COPY_CURRENT = 215
 $ID_TAB_ACCOUNTS = 217; $ID_TAB_SECRETS = 218
 $ID_SECRET_NAME = 219; $ID_SECRET_KEY = 220; $ID_SECRET_VALUE = 221
 $ID_SECRET_VISIBLE = 222; $ID_SECRET_HIDDEN = 223; $ID_SECRET_SECRET = 224
+$ID_PENDING_SAVE = 225; $ID_PENDING_DISCARD = 226
 $ID_REQUIRED_NOTE = 230; $ID_FILTER_POPUP_SEARCH = 231; $ID_FILTER_POPUP_LIST = 232; $ID_TAGS_SEARCH = 233
+$ID_GEN_ERROR = 241
 $ROW_BASE = 1000; $S_PLATFORM = 0; $S_EMAIL = 1; $S_COPY = 2; $S_EDIT = 3; $S_DELETE = 4
 $S_COPY_EMAIL = 5; $S_COPY_USER = 6; $S_SEP = 7; $S_USER = 8; $S_SHOW = 9
 $WM_TRAY = 0x8001; $NIN_SELECT = 0x400
@@ -589,7 +594,7 @@ function RegSetApproved($bytes) {
 function RegClear { RegDrop $RUN_KEY; RegDrop $APPROVED_KEY }
 
 # ---- Which parts to run.
-$PARTS = @('main', 'import', 'profiles', 'settings')
+$PARTS = @('main', 'import', 'profiles', 'settings', 'generator')
 $selected = if ($Only) { $Only -split ',' } else { $PARTS }
 foreach ($part in $selected) { if ($PARTS -notcontains $part) { throw "no part named $part" } }
 function Part([string]$name) { $selected -contains $name }
@@ -2460,6 +2465,256 @@ if ($CloseWindow) {
     Check 'settings: --vault wipes a typed password too' ((FieldLength $main $ID_MASTER) -eq 0)
     QuitApp
     } # settings
+
+    if (Part 'generator') {
+    Write-Output 'Password generator'
+    $DATA = Join-Path $WORK 'generator-data'
+    New-Item -ItemType Directory -Force $DATA | Out-Null
+    $GEN_PW = 'gen-master-pass-123'
+    $OLD_PW = 'old-saved-pw-999'
+
+    function FindGenPopup {
+        [W]::TopLevel([uint32]$proc.Id) | Where-Object { [W]::Cls($_) -eq 'ApocraGeneratorPopup' -and [W]::IsWindowVisible($_) } | Select-Object -First 1
+    }
+    function HasExclusionFormats {
+        $f = [W]::ClipboardFormatNames()
+        ($f -contains 'CanIncludeInClipboardHistory') -and ($f -contains 'CanUploadToCloudClipboard') -and ($f -contains 'ExcludeClipboardContentFromMonitorProcessing')
+    }
+    function IsMasked([IntPtr]$parent, [int]$id) {
+        [int][W]::SendMessage((Ctl $parent $id), 0x00D2 <#EM_GETPASSWORDCHAR#>, [IntPtr]::Zero, [IntPtr]::Zero) -ne 0
+    }
+    function WaitModal {
+        if (-not (WaitFor { $null -ne (FindModal) } 5000)) { throw 'confirmation modal did not appear' }
+        FindModal
+    }
+    function ConfirmModal([bool]$yes) {
+        $m = WaitModal
+        Click $m $(if ($yes) { 6 <#IDYES#> } else { 2 <#IDCANCEL#> })
+        [void](WaitFor { $null -eq (FindModal) } 5000)
+    }
+    function SetGenLength([IntPtr]$gp, [string]$len) {
+        $edit = Ctl $gp $ID_GEN_LEN
+        [W]::SetText($edit, $len)
+        [void][W]::SendMessage($gp, 0x0111 <#WM_COMMAND#>, [IntPtr]($ID_GEN_LEN -bor (0x0300 <#EN_CHANGE#> -shl 16)), $edit)
+    }
+
+    LaunchData
+    [void](WaitFor { Has $main $ID_CONFIRM })
+    NewProfile 'GenUser' $GEN_PW
+    AddAccount 'AlphaSite' 'alpha' $OLD_PW 'a@example.test'
+    AddAccount 'BetaSite' 'beta' 'beta-pw-111' 'b@example.test'
+    # Use the 10s clipboard auto-clear preset for the clear check.
+    OpenSection $ID_NAV_SECURITY $ID_CLIPCLEAR
+    Select-Combo $main $ID_CLIPCLEAR 10
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    # PW-06: Generate stays masked; Show reveals it.
+    Click $main $ID_ADD
+    [void](WaitFor { Has $main $ID_GEN })
+    Check 'gen: Generate button is present on Add page' (Has $main $ID_GEN)
+    Check 'gen: password field starts masked' (IsMasked $main $ID_PASS)
+    Click $main $ID_GEN
+    [void](WaitFor { (FieldLength $main $ID_PASS) -gt 0 })
+    Check 'gen: Generate fills field (default length 20)' ((FieldLength $main $ID_PASS) -eq 20)
+    Check 'gen: generated password stays masked' (IsMasked $main $ID_PASS)
+    Click $main $ID_SHOW
+    Check 'gen: Show reveals the generated password' (WaitFor { -not (IsMasked $main $ID_PASS) })
+    $shown = Txt $main $ID_PASS
+    Check 'gen: revealed password has length 20' ($shown.Length -eq 20)
+    Click $main $ID_SHOW
+    Check 'gen: Hide masks the password again' (WaitFor { IsMasked $main $ID_PASS })
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    # PW-07, PW-08: Options overlay, close triggers, last set refusal, length validation.
+    Click $main $ID_ADD
+    [void](WaitFor { Has $main $ID_GEN_OPTS })
+    Click $main $ID_GEN_OPTS
+    $gp = FindGenPopup
+    Check 'gen: Options opens the overlay popup' (WaitFor { $null -ne (FindGenPopup) })
+    $gp = FindGenPopup
+    Click $main $ID_GEN_OPTS
+    Check 'gen: clicking Options closes the overlay' (WaitFor { $null -eq (FindGenPopup) })
+    Click $main $ID_GEN_OPTS
+    [void](WaitFor { $null -ne (FindGenPopup) })
+    $gp = FindGenPopup
+    PressKey (Ctl $gp $ID_GEN_LEN) 0x1B <#VK_ESCAPE#>
+    Check 'gen: Esc closes the overlay' (WaitFor { $null -eq (FindGenPopup) })
+    Click $main $ID_GEN_OPTS
+    [void](WaitFor { $null -ne (FindGenPopup) })
+    $gp = FindGenPopup
+    # Deactivating the overlay (main activated) closes it.
+    [void][W]::SendMessage($gp, 0x0006 <#WM_ACTIVATE#>, [IntPtr]0 <#WA_INACTIVE#>, $main)
+    Check 'gen: outside activation closes the overlay' (WaitFor { $null -eq (FindGenPopup) })
+
+    Click $main $ID_GEN_OPTS
+    [void](WaitFor { $null -ne (FindGenPopup) })
+    $gp = FindGenPopup
+    # Uncheck three of four sets, leaving only digits.
+    Click $gp $ID_GEN_LOWER
+    Click $gp $ID_GEN_UPPER
+    Click $gp $ID_GEN_SYMBOLS
+    [void](WaitFor { (IsChecked $gp $ID_GEN_DIGITS) -and -not (IsChecked $gp $ID_GEN_LOWER) })
+    Click $gp $ID_GEN_DIGITS
+    Check 'gen: last selected set stays checked' (IsChecked $gp $ID_GEN_DIGITS)
+    Check 'gen: clearing last set shows inline error' (WaitFor { (Txt $gp $ID_GEN_ERROR) -match 'at least one' })
+    SetGenLength $gp '7'
+    Check 'gen: length below 8 refused inline' (WaitFor { (Txt $gp $ID_GEN_ERROR) -match '8 to 64' })
+    SetGenLength $gp '65'
+    Check 'gen: length above 64 refused inline' (WaitFor { (Txt $gp $ID_GEN_ERROR) -match '8 to 64' })
+    SetGenLength $gp '16'
+    Check 'gen: valid length 16 clears error' (WaitFor { (Txt $gp $ID_GEN_ERROR) -eq '' })
+    Click $gp $ID_GEN_LOWER
+    Click $gp $ID_GEN_UPPER
+    Click $gp $ID_GEN_SYMBOLS
+    Click $gp $ID_GEN_LOOKALIKES
+    Click $main $ID_GEN_OPTS
+    [void](WaitFor { $null -eq (FindGenPopup) })
+    Click $main $ID_GEN
+    Check 'gen: Generate uses saved length 16' (WaitFor { (FieldLength $main $ID_PASS) -eq 16 })
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+
+    # PW-09, PW-10: Confirm once on existing account (even after hand edit), Cancel keeps old password.
+    $alphaRow = [array]::IndexOf((VisibleRows $main), 'AlphaSite')
+    if ($alphaRow -lt 0) { throw 'AlphaSite row not found' }
+    ClickRow $main $alphaRow $S_EDIT
+    [void](WaitFor { Has $main $ID_COPY_CURRENT })
+    Click $main $ID_GEN
+    [void](WaitFor { (FieldLength $main $ID_PASS) -eq 16 })
+    # Edit by hand after generating.
+    $genEdited = (Txt $main $ID_PASS) + 'X'
+    Type-Into $main $ID_PASS $genEdited
+    PostClick $main (Ctl $main $ID_OK)
+    $m = WaitModal
+    Check 'gen: Save asks confirmation after Generate + hand edit' ($null -ne $m)
+    Click $m 2 <#IDCANCEL#>
+    [void](WaitFor { $null -eq (FindModal) })
+    Check 'gen: cancelling confirmation stays on Edit' (Has $main $ID_PASS)
+    Click $main $ID_BACK
+    [void](WaitFor { Has $main $ID_SEARCH })
+    $alphaRow = [array]::IndexOf((VisibleRows $main), 'AlphaSite')
+    ClickRow $main $alphaRow $S_COPY
+    Check 'gen: Cancel kept old password' (WaitFor { (Clip) -eq $OLD_PW })
+
+    # PW-11, PW-12: Copy current never displays password in any control; exclusions + clear.
+    ClickRow $main $alphaRow $S_EDIT
+    [void](WaitFor { Has $main $ID_COPY_CURRENT })
+    Click $main $ID_COPY_CURRENT
+    Check 'gen: Copy current puts old password on clipboard' (WaitFor { (Clip) -eq $OLD_PW })
+    Check 'gen: Copy current sets clipboard exclusion formats' (HasExclusionFormats)
+    Check 'gen: Copy current never displays password in any control' (-not (AllWindowText).Contains($OLD_PW))
+
+    # PW-16: Cancel, Esc, and Open existing ask before discarding a copied new password.
+    $NEW_PW = 'copied-new-pw-123456'
+    Type-Into $main $ID_PASS $NEW_PW
+    Click $main $ID_COPY_NEW
+    Check 'gen: Copy new puts new password on clipboard' (WaitFor { (Clip) -eq $NEW_PW })
+    Check 'gen: Copy new sets clipboard exclusion formats' (HasExclusionFormats)
+    Check 'gen: clipboard clears after configured delay' (WaitFor { (Clip) -eq '' } 14000)
+
+    PostClick $main (Ctl $main $ID_BACK)
+    Check 'gen: Cancel asks before discarding copied password' (WaitFor { $null -ne (FindModal) })
+    ConfirmModal $false
+    Check 'gen: keeping stays on Edit after Cancel' (Has $main $ID_COPY_NEW)
+
+    PressKey $main 0x1B <#VK_ESCAPE#>
+    Check 'gen: Esc asks before discarding copied password' (WaitFor { $null -ne (FindModal) })
+    ConfirmModal $false
+    Check 'gen: keeping stays on Edit after Esc' (Has $main $ID_COPY_NEW)
+
+    # Trigger duplicate to reveal Open existing, then click it.
+    Type-Into $main $ID_PLATFORM 'BetaSite'
+    Type-Into $main $ID_EMAIL 'b@example.test'
+    PostClick $main (Ctl $main $ID_OK)
+    [void](WaitFor { Has $main $ID_OPEN_EXISTING } 5000)
+    PostClick $main (Ctl $main $ID_OPEN_EXISTING)
+    Check 'gen: Open existing asks before discarding copied password' (WaitFor { $null -ne (FindModal) })
+    ConfirmModal $false
+    Check 'gen: keeping stays on Edit after Open existing' (Has $main $ID_COPY_NEW)
+    # Restore platform/email for AlphaSite before Lock.
+    Type-Into $main $ID_PLATFORM 'AlphaSite'
+    Type-Into $main $ID_EMAIL 'a@example.test'
+
+    # PW-14 & PW-18: Pending survives Lock, Quit, and killed process; popup unlock routes main to PendingPassword.
+    Click $main $ID_LOCK
+    [void](WaitFor { Has $main $ID_PROFILE_PICKER })
+    Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
+    Check 'gen: pending survives Lock and opens Unsaved password page' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
+    Check 'gen: Unsaved password page never displays the password' (-not (AllWindowText).Contains($NEW_PW))
+
+    # PW-19: Repeated Enter on Unsaved password page does NOT trigger Save or Discard.
+    PressKey $main 0x0D <#VK_RETURN#>
+    PressKey $main 0x0D <#VK_RETURN#>
+    PressKey $main 0x0D <#VK_RETURN#>
+    Start-Sleep -Milliseconds 300
+    Check 'gen: repeated Enter does not Save or Discard or open modal' ((Has $main $ID_PENDING_SAVE) -and ($null -eq (FindModal)))
+
+    # Quit and relaunch: pending survives Quit.
+    QuitApp
+    LaunchData
+    Type-Into $popup $ID_MASTER $GEN_PW; Click $popup $ID_OK
+    Check 'gen: unlocking from popup opens list in popup' (WaitFor { Has $popup $ID_SEARCH } 10000)
+    Check 'gen: unlocking from popup routes main to Unsaved password' (WaitFor { Has $main $ID_PENDING_SAVE } 5000)
+
+    # Kill process with Stop-Process -Force: pending survives crash.
+    Stop-Process -Id $proc.Id -Force
+    [void]$proc.WaitForExit(3000)
+    LaunchData
+    Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
+    Check 'gen: pending survives killed process' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
+
+    # PW-17 (existing account): Save confirms and replaces only its password.
+    PostClick $main (Ctl $main $ID_PENDING_SAVE)
+    Check 'gen: pending Save on existing account confirms' (WaitFor { $null -ne (FindModal) })
+    ConfirmModal $true
+    Check 'gen: pending Save returns to List' (WaitFor { Has $main $ID_SEARCH })
+    $alphaRow = [array]::IndexOf((VisibleRows $main), 'AlphaSite')
+    ClickRow $main $alphaRow $S_COPY
+    Check 'gen: pending Save replaced AlphaSite password' (WaitFor { (Clip) -eq $NEW_PW })
+
+    # PW-17 (new account): Copy new on Add, lock, unlock, Save opens Edit with fields prefilled & password empty.
+    $NEW_ACC_PW = 'new-account-pending-789'
+    Click $main $ID_ADD
+    [void](WaitFor { Has $main $ID_COPY_NEW })
+    Type-Into $main $ID_PLATFORM 'GammaSite'
+    Type-Into $main $ID_EMAIL 'g@example.test'
+    Type-Into $main $ID_USER 'gamma'
+    Type-Into $main $ID_PASS $NEW_ACC_PW
+    Click $main $ID_COPY_NEW
+    Check 'gen: Copy new on Add puts password on clipboard' (WaitFor { (Clip) -eq $NEW_ACC_PW })
+    Click $main $ID_LOCK
+    [void](WaitFor { Has $main $ID_PROFILE_PICKER })
+    Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
+    Check 'gen: new-account pending opens Unsaved password' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
+    Click $main $ID_PENDING_SAVE
+    [void](WaitFor { Has $main $ID_PLATFORM })
+    Check 'gen: new-account pending prefills platform/email/username' (((Txt $main $ID_PLATFORM) -eq 'GammaSite') -and ((Txt $main $ID_EMAIL) -eq 'g@example.test') -and ((Txt $main $ID_USER) -eq 'gamma'))
+    Check 'gen: new-account pending leaves password field empty' ((FieldLength $main $ID_PASS) -eq 0)
+    Click $main $ID_OK
+    Check 'gen: saving prefilled Add commits pending account' (WaitFor { Has $main $ID_SEARCH })
+    $gammaRow = [array]::IndexOf((VisibleRows $main), 'GammaSite')
+    ClickRow $main $gammaRow $S_COPY
+    Check 'gen: saved GammaSite uses pending password' (WaitFor { (Clip) -eq $NEW_ACC_PW })
+
+    # PW-17 (Discard): Copy new, lock, unlock, Discard confirms and clears pending.
+    Click $main $ID_ADD
+    [void](WaitFor { Has $main $ID_COPY_NEW })
+    Type-Into $main $ID_PLATFORM 'DiscardSite'
+    Type-Into $main $ID_PASS 'discard-me-pw-000'
+    Click $main $ID_COPY_NEW
+    [void](WaitFor { (Clip) -eq 'discard-me-pw-000' })
+    Click $main $ID_LOCK
+    [void](WaitFor { Has $main $ID_PROFILE_PICKER })
+    Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
+    Check 'gen: pending before Discard opens Unsaved password' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
+    PostClick $main (Ctl $main $ID_PENDING_DISCARD)
+    Check 'gen: Discard asks confirmation' (WaitFor { $null -ne (FindModal) })
+    ConfirmModal $true
+    Check 'gen: Discard returns to List' (WaitFor { Has $main $ID_SEARCH })
+    QuitApp
+    } # generator
 }
 catch {
     $script:fail++
