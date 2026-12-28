@@ -94,6 +94,24 @@ tray at sign-in, with the data folder that was in use when you turned it on.
 - Windows limits the entry to 260 characters. With longer paths Apocra says so
   and leaves it off.
 
+## Update checker
+
+**Settings → General**, on by default. On each launch, Apocra checks GitHub
+Releases in the background for a newer stable version; you can also trigger a
+check manually with **Check now**.
+
+- When offline or unreachable, the launch check is silently skipped with no
+  error popup.
+- When a newer version is available, a banner appears at the top of the main
+  window with three choices:
+  - **Update:** downloads the new `apocra.exe` and `SHA256SUMS.txt` release
+    asset over HTTPS, verifies the SHA-256 checksum, locks the vault, clears the
+    clipboard, replaces the running binary, and relaunches.
+  - **Skip this version:** hides prompts for that version until a newer one is
+    released.
+  - **Remind me later:** dismisses the banner until the next launch.
+- No vault data, profile names, or secrets are ever sent over the network.
+
 ## Compact rows
 
 **Settings → Appearance**, off by default, for each profile. Accounts and

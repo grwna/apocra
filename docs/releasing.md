@@ -28,13 +28,15 @@ Only Windows is built today. Once there is a Linux build:
 is done. When publishing, `.github/workflows/release.yml` automatically extracts
 the matching `## [<version>]` section from `CHANGELOG.md` via
 `tools/release_notes.py` and combines it with GitHub's generated PR list,
-compare link, and checksums.
+compare link, and a short verification note pointing to the checksum release
+assets.
 
 ## Steps
 
 1. Move the changelog's `[Unreleased]` entries under the new version.
-2. Set `version` under `[workspace.package]` in the root `Cargo.toml`.
-   `crates/win/assets/app.manifest` also carries a version that is updated by hand.
+2. Set `version` under `[workspace.package]` in the root `Cargo.toml` and update
+   `crates/win/assets/app.manifest` to match (`crates/win/build.rs` verifies
+   that both agree at build time).
 3. Run the checks in [development.md](development.md#before-you-finish) and the
    end-to-end test.
 4. Commit, then tag and push:
@@ -47,8 +49,9 @@ The workflow runs CI (formatting, both `clippy` commands, native tests, the
 Windows build and the Windows UI tests) first, then runs
 `tools/package_release.sh` (which builds, packages, generates checksums, and
 checks the workspace version in the root `Cargo.toml`) to produce
-`apocra-<tag>-windows-x86_64.exe` with `OFL.txt`, `SHA256SUMS` and `SHA512SUMS`,
-and publishes the release with notes assembled by `tools/release_notes.py`. A
+`apocra-<tag>-windows-x86_64.exe` with `OFL.txt`, `SHA256SUMS.txt` and
+`SHA512SUMS.txt`, and publishes the release with notes assembled by
+`tools/release_notes.py`. A
 version that differs from the workspace version in the root `Cargo.toml` only
 warns. An existing release is never overwritten: publish a new tag instead.
 

@@ -23,8 +23,7 @@ win --locked`, stopping at the first failure. It fails with install instructions
 the Windows target or mingw-w64 is missing.
 
 A known `linker stderr: corrupt .drectve at end of def file` warning appears in
-Windows builds; the build still succeeds. See
-[linker-warning](apocra-docs/gaps/linker-warning.md).
+Windows builds; the build still succeeds.
 
 A native `cargo test` or `cargo clippy` does **not** compile `crates/win/src/ui`.
 Always build or lint the Windows target after UI changes.

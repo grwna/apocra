@@ -37,10 +37,8 @@ handling, and `copy_email` / `copy_username` leaving the password cache alone.
 ## On Linux with Wine
 
 The Windows build, its tests and the end-to-end script run under Wine, on a
-private display and prefix that leave your desktop and profiles alone. The
-requirements and the places Wine misleads are in
-[test environment](apocra-docs/implement-artifacts/test-environment.md). A pass
-there is not a pass on Windows.
+private display and prefix that leave your desktop and profiles alone. A pass
+under Wine is not a pass on Windows.
 
 ```sh
 bash tests/e2e/run-wine.sh                # everything, about 12 minutes
