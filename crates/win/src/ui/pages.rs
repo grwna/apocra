@@ -4159,7 +4159,8 @@ fn confirm_leave_edit(s: &Surface) -> bool {
     if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != page {
         return false;
     }
-    if let Err(message) = app().ctrl.borrow_mut().leave_edit() {
+    let result = app().ctrl.borrow_mut().leave_edit();
+    if let Err(message) = result {
         s.set_message(&message, true);
         return false;
     }
@@ -4187,7 +4188,8 @@ fn pending_save(s: &Surface) {
         {
             return;
         }
-        match app().ctrl.borrow_mut().save_pending(opened) {
+        let result = app().ctrl.borrow_mut().save_pending(opened);
+        match result {
             Ok(()) => {
                 s.goto(Page::List);
                 app().refresh_other_list(s);
@@ -4195,7 +4197,8 @@ fn pending_save(s: &Surface) {
             Err(message) => s.set_message(&message, true),
         }
     } else {
-        match app().ctrl.borrow_mut().begin_edit_pending() {
+        let result = app().ctrl.borrow_mut().begin_edit_pending();
+        match result {
             Ok(offer) => {
                 s.goto(Page::Edit(None));
                 set_text(s.child(ID_PLATFORM), &offer.platform);
@@ -4220,7 +4223,8 @@ fn pending_discard(s: &Surface) {
     if !app().ctrl.borrow().still_unlocked_since(opened) || s.page.get() != Page::PendingPassword {
         return;
     }
-    match app().ctrl.borrow_mut().discard_pending(opened) {
+    let result = app().ctrl.borrow_mut().discard_pending(opened);
+    match result {
         Ok(()) => s.goto(Page::List),
         Err(message) => s.set_message(&message, true),
     }

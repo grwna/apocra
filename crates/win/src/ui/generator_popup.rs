@@ -131,6 +131,26 @@ pub fn on_button(s: &Surface, anchor: HWND) {
     open(s, anchor);
 }
 
+fn apply_fonts(s: &Surface, hwnd: HWND) {
+    let fonts = s.fonts.borrow();
+    for id in [ID_GEN_LEN_LABEL, ID_GEN_LEN] {
+        let ctl = dlg(hwnd, id);
+        if !ctl.is_null() {
+            set_font(ctl, fonts.body);
+        }
+    }
+    for (id, _) in CHECKBOXES {
+        let ctl = dlg(hwnd, id);
+        if !ctl.is_null() {
+            set_font(ctl, fonts.body);
+        }
+    }
+    let err = dlg(hwnd, ID_GEN_ERROR);
+    if !err.is_null() {
+        set_font(err, fonts.small);
+    }
+}
+
 fn open(s: &Surface, anchor: HWND) {
     let st = &app().generator_popup;
     st.last_inactive_close.set(None);
@@ -140,6 +160,7 @@ fn open(s: &Surface, anchor: HWND) {
         st.open.set(false);
         return;
     }
+    apply_fonts(s, hwnd);
     st.open.set(true);
     sync_from_controller(hwnd);
     set_error(hwnd, "");
