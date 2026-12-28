@@ -2548,6 +2548,8 @@ if ($CloseWindow) {
     [void][W]::SendMessage($gp, 0x0006 <#WM_ACTIVATE#>, [IntPtr]0 <#WA_INACTIVE#>, $main)
     Check 'gen: outside activation closes the overlay' (WaitFor { $null -eq (FindGenPopup) })
 
+    # Wait past REOPEN_GUARD_MS (250 ms) after inactive close before reopening.
+    Start-Sleep -Milliseconds 300
     Click $main $ID_GEN_OPTS
     [void](WaitFor { $null -ne (FindGenPopup) })
     $gp = FindGenPopup
@@ -2628,7 +2630,7 @@ if ($CloseWindow) {
     Type-Into $main $ID_PLATFORM 'BetaSite'
     Type-Into $main $ID_EMAIL 'b@example.test'
     PostClick $main (Ctl $main $ID_OK)
-    [void](WaitFor { Has $main $ID_OPEN_EXISTING } 5000)
+    [void](WaitFor { CanClick (Ctl $main $ID_OPEN_EXISTING) } 5000)
     PostClick $main (Ctl $main $ID_OPEN_EXISTING)
     Check 'gen: Open existing asks before discarding copied password' (WaitFor { $null -ne (FindModal) })
     ConfirmModal $false
@@ -2638,7 +2640,9 @@ if ($CloseWindow) {
     Type-Into $main $ID_EMAIL 'a@example.test'
 
     # PW-14 & PW-18: Pending survives Lock, Quit, and killed process; popup unlock routes main to PendingPassword.
-    Click $main $ID_LOCK
+    # Lock via the tray popup because Page::Edit has no Lock button.
+    ReopenPopup
+    Click $popup $ID_LOCK
     [void](WaitFor { Has $main $ID_PROFILE_PICKER })
     Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
     Check 'gen: pending survives Lock and opens Unsaved password page' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
@@ -2654,6 +2658,7 @@ if ($CloseWindow) {
     # Quit and relaunch: pending survives Quit.
     QuitApp
     LaunchData
+    ReopenPopup
     Type-Into $popup $ID_MASTER $GEN_PW; Click $popup $ID_OK
     Check 'gen: unlocking from popup opens list in popup' (WaitFor { Has $popup $ID_SEARCH } 10000)
     Check 'gen: unlocking from popup routes main to Unsaved password' (WaitFor { Has $main $ID_PENDING_SAVE } 5000)
@@ -2684,7 +2689,8 @@ if ($CloseWindow) {
     Type-Into $main $ID_PASS $NEW_ACC_PW
     Click $main $ID_COPY_NEW
     Check 'gen: Copy new on Add puts password on clipboard' (WaitFor { (Clip) -eq $NEW_ACC_PW })
-    Click $main $ID_LOCK
+    ReopenPopup
+    Click $popup $ID_LOCK
     [void](WaitFor { Has $main $ID_PROFILE_PICKER })
     Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
     Check 'gen: new-account pending opens Unsaved password' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
@@ -2705,7 +2711,8 @@ if ($CloseWindow) {
     Type-Into $main $ID_PASS 'discard-me-pw-000'
     Click $main $ID_COPY_NEW
     [void](WaitFor { (Clip) -eq 'discard-me-pw-000' })
-    Click $main $ID_LOCK
+    ReopenPopup
+    Click $popup $ID_LOCK
     [void](WaitFor { Has $main $ID_PROFILE_PICKER })
     Type-Into $main $ID_MASTER $GEN_PW; Click $main $ID_OK
     Check 'gen: pending before Discard opens Unsaved password' (WaitFor { Has $main $ID_PENDING_SAVE } 10000)
