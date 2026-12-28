@@ -8,6 +8,9 @@ publish.workspace = true
 name = "apocra"
 path = "src/main.rs"
 
+[features]
+test-update-loopback = []
+
 [dependencies]
 apocra = { path = "../core" }
 apocra-app = { path = "../app" }

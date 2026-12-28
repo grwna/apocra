@@ -107,6 +107,8 @@ pub fn parse_release_json_with_prefix(
 
     let mut tag_name: Option<String> = None;
     let mut html_url: Option<String> = None;
+    let mut draft = false;
+    let mut prerelease = false;
     let mut assets: Vec<RawAsset> = Vec::new();
 
     parser.skip_ws();
@@ -122,6 +124,8 @@ pub fn parse_release_json_with_prefix(
             match key.as_str() {
                 "tag_name" => tag_name = Some(parser.parse_string()?),
                 "html_url" => html_url = Some(parser.parse_string()?),
+                "draft" => draft = parser.parse_bool()?,
+                "prerelease" => prerelease = parser.parse_bool()?,
                 "assets" => assets = parser.parse_assets()?,
                 _ => parser.skip_value()?,
             }
@@ -136,10 +140,18 @@ pub fn parse_release_json_with_prefix(
         }
     }
 
+    if draft {
+        return Err("release is a draft");
+    }
+    if prerelease {
+        return Err("release is a prerelease");
+    }
+
     let tag = tag_name.ok_or("missing tag_name")?;
     let version = Version::parse(&tag).ok_or("invalid release tag")?;
     let html_url = html_url.ok_or("missing html_url")?;
-    if !html_url.starts_with(allowed_html_prefix) {
+    let expected_html_url = format!("{allowed_html_prefix}{tag}");
+    if html_url != expected_html_url {
         return Err("untrusted release html_url");
     }
 
@@ -158,18 +170,9 @@ pub fn parse_release_json_with_prefix(
     let checksums = checksums.ok_or("missing checksums asset")?;
 
     let expected_download_base = format!("{allowed_download_prefix}{tag}/");
-    // Allow either the base prefix itself (e.g. local loopback tests) or
-    // `<prefix><tag>/`.
-    let valid_download = |url: &str| {
-        if allowed_download_prefix.ends_with(&format!("/{tag}/"))
-            || url.starts_with(&expected_download_base)
-        {
-            url.starts_with(allowed_download_prefix)
-        } else {
-            false
-        }
-    };
-    if !valid_download(&binary.url) || !valid_download(&checksums.url) {
+    let expected_asset_url = format!("{expected_download_base}{expected_binary}");
+    let expected_checksums_url = format!("{expected_download_base}{CHECKSUMS_ASSET}");
+    if binary.url != expected_asset_url || checksums.url != expected_checksums_url {
         return Err("untrusted asset download url");
     }
     if binary.size == 0 || binary.size > MAX_BINARY_BYTES {
@@ -315,6 +318,20 @@ impl<'a> JsonParser<'a> {
             val = (val << 4) | u16::from(digit);
         }
         Ok(val)
+    }
+
+    fn parse_bool(&mut self) -> Result<bool, &'static str> {
+        match self.peek() {
+            Some(b't') => {
+                self.consume_literal(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                self.consume_literal(b"false")?;
+                Ok(false)
+            }
+            _ => Err("expected json boolean"),
+        }
     }
 
     fn parse_u64(&mut self) -> Result<u64, &'static str> {
@@ -930,6 +947,74 @@ mod tests {
             }]
         }"#;
         assert!(parse_release_json(missing_sum.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn parse_release_json_rejects_draft_prerelease_and_url_tricks() {
+        let draft_json = r#"{
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "draft": true,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "apocra-v0.2.0-windows-x86_64.exe",
+                    "browser_download_url": "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+                    "size": 100
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "size": 64
+                }
+            ]
+        }"#;
+        assert!(parse_release_json(draft_json.as_bytes()).is_err());
+
+        let prerelease_json = draft_json
+            .replace("\"draft\": true", "\"draft\": false")
+            .replace("\"prerelease\": false", "\"prerelease\": true");
+        assert!(parse_release_json(prerelease_json.as_bytes()).is_err());
+
+        let traversal_bin = sample_json(
+            "v0.2.0",
+            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/../v0.1.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+        );
+        assert!(parse_release_json(traversal_bin.as_bytes()).is_err());
+
+        let traversal_html = sample_json(
+            "v0.2.0",
+            "https://github.com/grwna/password-manager/releases/tag/v0.2.0/../v0.1.0",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+        );
+        assert!(parse_release_json(traversal_html.as_bytes()).is_err());
+
+        let query_bin = sample_json(
+            "v0.2.0",
+            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe?x=1",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+        );
+        assert!(parse_release_json(query_bin.as_bytes()).is_err());
+
+        let fragment_sum = sample_json(
+            "v0.2.0",
+            "https://github.com/grwna/password-manager/releases/tag/v0.2.0",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt#frag",
+        );
+        assert!(parse_release_json(fragment_sum.as_bytes()).is_err());
+
+        let query_html = sample_json(
+            "v0.2.0",
+            "https://github.com/grwna/password-manager/releases/tag/v0.2.0?redirect=evil",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/apocra-v0.2.0-windows-x86_64.exe",
+            "https://github.com/grwna/password-manager/releases/download/v0.2.0/SHA256SUMS.txt",
+        );
+        assert!(parse_release_json(query_html.as_bytes()).is_err());
     }
 
     #[test]

@@ -733,6 +733,9 @@ pub fn on_click(s: &'static Surface, id: i32) {
     // WM_APP_CLICK is posted asynchronously; ignore stale clicks from a page
     // that has already been torn down. Banner buttons live outside page_hwnd.
     let is_banner_btn = matches!(id, ID_UPDATE_NOW | ID_UPDATE_SKIP | ID_UPDATE_LATER);
+    if is_banner_btn && !(s.is_main() && app().has_banner()) {
+        return;
+    }
     if id < list::ROW_BASE
         && id != ID_OK
         && id != ID_BACK

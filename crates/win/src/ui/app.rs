@@ -978,6 +978,7 @@ pub struct App {
     /// Lazily created main-window banner shown only when an update is pending.
     banner_hwnd: Cell<HWND>,
     update_checking: Cell<bool>,
+    update_check_manual: Cell<bool>,
     update_applying: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     pub(super) hover: Cell<HWND>,
@@ -1050,6 +1051,7 @@ struct UpdateCheckDone {
 }
 
 struct UpdateApplyDone {
+    generation: Generation,
     new_exe: PathBuf,
     result: std::result::Result<(), &'static str>,
 }
@@ -1101,7 +1103,11 @@ fn clear_pending_update_applies() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
-        map.clear();
+        for (_, done) in map.drain() {
+            if done.result.is_ok() {
+                let _ = std::fs::remove_file(&done.new_exe);
+            }
+        }
     }
 }
 
@@ -1720,6 +1726,10 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
+    pub(super) fn has_banner(&self) -> bool {
+        !self.banner_hwnd.get().is_null()
+    }
+
     pub fn banner_visible(&self) -> bool {
         self.main.page.get() != Page::PendingPassword
             && self.ctrl.borrow().pending_update().is_some()
@@ -1895,8 +1905,12 @@ impl App {
 
     pub fn begin_update_check(&self, manual: bool) {
         if self.update_checking.get() {
+            if manual {
+                self.update_check_manual.set(true);
+            }
             return;
         }
+        self.update_check_manual.set(false);
         self.update_checking.set(true);
         observe::emit(|| Event::UpdateCheckStarted);
 
@@ -1915,25 +1929,26 @@ impl App {
 
     fn on_update_check_done(&self, done: UpdateCheckDone) {
         self.update_checking.set(false);
+        let manual = done.manual || self.update_check_manual.replace(false);
         let decision = self
             .ctrl
             .borrow_mut()
-            .on_update_check_result(done.result, done.manual);
+            .on_update_check_result(done.result, manual);
         match decision {
             UpdateDecision::Prompt(release) => {
                 self.sync_update_banner();
-                if done.manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
                     self.main
                         .set_message(&format!("v{} available.", release.version), false);
                 }
             }
             UpdateDecision::UpToDate => {
-                if done.manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
                     self.main.set_message("You are up to date.", false);
                 }
             }
             UpdateDecision::ShowError(msg) => {
-                if done.manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
+                if manual && self.main.page.get() == Page::Settings(SettingsSection::General) {
                     self.main.set_message(msg, true);
                 }
             }
@@ -1953,6 +1968,7 @@ impl App {
             observe::emit(|| Event::UpdateApplyResult { status: "failed" });
             return;
         };
+        let generation = self.ctrl.borrow().generation();
         let new_exe = update::exe_with_suffix(&current_exe, ".new");
         self.update_applying.set(true);
         self.set_banner_buttons_enabled(false);
@@ -1962,7 +1978,14 @@ impl App {
         let apply_id = NEXT_UPDATE_APPLY_ID.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let result = update::download_and_verify(&release, &new_exe);
-            store_update_apply(apply_id, UpdateApplyDone { new_exe, result });
+            store_update_apply(
+                apply_id,
+                UpdateApplyDone {
+                    generation,
+                    new_exe,
+                    result,
+                },
+            );
             if unsafe { PostMessageW(target as HWND, WM_APP_UPDATE_DONE, 0, apply_id as isize) }
                 == 0
                 && let Some(done) = take_update_apply(apply_id)
@@ -1974,15 +1997,19 @@ impl App {
 
     fn on_update_apply_done(&self, done: UpdateApplyDone) {
         self.update_applying.set(false);
+        if self.ctrl.borrow().generation() != done.generation
+            || unsafe { IsWindowEnabled(self.main.hwnd()) } == 0
+            || self.main.page.get() == Page::PendingPassword
+            || self.ctrl.borrow().pending_update().is_none()
+        {
+            let _ = std::fs::remove_file(&done.new_exe);
+            return;
+        }
         if let Err(msg) = done.result {
             let _ = std::fs::remove_file(&done.new_exe);
             self.set_banner_buttons_enabled(true);
             self.set_banner_status(msg);
             observe::emit(|| Event::UpdateApplyResult { status: "failed" });
-            return;
-        }
-        if self.ctrl.borrow().pending_update().is_none() {
-            let _ = std::fs::remove_file(&done.new_exe);
             return;
         }
         let Ok(current_exe) = std::env::current_exe() else {
@@ -1992,24 +2019,22 @@ impl App {
             observe::emit(|| Event::UpdateApplyResult { status: "failed" });
             return;
         };
+        if let Err(msg) = update::swap_binaries(&current_exe, &done.new_exe) {
+            self.set_banner_buttons_enabled(true);
+            self.set_banner_status(msg);
+            observe::emit(|| Event::UpdateApplyResult { status: "failed" });
+            return;
+        }
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         self.shutdown();
         let mutex = self.instance_mutex.replace(null_mut());
         if !mutex.is_null() {
             unsafe { CloseHandle(mutex) };
         }
-        match update::swap_and_relaunch(&current_exe, &done.new_exe, &args) {
-            Ok(()) => {
-                observe::emit(|| Event::UpdateApplyResult { status: "applied" });
-                observe::flush();
-                unsafe { PostQuitMessage(0) };
-            }
-            Err(_) => {
-                observe::emit(|| Event::UpdateApplyResult { status: "failed" });
-                observe::flush();
-                unsafe { PostQuitMessage(1) };
-            }
-        }
+        let _ = update::relaunch(&current_exe, &args);
+        observe::emit(|| Event::UpdateApplyResult { status: "applied" });
+        observe::flush();
+        unsafe { PostQuitMessage(0) };
     }
 
     pub fn skip_pending_update(&self) {
@@ -2415,7 +2440,7 @@ unsafe extern "system" fn banner_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPA
             let mut rc = unsafe { std::mem::zeroed::<RECT>() };
             unsafe {
                 GetClientRect(hwnd, &mut rc);
-                FillRect(w as HDC, &rc, app().theme.borrow().bar_brush());
+                FillRect(w as HDC, &rc, app().theme.borrow().panel_brush());
             }
             1
         }
@@ -3530,6 +3555,7 @@ pub fn run() {
         instance_mutex: Cell::new(instance_mutex),
         banner_hwnd: Cell::new(null_mut()),
         update_checking: Cell::new(false),
+        update_check_manual: Cell::new(false),
         update_applying: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
