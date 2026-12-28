@@ -307,7 +307,11 @@ function QuitApp {
     [void][W]::PostMessage($main, 0x8004 <#WM_APP_QUIT#>, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $proc.WaitForExit(6000)) { throw 'the app did not quit' }
 }
-function DarkApplied { ([regex]::Matches((ReadShared $PLOG), 'theme applied: dark')).Count }
+function ThemeApplied([string]$name) { ([regex]::Matches((ReadShared $PLOG), "theme applied: $name")).Count }
+$sysLightVal = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue).AppsUseLightTheme
+$SYS_THEME = if ($null -ne $sysLightVal -and $sysLightVal -eq 0) { 'dark' } else { 'light' }
+$OTHER_THEME = if ($SYS_THEME -eq 'dark') { 'light' } else { 'dark' }
+$ID_THEME_OTHER = if ($OTHER_THEME -eq 'dark') { $ID_THEME_DARK } else { $ID_THEME_LIGHT }
 function PickerItems([IntPtr]$surface) {
     Sync $surface
     $combo = Ctl $surface $ID_PROFILE_PICKER
@@ -1480,8 +1484,8 @@ if ($CloseWindow) {
     [void](WaitFor { Has $main $ID_NAV_APPEARANCE })
     Check 'profiles: Settings has a Profile section' (Has $main $ID_NAV_PROFILE)
     Click $main $ID_NAV_APPEARANCE
-    [void](WaitFor { Has $main $ID_THEME_DARK })
-    Click $main $ID_THEME_DARK
+    [void](WaitFor { Has $main $ID_THEME_OTHER })
+    Click $main $ID_THEME_OTHER
     Click $main $ID_NAV_SECURITY
     [void](WaitFor { Has $main $ID_AUTOLOCK })
     Select-Combo $main $ID_AUTOLOCK 900
@@ -1507,7 +1511,7 @@ if ($CloseWindow) {
     Check 'profiles: new profile has no accounts of the other' ((VisibleRows $main).Count -eq 0)
     Check 'profiles: no other profile data in any window' (-not (AllWindowText).Contains('AliceOnlySite'))
     Start-Sleep -Milliseconds 150
-    Check 'profiles: new profile has its own theme' ((Brightness $main) -eq 'light')
+    Check 'profiles: new profile has its own theme' ((Brightness $main) -eq $SYS_THEME)
     Click $main $ID_SETTINGS
     [void](WaitFor { Has $main $ID_NAV_SECURITY })
     Click $main $ID_NAV_SECURITY
@@ -1520,21 +1524,21 @@ if ($CloseWindow) {
     Check 'profiles: the one just used stays selected' ((Picked $main) -eq 'Bob')
 
     Type-Into $main $ID_MASTER 'half typed'
-    $darkBefore = DarkApplied
+    $otherBefore = ThemeApplied $OTHER_THEME
     Pick $main $ALICE
     Check 'profiles: switching clears the field' (([int][W]::SendMessage((Ctl $main $ID_MASTER), 0x000E, [IntPtr]::Zero, [IntPtr]::Zero)) -eq 0)
     Check 'profiles: both windows agree' ((Picked $popup) -eq $ALICE)
     Start-Sleep -Milliseconds 500
-    Check 'profiles: picking does not change the theme' ((Brightness $main) -eq 'light')
+    Check 'profiles: picking does not change the theme' ((Brightness $main) -eq $SYS_THEME)
     Check 'profiles: choosing from the list moves focus to the password' ([W]::FocusInfo($main) -match "control=$ID_MASTER/")
-    Shot $main 'p04-picked-dark-profile'
+    Shot $main 'p04-picked-other-theme-profile'
     Type-Into $main $ID_MASTER 'wrong password'; Click $main $ID_OK
     Check 'profiles: wrong password refused' (WaitFor { (Txt $main $ID_ERR) -match 'Wrong' } 10000)
     Check 'profiles: controls return after a failure' ([W]::IsWindowEnabled((Ctl $main $ID_PROFILE_PICKER)) -and [W]::IsWindowEnabled((Ctl $main $ID_OK)) -and [W]::IsWindowEnabled((Ctl $popup $ID_OK)))
-    Check 'profiles: a wrong password does not change the theme' ((Brightness $main) -eq 'light')
+    Check 'profiles: a wrong password does not change the theme' ((Brightness $main) -eq $SYS_THEME)
     [void][W]::SendMessage($main, 0x001A <#WM_SETTINGCHANGE#>, [IntPtr]::Zero, 'ImmersiveColorSet')
     Start-Sleep -Milliseconds 500
-    Check 'profiles: nor does a Windows theme change while picking' ((Brightness $main) -eq 'light')
+    Check 'profiles: nor does a Windows theme change while picking' ((Brightness $main) -eq $SYS_THEME)
     Pick $main 'Bob'
     Check 'profiles: switching clears the error' ((Txt $main $ID_ERR) -eq '')
 
@@ -1553,7 +1557,7 @@ if ($CloseWindow) {
     Check 'profiles: arrow key switches' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Picked $main) -eq $ALICE -and (Picked $popup) -eq $ALICE })
     Check 'profiles: arrow key keeps focus on the picker' (WaitFor { [W]::FocusInfo($main) -match "control=$ID_PROFILE_PICKER/" })
     PressKey (Ctl $main $ID_PROFILE_PICKER) 0x28 <#VK_DOWN#>
-    Check 'profiles: dark never flashed while picking' ((DarkApplied) -eq $darkBefore)
+    Check "profiles: $OTHER_THEME never flashed while picking" ((ThemeApplied $OTHER_THEME) -eq $otherBefore)
     Check 'profiles: and again, the other way' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Picked $main) -eq 'Bob' -and (Picked $popup) -eq 'Bob' })
 
     Type-Into $main $ID_MASTER $BOB_PW
@@ -1571,12 +1575,12 @@ if ($CloseWindow) {
     Pick $main $ALICE
     Check 'profiles: same window unlocks the other profile' (Unlock $main $ALICE_PW)
     Check 'profiles: with its own accounts' (((VisibleRows $main) -join '|') -eq 'AliceOnlySite')
-    Check 'profiles: unlocking applies its theme' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+    Check 'profiles: unlocking applies its theme' (WaitFor { (Brightness $main) -eq $OTHER_THEME } 2000)
     ClickRow $main 0 $S_COPY
     Check 'profiles: copy works' (WaitFor { (Clip) -ceq $PALICE })
     LockApp
     Check 'profiles: lock clears the clipboard' (WaitFor { (Clip) -eq '' } 2000)
-    Check 'profiles: locking keeps that theme' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+    Check 'profiles: locking keeps that theme' (WaitFor { (Brightness $main) -eq $OTHER_THEME } 2000)
 
     OpenPopup
     Shot $popup 'p05-popup-lock'
@@ -1585,9 +1589,9 @@ if ($CloseWindow) {
     Check 'profiles: popup switches both windows' ((Picked $popup) -eq 'Bob' -and (Picked $main) -eq 'Bob')
     Check 'profiles: popup stays open while switching' ([W]::IsWindowVisible($popup))
     Start-Sleep -Milliseconds 500
-    Check 'profiles: picking in the popup does not change the theme' ((Brightness $popup) -eq 'dark')
+    Check 'profiles: picking in the popup does not change the theme' ((Brightness $popup) -eq $OTHER_THEME)
     Check 'profiles: unlock from the popup' (Unlock $popup $BOB_PW)
-    Check 'profiles: unlocking there applies its theme' (WaitFor { (Brightness $popup) -eq 'light' } 2000)
+    Check 'profiles: unlocking there applies its theme' (WaitFor { (Brightness $popup) -eq $SYS_THEME } 2000)
     Click $popup $ID_OPEN
     [void](WaitFor { -not [W]::IsWindowVisible($popup) })
     AddAccount 'BobOnlySite' 'bob' 'pw-only-bob-has'
@@ -1890,8 +1894,8 @@ if ($CloseWindow) {
     Click $main $ID_SETTINGS
     [void](WaitFor { Has $main $ID_NAV_APPEARANCE })
     Click $main $ID_NAV_APPEARANCE
-    [void](WaitFor { Has $main $ID_THEME_DARK })
-    Click $main $ID_THEME_DARK
+    [void](WaitFor { Has $main $ID_THEME_OTHER })
+    Click $main $ID_THEME_OTHER
     Click $main $ID_NAV_GENERAL
     [void](WaitFor { Has $main $ID_CLOSE_QUIT })
     Click $main $ID_CLOSE_QUIT
@@ -1900,11 +1904,11 @@ if ($CloseWindow) {
     LockApp
     Click $main $ID_PROFILE_ADD
     [void](WaitFor { Has $main $ID_BACK })
-    Check 'edge: Add profile keeps the current theme' (WaitFor { (Brightness $main) -eq 'dark' } 2000)
+    Check 'edge: Add profile keeps the current theme' (WaitFor { (Brightness $main) -eq $OTHER_THEME } 2000)
     NewProfile 'Evan' $BOB_PW
-    Check 'edge: creating applies the new profile theme' (WaitFor { (Brightness $main) -eq 'light' } 2000)
+    Check 'edge: creating applies the new profile theme' (WaitFor { (Brightness $main) -eq $SYS_THEME } 2000)
     LockApp
-    # Evan (light, tray) unlocked last. Dora is dark and quits on X.
+    # Evan (system theme, tray) unlocked last. Dora uses the opposite theme and quits on X.
     Pick $main 'Dora'
     $quit = XQuits
     Check 'edge: picking a Quit profile does not make X quit' (-not $quit)
@@ -1925,7 +1929,7 @@ if ($CloseWindow) {
 
     LaunchData
     Start-Sleep -Milliseconds 500
-    Check 'edge: restart keeps the last unlocked theme, not the last picked' ((Picked $main) -eq 'Evan' -and (Brightness $main) -eq 'light')
+    Check 'edge: restart keeps the last unlocked theme, not the last picked' ((Picked $main) -eq 'Evan' -and (Brightness $main) -eq $SYS_THEME)
     $quit = XQuits
     Check 'edge: restart keeps the last unlocked X choice' (-not $quit)
     if ($quit) { LaunchData }
@@ -1937,7 +1941,7 @@ if ($CloseWindow) {
     Check 'edge: X still quits after picking a Tray profile' $quit
     if (-not $quit) { QuitApp }
     LaunchData
-    Check 'edge: and the other way round' ((Picked $main) -eq 'Dora' -and (WaitFor { (Brightness $main) -eq 'dark' } 2000))
+    Check 'edge: and the other way round' ((Picked $main) -eq 'Dora' -and (WaitFor { (Brightness $main) -eq $OTHER_THEME } 2000))
     Pick $main 'Evan'
     Click $main $ID_PROFILE_ADD
     [void](WaitFor { Has $main $ID_BACK })
@@ -1950,18 +1954,18 @@ if ($CloseWindow) {
     $held = [IO.File]::Open($doraVault, 'Open', 'ReadWrite', 'None')
     LaunchData
     # Brightness reads the screen, and the window fades in.
-    Check 'edge: unreadable last unlocked profile gives defaults' ((WaitFor { (Txt $main $ID_ERR) -match 'Could not open' }) -and (WaitFor { (Brightness $main) -eq 'light' } 4000))
+    Check 'edge: unreadable last unlocked profile gives defaults' ((WaitFor { (Txt $main $ID_ERR) -match 'Could not open' }) -and (WaitFor { (Brightness $main) -eq $SYS_THEME } 4000))
     Shot $main 'p18-unreadable'
 
     $held.Dispose()
     Click $main $ID_OK
-    Check 'edge: readable again gives its theme before unlocking' (WaitFor { (Brightness $main) -eq 'dark' } 4000)
+    Check 'edge: readable again gives its theme before unlocking' (WaitFor { (Brightness $main) -eq $OTHER_THEME } 4000)
     Shot $main 'p19-readable'
 
     Click $main $ID_PROFILE_REMOVE
     [void](WaitFor { Has $main $ID_BACK })
     Type-Into $main $ID_PROFILE_NAME 'Dora'; Click $main $ID_OK
-    Check 'edge: removing the last unlocked profile drops its theme' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Brightness $main) -eq 'light' } 3000)
+    Check 'edge: removing the last unlocked profile drops its theme' (WaitFor { (Has $main $ID_PROFILE_PICKER) -and (Brightness $main) -eq $SYS_THEME } 3000)
     $quit = XQuits
     Check 'edge: and its X choice' (-not $quit)
     if (-not $quit) { QuitApp }
