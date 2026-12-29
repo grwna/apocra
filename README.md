@@ -44,12 +44,12 @@ machine.
 
 ## Quick start
 
-1. Download `apocra-v0.2.1-windows-x86_64.exe` and `SHA256SUMS.txt` from
+1. Download `apocra-v0.2.2-windows-x86_64.exe` and `SHA256SUMS.txt` from
    [GitHub Releases](../../releases).
 2. Verify the download in PowerShell by comparing the printed hash to the value
    in `SHA256SUMS.txt`:
    ```powershell
-   (Get-FileHash .\apocra-v0.2.1-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
+   (Get-FileHash .\apocra-v0.2.2-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower()
    Get-Content .\SHA256SUMS.txt
    ```
 3. Run the executable directly; no installation is needed. *(The binary is

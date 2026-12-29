@@ -6,6 +6,8 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-29
+
 ### Added
 
 - `--popup` command-line option opens or toggles the tray popup (and starts
