@@ -2756,7 +2756,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             return 0;
         }
         if msg == app.msg_activate && s.is_main() {
-            app.show_main();
+            if w != 0 {
+                app.on_tray_click();
+            } else {
+                app.show_main();
+            }
             return 0;
         }
 
@@ -3570,10 +3574,9 @@ fn adopt_single_vault(store: &Profiles) -> Option<(PathBuf, bool)> {
 }
 
 pub fn run() {
-    // Before any window or `Fonts::new`; on failure the fonts fall back to Segoe UI.
-    super::kit::load_embedded_fonts();
     let options = options::from_args().unwrap_or_else(|message| fatal(&message));
     let start_in_tray = options.start_in_tray;
+    let open_popup = options.open_popup;
     let tag = match &options.location {
         Location::Vault(path) => instance_tag(path),
         Location::DataDir(root) => profiles_tag(root),
@@ -3590,7 +3593,7 @@ pub fn run() {
                 CloseHandle(handle);
             }
             AllowSetForegroundWindow(ASFW_ANY);
-            PostMessageW(HWND_BROADCAST, msg_activate, 0, 0);
+            PostMessageW(HWND_BROADCAST, msg_activate, usize::from(open_popup), 0);
             return;
         }
         let controls = INITCOMMONCONTROLSEX {
@@ -3600,6 +3603,9 @@ pub fn run() {
         InitCommonControlsEx(&controls);
         handle
     };
+
+    // Before any window or `Fonts::new`; on failure the fonts fall back to Segoe UI.
+    super::kit::load_embedded_fonts();
 
     update::cleanup_stale_binaries();
 
@@ -3750,6 +3756,8 @@ pub fn run() {
 
     if !start_in_tray || !ready_for_tray {
         state.show_main();
+    } else if open_popup {
+        state.on_tray_click();
     }
 
     if state.ctrl.borrow().should_check_update_on_launch() {

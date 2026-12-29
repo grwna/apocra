@@ -161,6 +161,7 @@ password.
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the system tray |
+| `--popup` | Open or toggle the tray popup (also works while Apocra is already running, e.g. for binding to a global shortcut) |
 | `--vault <path>` | Use one vault file, without profiles |
 | `--data-dir <path>` | Keep profiles in this folder (default `%APPDATA%\Apocra`). `--vault` wins if both are given |
 | `--debug` | Open a terminal alongside the app showing what it does |
