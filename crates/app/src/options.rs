@@ -18,6 +18,8 @@ pub struct Options {
     /// `--data-dir` was given, so starting at sign-in must give it too.
     pub data_dir_given: bool,
     pub start_in_tray: bool,
+    /// Open or toggle the tray popup (on launch or when activating an existing instance).
+    pub open_popup: bool,
     /// Open a terminal showing what the app is doing.
     pub debug: bool,
     /// Also save that log to a file.
@@ -56,7 +58,7 @@ fn not_an_option(arg: &OsStr) -> String {
     }
     format!(
         "Unknown option \"{shown}\". Nothing was opened.\n\n\
-         The options are --vault <path>, --data-dir <path>, --tray, --debug and \
+         The options are --vault <path>, --data-dir <path>, --tray, --popup, --debug and \
          --log-file <path>. Put quotes around a path that has spaces."
     )
 }
@@ -78,6 +80,7 @@ impl Options {
         let mut vault = None;
         let mut data_dir = None;
         let mut start_in_tray = false;
+        let mut open_popup = false;
         let mut debug = false;
         let mut log_file = None;
 
@@ -93,6 +96,9 @@ impl Options {
                 // Without any trailing separator, which would name another instance.
                 data_dir = Some(dir.components().collect::<PathBuf>());
             } else if arg == "--tray" {
+                start_in_tray = true;
+            } else if arg == "--popup" {
+                open_popup = true;
                 start_in_tray = true;
             } else if arg == "--debug" {
                 debug = true;
@@ -117,8 +123,26 @@ impl Options {
             location,
             data_dir_given,
             start_in_tray,
+            open_popup,
             debug,
             log_file,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_flag_sets_open_popup_and_start_in_tray() {
+        let default = || PathBuf::from("/tmp/apocra-default");
+        let plain = Options::parse(Vec::<OsString>::new(), default).unwrap();
+        assert!(!plain.open_popup);
+        assert!(!plain.start_in_tray);
+
+        let popup = Options::parse([OsString::from("--popup")], default).unwrap();
+        assert!(popup.open_popup);
+        assert!(popup.start_in_tray);
     }
 }

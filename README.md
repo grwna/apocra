@@ -135,6 +135,7 @@ Copy the resulting `.exe` to the Windows side before running. Common options:
 | Option | Effect |
 |---|---|
 | `--tray` | Start hidden in the system tray |
+| `--popup` | Open or toggle the tray popup (also works while Apocra is already running) |
 | `--vault <path>` | Use one vault file, without profiles |
 | `--data-dir <path>` | Keep profiles in another folder (`--vault` wins if both are given) |
 | `--debug` | Open a live event terminal alongside the app |
