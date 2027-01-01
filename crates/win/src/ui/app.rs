@@ -25,6 +25,7 @@ use apocra::{
     AccountId, CloseAction, Error, ImportPlan, ImportRow, ProfileId, Profiles, Result, SecretBuf,
     SecretId, SecretLevel, TagId, ThemeChoice, UiPrefs, Vault,
 };
+use apocra_app::hotkey::{self, Hotkey};
 use apocra_app::text::{ERR_ENTER_MASTER, MSG_UNLOCKING};
 use apocra_app::update::{ReleaseInfo, UpdateDecision};
 use apocra_app::{
@@ -75,6 +76,7 @@ const TIMER_FEEDBACK: usize = 4;
 const TIMER_REVEAL: usize = 5;
 /// Not the controller's: retries registering for session changes.
 const TIMER_NOTIFICATIONS: usize = 6;
+const HOTKEY_POPUP_ID: i32 = 1;
 
 const MENU_OPEN: u32 = 1;
 const MENU_LOCK: u32 = 2;
@@ -524,6 +526,9 @@ impl Surface {
         self.acting_on.set(None);
         filter_popup::close();
         generator_popup::close();
+        if self.is_main() && page != Page::Settings(SettingsSection::General) {
+            app().cancel_hotkey_recording();
+        }
 
         // Always tear down the cached list when locking or showing auth/invalid pages.
         if matches!(
@@ -1064,6 +1069,7 @@ pub struct App {
     update_checking: Cell<bool>,
     update_check_manual: Cell<bool>,
     update_applying: Cell<bool>,
+    hotkey_recording: Cell<bool>,
     popup_hidden_at: Cell<u64>,
     pub(super) hover: Cell<HWND>,
     title_hover: Cell<TitleBtn>,
@@ -1282,6 +1288,7 @@ impl App {
 
     /// After a lock: everything showing account data is torn down.
     fn show_locked(&self) {
+        self.cancel_hotkey_recording();
         // An open tag menu lists names.
         unsafe { EndMenu() };
         close_dialogs();
@@ -1449,10 +1456,54 @@ impl App {
             set_text(s.child(ID_SEARCH), "");
         }
         unsafe {
-            ShowWindow(s.hwnd(), SW_SHOW);
+            let cloak: BOOL = 1;
+            let _ = DwmSetWindowAttribute(
+                s.hwnd(),
+                DWMWA_CLOAK as u32,
+                (&raw const cloak).cast(),
+                size_of::<BOOL>() as u32,
+            );
+            ShowWindow(s.hwnd(), SW_SHOWNA);
+            RedrawWindow(
+                s.hwnd(),
+                null(),
+                null_mut(),
+                RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+            let uncloak: BOOL = 0;
+            let _ = DwmSetWindowAttribute(
+                s.hwnd(),
+                DWMWA_CLOAK as u32,
+                (&raw const uncloak).cast(),
+                size_of::<BOOL>() as u32,
+            );
             SetForegroundWindow(s.hwnd());
         }
         pages::focus(s.default_focus());
+    }
+
+    fn popup_has_a_use(&self) -> bool {
+        let ctrl = self.ctrl.borrow();
+        // With profiles, the picker is of use whatever state the selected one is in.
+        if ctrl.uses_profiles() {
+            !ctrl.profiles().is_empty()
+        } else {
+            ctrl.has_vault()
+        }
+    }
+
+    /// Toggles the popup from an external trigger (global hotkey, another-instance
+    /// `--popup`, or cold-start `--popup`), bypassing the tray click debounce.
+    fn toggle_popup_external(&self, source: &'static str) {
+        observe::emit(|| Event::TrayInput { input: source });
+        self.touch();
+        if !self.popup_has_a_use() {
+            self.show_main();
+        } else if visible(self.popup.hwnd()) {
+            self.hide_popup();
+        } else {
+            self.show_popup();
+        }
     }
 
     fn on_tray_click(&self) {
@@ -1460,16 +1511,7 @@ impl App {
             input: "left click",
         });
         self.touch();
-        let popup_has_a_use = {
-            let ctrl = self.ctrl.borrow();
-            // With profiles, the picker is of use whatever state the selected one is in.
-            if ctrl.uses_profiles() {
-                !ctrl.profiles().is_empty()
-            } else {
-                ctrl.has_vault()
-            }
-        };
-        if !popup_has_a_use {
+        if !self.popup_has_a_use() {
             self.show_main();
         } else if visible(self.popup.hwnd()) {
             self.hide_popup();
@@ -1478,6 +1520,114 @@ impl App {
             // so hides, the popup. The guard stops this same click reopening it.
             self.show_popup();
         }
+    }
+
+    pub fn is_hotkey_recording(&self) -> bool {
+        self.hotkey_recording.get()
+    }
+
+    fn unregister_popup_hotkey(&self) {
+        let hwnd = self.main.hwnd();
+        if !hwnd.is_null() {
+            unsafe { UnregisterHotKey(hwnd, HOTKEY_POPUP_ID) };
+        }
+    }
+
+    fn register_popup_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
+        self.unregister_popup_hotkey();
+        let Some(hk) = hotkey else {
+            return true;
+        };
+        let hwnd = self.main.hwnd();
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe { RegisterHotKey(hwnd, HOTKEY_POPUP_ID, hk.modifiers | MOD_NOREPEAT, hk.vk) != 0 }
+    }
+
+    pub fn begin_hotkey_recording(&self, s: &Surface) {
+        self.hotkey_recording.set(true);
+        self.unregister_popup_hotkey();
+        s.set_message("", false);
+        pages::refresh_hotkey_ui(s);
+    }
+
+    pub fn cancel_hotkey_recording(&self) {
+        if !self.hotkey_recording.replace(false) {
+            return;
+        }
+        let prev = self.ctrl.borrow().popup_hotkey();
+        let _ = self.register_popup_hotkey(prev);
+        pages::refresh_hotkey_ui(&self.main);
+    }
+
+    pub fn clear_popup_hotkey(&self, s: &Surface) {
+        self.hotkey_recording.set(false);
+        let save_result = self.ctrl.borrow_mut().set_popup_hotkey(None);
+        match save_result {
+            Ok(()) => {
+                self.unregister_popup_hotkey();
+                s.set_message("", false);
+            }
+            Err(msg) => {
+                let prev = self.ctrl.borrow().popup_hotkey();
+                let _ = self.register_popup_hotkey(prev);
+                s.set_message(&msg, true);
+            }
+        }
+        pages::refresh_hotkey_ui(s);
+    }
+
+    fn handle_hotkey_record_key(&self, msg: &MSG) -> bool {
+        let vk = msg.wParam as u32;
+        if vk == VK_ESCAPE as u32 {
+            self.cancel_hotkey_recording();
+            return true;
+        }
+        if hotkey::is_modifier_vk(vk) {
+            return true;
+        }
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k)) < 0 };
+        let mut mods = 0u32;
+        if down(VK_CONTROL) {
+            mods |= hotkey::MOD_CONTROL;
+        }
+        if down(VK_MENU) {
+            mods |= hotkey::MOD_ALT;
+        }
+        if down(VK_SHIFT) {
+            mods |= hotkey::MOD_SHIFT;
+        }
+        if down(VK_LWIN) || down(VK_RWIN) {
+            mods |= hotkey::MOD_WIN;
+        }
+        let Some(hk) = Hotkey::new(mods, vk) else {
+            let hint = if mods != 0 {
+                "That key cannot be used as a shortcut."
+            } else {
+                "Add Ctrl, Alt, Shift, or Win (or use F13–F24)."
+            };
+            self.main.set_message(hint, true);
+            return true;
+        };
+        self.hotkey_recording.set(false);
+        if self.register_popup_hotkey(Some(hk)) {
+            let save_result = self.ctrl.borrow_mut().set_popup_hotkey(Some(hk));
+            if let Err(msg) = save_result {
+                let prev = self.ctrl.borrow().popup_hotkey();
+                let _ = self.register_popup_hotkey(prev);
+                self.main.set_message(&msg, true);
+            } else {
+                self.main.set_message("", false);
+            }
+        } else {
+            let prev = self.ctrl.borrow().popup_hotkey();
+            let _ = self.register_popup_hotkey(prev);
+            self.main
+                .set_message("That shortcut is already in use by another app.", true);
+        }
+        pages::refresh_hotkey_ui(&self.main);
+        true
     }
 
     fn on_tray_menu(&self, at: POINT) {
@@ -2136,6 +2286,8 @@ impl App {
 
     /// Runs on quit and at Windows session end.
     fn shutdown(&self) {
+        self.hotkey_recording.set(false);
+        self.unregister_popup_hotkey();
         let p = self.platform();
         self.ctrl.borrow_mut().shutdown(&p);
         clear_pending_unlocks();
@@ -2646,9 +2798,9 @@ unsafe fn defer_reentered(
         match msg {
             // These carry only values, so the same message can simply be posted.
             WM_COMMAND | WM_CLOSE | WM_TIMER | WM_SIZE | WM_SETFOCUS | WM_VSCROLL
-            | WM_MOUSEWHEEL | WM_APP_TRAY | WM_APP_UNLOCKED | WM_APP_CLICK | WM_APP_QUIT
-            | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION | WM_APP_OS_LOCK
-            | WM_APP_AFTER_LOCK | WM_APP_UPDATE_CHECK | WM_APP_UPDATE_DONE => {
+            | WM_MOUSEWHEEL | WM_HOTKEY | WM_APP_TRAY | WM_APP_UNLOCKED | WM_APP_CLICK
+            | WM_APP_QUIT | WM_APP_PROFILE | WM_APP_THEME | WM_APP_DPI | WM_APP_ACTIVATION
+            | WM_APP_OS_LOCK | WM_APP_AFTER_LOCK | WM_APP_UPDATE_CHECK | WM_APP_UPDATE_DONE => {
                 PostMessageW(hwnd, msg, w, l);
                 Some(0)
             }
@@ -2706,6 +2858,8 @@ fn on_activation(app: &App, s: &Surface, w: WPARAM) {
     if loword(w) == WA_INACTIVE {
         if s.is_popup() {
             app.hide_popup();
+        } else if s.is_main() {
+            app.cancel_hotkey_recording();
         }
     } else if s.is_main() {
         filter_popup::on_main_activated();
@@ -2757,7 +2911,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         if msg == app.msg_activate && s.is_main() {
             if w != 0 {
-                app.on_tray_click();
+                app.toggle_popup_external("second instance");
             } else {
                 app.show_main();
             }
@@ -3079,6 +3233,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app.on_timer(w);
                 0
             }
+            WM_HOTKEY if s.is_main() && w == HOTKEY_POPUP_ID as usize => {
+                app.toggle_popup_external("hotkey");
+                0
+            }
             WM_NOTIFY => {
                 let hdr = &*(l as *const NMHDR);
                 if hdr.code == NM_CUSTOMDRAW {
@@ -3314,6 +3472,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     });
                     filter_popup::close();
                     generator_popup::close();
+                    app.cancel_hotkey_recording();
                     s.mask_revealed();
                     s.wipe_import_state();
                     app.wipe_typed_master(s);
@@ -3707,6 +3866,7 @@ pub fn run() {
         update_checking: Cell::new(false),
         update_check_manual: Cell::new(false),
         update_applying: Cell::new(false),
+        hotkey_recording: Cell::new(false),
         popup_hidden_at: Cell::new(0),
         hover: Cell::new(null_mut()),
         title_hover: Cell::new(TitleBtn::None),
@@ -3744,6 +3904,13 @@ pub fn run() {
             (&raw const round).cast(),
             4,
         );
+        let disable_transitions: BOOL = 1;
+        let _ = DwmSetWindowAttribute(
+            state.popup.hwnd(),
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&raw const disable_transitions).cast(),
+            size_of::<BOOL>() as u32,
+        );
     }
 
     state.main.goto(initial_page);
@@ -3753,11 +3920,18 @@ pub fn run() {
     state
         .notifications
         .start(state.main.hwnd(), TIMER_NOTIFICATIONS);
+    let initial_hotkey = state.ctrl.borrow().popup_hotkey();
+    if initial_hotkey.is_some() && !state.register_popup_hotkey(initial_hotkey) {
+        observe::emit(|| Event::Failed {
+            during: "registering popup hotkey",
+            error: "already in use",
+        });
+    }
 
     if !start_in_tray || !ready_for_tray {
         state.show_main();
     } else if open_popup {
-        state.on_tray_click();
+        state.toggle_popup_external("startup");
     }
 
     if state.ctrl.borrow().should_check_update_on_launch() {
@@ -3773,6 +3947,13 @@ pub fn run() {
         } else {
             None
         };
+        if state.hotkey_recording.get()
+            && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && root == state.main.hwnd()
+        {
+            state.handle_hotkey_record_key(&msg);
+            continue;
+        }
         if let Some(s) = surface
             && suggest::handle_key(s, &msg)
         {

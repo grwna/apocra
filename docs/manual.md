@@ -112,6 +112,22 @@ check manually with **Check now**.
   - **Remind me later:** dismisses the banner until the next launch.
 - No vault data, profile names, or secrets are ever sent over the network.
 
+## Popup shortcut
+
+**Settings → General**, off by default. Click **Set shortcut** and press a key
+combination to register a global Windows hotkey that toggles the tray popup
+from any app, even while Apocra is locked.
+
+- Standard keys require at least one modifier (`Ctrl`, `Alt`, `Shift`, or
+  `Win`). Extended function keys (`F13`–`F24`) work with or without modifiers
+  (for example `F24` or `Ctrl+Alt+Shift+F24`).
+- Press `Esc` (or click elsewhere) to cancel recording, or **Clear** to remove
+  the shortcut.
+- If another application already uses the chosen shortcut, Apocra leaves your
+  previous shortcut active and reports the conflict.
+- Stored locally in `hotkey.txt` alongside the data folder (one setting for the
+  whole app, not per profile).
+
 ## Compact rows
 
 **Settings → Appearance**, off by default, for each profile. Accounts and

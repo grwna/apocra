@@ -6,6 +6,19 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Added
+
+- **Popup shortcut** under **Settings → General** (off by default): register a
+  global Windows hotkey to toggle the tray popup instantly without spawning a
+  new process. Supports standard modifier chords and rare keys (`F13`–`F24`,
+  with or without modifiers, such as `Ctrl+Alt+Shift+F24`).
+
+### Fixed
+
+- `--popup` activation no longer gets dropped by the 250 ms tray-click debounce
+  guard.
+- The tray popup no longer flashes white for a frame when opened in dark mode.
+
 ## [0.2.2] - 2026-12-29
 
 ### Added

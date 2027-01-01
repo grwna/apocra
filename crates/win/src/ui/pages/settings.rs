@@ -2,11 +2,12 @@
 
 use super::{
     BUTTON_HEIGHT, FIELD_HEIGHT, ID_AUTOLOCK, ID_BACK, ID_CACHE, ID_CHANGE_MASTER, ID_CLIPCLEAR,
-    ID_CLOSE_QUIT, ID_CLOSE_TRAY, ID_COMPACT, ID_ERROR, ID_IMPORT_CSV, ID_LABEL_BASE,
-    ID_NAV_APPEARANCE, ID_NAV_GENERAL, ID_NAV_PROFILE, ID_NAV_SECURITY, ID_OS_LOCK,
-    ID_PROFILE_DELETE, ID_PROFILE_NAME, ID_PROFILE_RENAME, ID_QUIT, ID_STARTUP, ID_STARTUP_LINK,
-    ID_THEME_DARK, ID_THEME_LIGHT, ID_THEME_SYSTEM, ID_TITLE, ID_UPDATE_CHECK_NOW,
-    ID_UPDATE_TOGGLE, TOGGLE_WIDTH, focus, set_checked,
+    ID_CLOSE_QUIT, ID_CLOSE_TRAY, ID_COMPACT, ID_ERROR, ID_HOTKEY_CLEAR, ID_HOTKEY_DESC,
+    ID_HOTKEY_RECORD, ID_HOTKEY_TITLE, ID_IMPORT_CSV, ID_LABEL_BASE, ID_NAV_APPEARANCE,
+    ID_NAV_GENERAL, ID_NAV_PROFILE, ID_NAV_SECURITY, ID_OS_LOCK, ID_PROFILE_DELETE,
+    ID_PROFILE_NAME, ID_PROFILE_RENAME, ID_QUIT, ID_STARTUP, ID_STARTUP_LINK, ID_THEME_DARK,
+    ID_THEME_LIGHT, ID_THEME_SYSTEM, ID_TITLE, ID_UPDATE_CHECK_NOW, ID_UPDATE_TOGGLE, TOGGLE_WIDTH,
+    focus, set_checked,
 };
 use crate::ui::app::{Page, SettingsSection, Surface, app};
 use crate::ui::kit::*;
@@ -138,6 +139,14 @@ impl Surface {
                 self.toggle(ID_UPDATE_TOGGLE, "Check for updates", update_on);
                 self.button(ID_UPDATE_CHECK_NOW, "Check now", Style::Outline);
 
+                let hk = app().ctrl.borrow().popup_hotkey();
+                let hk_label = hk.map_or_else(|| "Set shortcut".to_owned(), |h| h.to_string());
+                self.label(ID_HOTKEY_TITLE, "Popup shortcut", Style::PanelLabel);
+                self.label(ID_HOTKEY_DESC, "Toggle the tray popup.", Style::PanelMuted);
+                self.button(ID_HOTKEY_RECORD, &hk_label, Style::Outline);
+                let clear_btn = self.button(ID_HOTKEY_CLEAR, "Clear", Style::Outline);
+                show_if_changed(clear_btn, hk.is_some());
+
                 self.label(ID_LABEL_BASE + 4, "Quit Apocra", Style::PanelLabel);
                 self.label(
                     ID_LABEL_BASE + 5,
@@ -256,7 +265,6 @@ impl Surface {
         place(heading, content_x, heading_y, content_w, heading_h);
 
         let panel_y = heading_y + heading_h + d(12);
-        let row_h = d(72);
 
         let has_startup = !self.child(ID_STARTUP).is_null();
         let link = self.child(ID_STARTUP_LINK);
@@ -264,10 +272,16 @@ impl Surface {
         let has_link = !link.is_null() && shown(link);
         let after_startup = 1 + usize::from(has_startup) + usize::from(has_link);
         let rows: usize = match section {
-            SettingsSection::General => after_startup + 3,
+            SettingsSection::General => after_startup + 4,
             SettingsSection::Security => 5,
             SettingsSection::Appearance => 2,
             SettingsSection::Profile => 3,
+        };
+        let row_h = if section == SettingsSection::General {
+            let avail = top + body_h - panel_y - d(36);
+            (avail / rows as i32).clamp(d(52), d(72))
+        } else {
+            d(72)
         };
         let panel_h = row_h * rows as i32;
         self.chrome().borrow_mut().panels.push(RECT {
@@ -296,18 +310,19 @@ impl Surface {
 
         let place_row_text = |row: usize, title_id: i32, desc_id: i32, right_w: i32| {
             let ry = panel_y + row as i32 * row_h;
-            let text_w = (content_w - panel_pad * 2 - right_w - d(16)).max(d(100));
+            let text_w = (content_w - panel_pad * 2 - right_w - d(16)).max(0);
+            let text_y = ry + (row_h - d(40)) / 2;
             place(
                 self.child(title_id),
                 content_x + panel_pad,
-                ry + d(16),
+                text_y,
                 text_w,
                 d(20),
             );
             place(
                 self.child(desc_id),
                 content_x + panel_pad,
-                ry + d(38),
+                text_y + d(22),
                 text_w,
                 d(18),
             );
@@ -397,10 +412,44 @@ impl Surface {
                     d(BUTTON_HEIGHT),
                 );
 
+                let rec_btn = self.child(ID_HOTKEY_RECORD);
+                let clear_btn = self.child(ID_HOTKEY_CLEAR);
+                let show_clear = !clear_btn.is_null() && shown(clear_btn);
+                let clw = if show_clear {
+                    self.button_width(clear_btn)
+                } else {
+                    0
+                };
+                let hk_gap = if show_clear { d(8) } else { 0 };
+                let max_rw = (content_w - panel_pad * 2 - d(136) - hk_gap - clw).max(d(80));
+                let rw = self.button_width(rec_btn).min(max_rw);
+                let (ry, rx) = place_row_text(
+                    after_startup + 2,
+                    ID_HOTKEY_TITLE,
+                    ID_HOTKEY_DESC,
+                    rw + hk_gap + clw,
+                );
+                place(
+                    rec_btn,
+                    rx,
+                    ry + (row_h - d(BUTTON_HEIGHT)) / 2,
+                    rw,
+                    d(BUTTON_HEIGHT),
+                );
+                if show_clear {
+                    place(
+                        clear_btn,
+                        rx + rw + hk_gap,
+                        ry + (row_h - d(BUTTON_HEIGHT)) / 2,
+                        clw,
+                        d(BUTTON_HEIGHT),
+                    );
+                }
+
                 let quit = self.child(ID_QUIT);
                 let qw = self.button_width(quit).max(d(120));
                 let (ry, rx) =
-                    place_row_text(after_startup + 2, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
+                    place_row_text(after_startup + 3, ID_LABEL_BASE + 4, ID_LABEL_BASE + 5, qw);
                 place(
                     quit,
                     rx,
@@ -631,6 +680,52 @@ pub(super) fn toggle_update_check(s: &Surface) {
 pub(super) fn check_updates_now(s: &Surface) {
     s.set_message("Checking…", false);
     app().begin_update_check(true);
+}
+
+pub(super) fn toggle_hotkey_record(s: &Surface) {
+    if app().is_hotkey_recording() {
+        app().cancel_hotkey_recording();
+    } else {
+        app().begin_hotkey_recording(s);
+    }
+}
+
+pub(super) fn clear_hotkey(s: &Surface) {
+    app().clear_popup_hotkey(s);
+}
+
+/// Updates the popup shortcut Record/Clear buttons to reflect current state.
+pub fn refresh_hotkey_ui(s: &Surface) {
+    if s.page.get() != Page::Settings(SettingsSection::General) {
+        return;
+    }
+    let rec = s.child(ID_HOTKEY_RECORD);
+    let clear = s.child(ID_HOTKEY_CLEAR);
+    if rec.is_null() || clear.is_null() {
+        return;
+    }
+    let recording = app().is_hotkey_recording();
+    let hk = app().ctrl.borrow().popup_hotkey();
+    let label = if recording {
+        "Press keys…".to_owned()
+    } else {
+        hk.map_or_else(|| "Set shortcut".to_owned(), |h| h.to_string())
+    };
+    set_text_if_changed(rec, &label);
+    let show_clear = !recording && hk.is_some();
+    if !show_clear && unsafe { GetFocus() } == clear {
+        focus(rec);
+    }
+    show_if_changed(clear, show_clear);
+    s.layout();
+    unsafe {
+        RedrawWindow(
+            s.page_hwnd(),
+            std::ptr::null(),
+            null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
+    }
 }
 
 fn startup_hint(disabled: bool) -> &'static str {

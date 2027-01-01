@@ -31,15 +31,24 @@ the matching `## [<version>]` section from `CHANGELOG.md` via
 compare link, and a short verification note pointing to the checksum release
 assets.
 
-## Steps
+## Branching and release flow
 
-1. Move the changelog's `[Unreleased]` entries under the new version.
-2. Set `version` under `[workspace.package]` in the root `Cargo.toml` and update
-   `crates/win/assets/app.manifest` to match (`crates/win/build.rs` verifies
-   that both agree at build time).
-3. Run the checks in [development.md](development.md#before-you-finish) and the
-   end-to-end test.
-4. Commit, then tag and push:
+Apocra follows a trunk-based workflow on `main`:
+
+1. Do feature and bugfix work on short-lived branches off `main` and merge them
+   into `main` via pull request once CI passes. Record user-visible changes
+   under `## [Unreleased]` in [CHANGELOG.md](../CHANGELOG.md) as each PR lands.
+2. When ready to release, prepare the release commit (directly on `main` or via
+   a small release PR):
+   - Move the changelog's `[Unreleased]` entries under the new version
+     (`## [X.Y.Z] - YYYY-MM-DD`).
+   - Set `version` under `[workspace.package]` in the root `Cargo.toml`, update
+     `crates/win/assets/app.manifest` to match (`crates/win/build.rs` verifies
+     that both agree at build time), and update the download example in
+     [README.md](../README.md).
+   - Run the checks in [development.md](development.md#before-you-finish) and
+     the end-to-end test.
+3. Push the release commit to `main`, then tag and push the tag:
 
    ```sh
    git tag vX.Y.Z && git push origin vX.Y.Z
