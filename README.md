@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="assets/branding/banner-lean.jpg" alt="Apocra" width="460" />
-
-<p><em>A portable offline password manager for Windows — single <code>.exe</code>, no installer, no webview. Vault data never leaves your machine.</em></p>
+<img src="assets/branding/banner-lean.jpg" alt="Apocra" width="600" />
 
 <p>
   <a href="https://github.com/grwna/apocra/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/grwna/apocra/ci.yml?branch=main&style=flat-square&label=build" alt="Build" /></a>
