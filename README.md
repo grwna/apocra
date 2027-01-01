@@ -1,14 +1,24 @@
-# Apocra
+<div align="center">
 
-![Apocra banner](assets/branding/banner-lean.jpg)
+<img src="assets/branding/banner-lean.jpg" alt="Apocra" width="460" />
 
-A portable offline password manager for Windows. It ships as a single `.exe`
-with no installer, webview, or separate runtime. Vault data never leaves your
-machine.
+<p><em>A portable offline password manager for Windows — single <code>.exe</code>, no installer, no webview. Vault data never leaves your machine.</em></p>
 
-![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
-![Size](https://img.shields.io/badge/size-3.2%20MB%20single%20exe-6CC49B?style=flat-square)
-![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
+<p>
+  <a href="https://github.com/grwna/apocra/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/grwna/apocra/ci.yml?branch=main&style=flat-square&label=build" alt="Build" /></a>
+  <a href="https://github.com/grwna/apocra/releases/latest"><img src="https://img.shields.io/github/v/release/grwna/apocra?style=flat-square&label=release&color=79c0ff" alt="Release" /></a>
+  <a href="https://github.com/grwna/apocra/releases"><img src="https://img.shields.io/github/downloads/grwna/apocra/total?style=flat-square&label=downloads&color=8957e5" alt="Downloads" /></a>
+  <br />
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/written%20in-Rust-dea584?style=flat-square" alt="Written in Rust" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/grwna/apocra?style=flat-square&label=license&color=e87b35" alt="License" /></a>
+  <br />
+  <img src="https://img.shields.io/github/languages/code-size/grwna/apocra?style=flat-square&label=code%20size&color=d4a72c" alt="Code size" />
+  <a href="https://github.com/grwna/apocra/graphs/commit-activity"><img src="https://img.shields.io/github/commit-activity/m/grwna/apocra?style=flat-square&label=commit%20activity&color=007ec6" alt="Commit activity" /></a>
+  <a href="https://github.com/grwna/apocra/commits/main"><img src="https://img.shields.io/github/last-commit/grwna/apocra/main?style=flat-square&label=last%20commit&color=fe7d37" alt="Last commit" /></a>
+</p>
+
+</div>
 
 ## Demo
 
