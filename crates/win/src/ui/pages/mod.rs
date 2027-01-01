@@ -8,7 +8,7 @@ mod settings;
 mod tags;
 
 pub use list_page::{refresh_filter_buttons, sync_filter_icon};
-pub use settings::refresh_startup;
+pub use settings::{refresh_hotkey_ui, refresh_startup};
 pub use tags::populate_tags_list;
 
 use super::app::{ImportPhase, ListTab, Page, SettingsSection, Surface, app};
@@ -148,6 +148,12 @@ pub const ID_UPDATE_STATUS: i32 = 247;
 pub const ID_UPDATE_NOW: i32 = 248;
 pub const ID_UPDATE_SKIP: i32 = 249;
 pub const ID_UPDATE_LATER: i32 = 250;
+
+// Global popup hotkey IDs.
+pub const ID_HOTKEY_RECORD: i32 = 251;
+pub const ID_HOTKEY_CLEAR: i32 = 252;
+pub const ID_HOTKEY_TITLE: i32 = 253;
+pub const ID_HOTKEY_DESC: i32 = 254;
 
 /// Secret inputs, wiped when their page goes away.
 const SECRET_FIELDS: [i32; 5] = [ID_MASTER, ID_CONFIRM, ID_CURRENT, ID_PASS, ID_SECRET_VALUE];
@@ -750,6 +756,12 @@ pub fn on_click(s: &'static Surface, id: i32) {
     if id < list::ROW_BASE {
         report_press(s, button_name(s, id), None);
     }
+    if s.is_main()
+        && app().is_hotkey_recording()
+        && !matches!(id, ID_HOTKEY_RECORD | ID_HOTKEY_CLEAR)
+    {
+        app().cancel_hotkey_recording();
+    }
     match id {
         ID_OK => match s.page.get() {
             Page::Setup if !s.child(ID_PROFILE_NAME).is_null() => profiles::create(s, false),
@@ -880,6 +892,8 @@ pub fn on_click(s: &'static Surface, id: i32) {
         ID_COMPACT => settings::toggle_compact(s),
         ID_UPDATE_TOGGLE => settings::toggle_update_check(s),
         ID_UPDATE_CHECK_NOW => settings::check_updates_now(s),
+        ID_HOTKEY_RECORD => settings::toggle_hotkey_record(s),
+        ID_HOTKEY_CLEAR => settings::clear_hotkey(s),
         ID_UPDATE_NOW => app().begin_update_apply(),
         ID_UPDATE_SKIP => app().skip_pending_update(),
         ID_UPDATE_LATER => app().remind_update_later(),
@@ -990,6 +1004,8 @@ fn button_name(s: &Surface, id: i32) -> &'static str {
         ID_PENDING_DISCARD => "Discard",
         ID_UPDATE_TOGGLE => "Check for updates",
         ID_UPDATE_CHECK_NOW => "Check now",
+        ID_HOTKEY_RECORD => "Popup shortcut",
+        ID_HOTKEY_CLEAR => "Clear shortcut",
         ID_UPDATE_NOW => "Update",
         ID_UPDATE_SKIP => "Skip this version",
         ID_UPDATE_LATER => "Remind me later",

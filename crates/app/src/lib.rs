@@ -2,6 +2,7 @@
 
 pub mod controller;
 pub mod filter;
+pub mod hotkey;
 pub mod options;
 pub mod page;
 pub mod platform;
@@ -16,6 +17,7 @@ pub use controller::{
     OsLockEvent, OsLockOutcome, PendingOffer, ProfileStatus, Replacing, SaveQuestion,
     SettingChange, TimerEffect, UiPrefChange, UnlockOutcome,
 };
+pub use hotkey::Hotkey;
 pub use options::{Location, Options};
 pub use page::{BackAction, ListTab, Page, SettingsSection};
 pub use platform::{

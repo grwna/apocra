@@ -1,6 +1,7 @@
 //! Platform-independent application controller owning the [`Vault`].
 
 use crate::filter::{filter_accounts, filter_accounts_with, filter_secrets_with};
+use crate::hotkey::{self, Hotkey};
 use crate::platform::{
     CLIPBOARD_RETRY_MS, Cleared, FEEDBACK_MS, Platform, REVEAL_MS, SHUTDOWN_CLIPBOARD_ATTEMPTS,
     Timer,
@@ -160,6 +161,8 @@ pub struct Controller {
     prefs: UiPrefs,
     update_state_path: Option<PathBuf>,
     update_state: UpdateState,
+    hotkey_path: Option<PathBuf>,
+    popup_hotkey: Option<Hotkey>,
     /// Session-scoped dismissal for "Remind me later". Not cleared on lock.
     update_dismissed: bool,
     pending_update: Option<ReleaseInfo>,
@@ -178,17 +181,44 @@ impl Controller {
             profiles: None,
             update_state_path: None,
             update_state: UpdateState::default(),
+            hotkey_path: None,
+            popup_hotkey: None,
             update_dismissed: false,
             pending_update: None,
         }
     }
 
-    /// Points update-state persistence at `<dir>/update-state.txt` and loads
+    /// Points update-state and popup-hotkey persistence at `<dir>` and loads
     /// any existing state.
     pub fn set_update_state_dir(&mut self, dir: &Path) {
         let path = dir.join("update-state.txt");
         self.update_state = UpdateState::load(&path);
         self.update_state_path = Some(path);
+        let hotkey_path = dir.join("hotkey.txt");
+        self.popup_hotkey = hotkey::load_hotkey(&hotkey_path);
+        self.hotkey_path = Some(hotkey_path);
+    }
+
+    pub fn popup_hotkey(&self) -> Option<Hotkey> {
+        self.popup_hotkey
+    }
+
+    pub fn set_popup_hotkey(&mut self, hotkey: Option<Hotkey>) -> Result<(), String> {
+        if let Some(path) = &self.hotkey_path {
+            hotkey::save_hotkey(path, hotkey).map_err(|e| {
+                observe::emit(|| Event::Failed {
+                    during: "saving popup hotkey",
+                    error: if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        "permission denied"
+                    } else {
+                        "io error"
+                    },
+                });
+                "Could not save the shortcut.".to_owned()
+            })?;
+        }
+        self.popup_hotkey = hotkey;
+        Ok(())
     }
 
     pub fn update_check_enabled(&self) -> bool {
