@@ -6,6 +6,8 @@ as described in [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-01
+
 ### Added
 
 - **Popup shortcut** under **Settings → General** (off by default): register a
